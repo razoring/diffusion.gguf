@@ -1314,7 +1314,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ? ((uint64_t(ubatch.n_tokens) << 32) | uint64_t(n_outputs) | ((ubatch.token && ubatch.embd) ? (1ULL << 48) : 0ULL) | (sampling.samplers.empty() ? 0ULL : (1ULL << 63)))
         : 0ULL;
 
-    if (false && bucket_key != active_bucket_key) {
+    if (bucket_key != 0 && bucket_key != active_bucket_key && gf_res_buckets.size() < 4) {
         if (sched) {
             ggml_backend_sched_synchronize(sched.get());
         }

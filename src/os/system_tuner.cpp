@@ -261,7 +261,19 @@ void auto_tune_system(
     // 7. Multi-GPU Split Mode & Proportion Balancing
     if (!flags.split_mode) {
         if (sys.gpu_count > 1 && backend.n_gpu_layers > 0) {
-            backend.split_mode = 1; // layer split across GPUs
+            backend.split_mode = 1; // layer split across GPUs (safe default)
+            // Measured on 2x RTX 3060 / Qwen3.8-27B: tensor split cuts per-pass latency 18-35%
+            // (weights stream from both GPUs in parallel). Needs a balanced, fully GPU-resident pair;
+            // BackendLlama falls back to layer split if the architecture does not support it.
+            if (sys.gpu_count == 2 && backend.n_gpu_layers >= 999 &&
+                sys.gpu_free_vram_bytes.size() == 2 && sys.gpu_free_vram_bytes[0] > 0 && sys.gpu_free_vram_bytes[1] > 0) {
+                const double lo = static_cast<double>(std::min(sys.gpu_free_vram_bytes[0], sys.gpu_free_vram_bytes[1]));
+                const double hi = static_cast<double>(std::max(sys.gpu_free_vram_bytes[0], sys.gpu_free_vram_bytes[1]));
+                if (lo / hi >= 0.80) {
+                    backend.split_mode = 3;
+                    backend.split_auto = true;
+                }
+            }
         } else {
             backend.split_mode = 0;
         }
@@ -318,7 +330,7 @@ void auto_tune_system(
                   << "  - est_kv_size:  " << (selected_kv_bytes / (1024 * 1024)) << " MB\n"
                   << " Configuration Applied:\n"
                   << "  - n_gpu_layers: " << backend.n_gpu_layers << (layers_clamped ? " [clamped]" : (flags.n_gpu_layers ? " [user]" : " [auto]")) << "\n"
-                  << "  - split_mode:   " << (backend.split_mode == 1 ? "layer (multi-GPU)" : "none") << (flags.split_mode ? " [user]" : " [auto]");
+                  << "  - split_mode:   " << (backend.split_mode == 3 ? "tensor (multi-GPU TP)" : backend.split_mode == 2 ? "row" : backend.split_mode == 1 ? "layer (multi-GPU)" : "none") << (flags.split_mode ? " [user]" : " [auto]");
         if (!backend.tensor_split_str.empty()) {
             std::cerr << " (split: " << backend.tensor_split_str << ")";
         }

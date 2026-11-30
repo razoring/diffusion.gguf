@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 
 // ---------------------------------------------------------------------------
 // CUDA AllReduce for tensor-parallel inference across two GPUs.
@@ -197,6 +198,111 @@ static __global__ void ggml_cuda_ar_kernel(
     }
 }
 
+// 1-block per-128-float Q8 wire AllReduce for small F32 tensors (ne % 128 == 0, <= 65536 elems).
+// Wire format in host_mine / host_other:
+//   [0 .. scales_bytes): half scales[ne / 128]  (scales_bytes = ((n_qblocks * 2 + 63) & ~63))
+//   [scales_bytes .. ):  int8_t quants[ne]
+// Exact bit-equivalence across both GPUs: local quantized values are mirrored to local VRAM
+// (dev_q8_local, L2-resident) so Phase 3 sums identical dequantized contributions on both devices.
+static __global__ void ggml_cuda_ar_q8_kernel(
+        const float * __restrict__ sendbuf,
+        float       * __restrict__ recvbuf,
+        uint8_t     * __restrict__ host_mine,
+        const uint8_t * __restrict__ host_other,
+        uint8_t     * __restrict__ dev_local,
+        int                        ne,
+        int                        scales_bytes,
+        int         *              arrival_mine,
+        const int   *              arrival_other,
+        int                        token) {
+    const int tid      = threadIdx.x;
+    const int warp_id  = tid >> 5;
+    const int lane     = tid & 31;
+    const int n_warps  = blockDim.x >> 5;
+    const int n_qblocks = ne >> 7; // ne / 128
+
+    half     * hm_s = reinterpret_cast<half *>(host_mine);
+    uint32_t * hm_q = reinterpret_cast<uint32_t *>(host_mine + scales_bytes);
+    const half     * ho_s = reinterpret_cast<const half *>(host_other);
+    const uint32_t * ho_q = reinterpret_cast<const uint32_t *>(host_other + scales_bytes);
+
+    half     * dl_s = reinterpret_cast<half *>(dev_local);
+    uint32_t * dl_q = reinterpret_cast<uint32_t *>(dev_local + scales_bytes);
+
+    const float4 * s4 = reinterpret_cast<const float4 *>(sendbuf);
+    float4       * r4 = reinterpret_cast<float4 *>(recvbuf);
+
+    // Phase 1: quantize 128 floats per warp -> packed int8 + FP16 scale, write host_mine & dev_local.
+    for (int qb = warp_id; qb < n_qblocks; qb += n_warps) {
+        const float4 v = s4[(qb << 5) + lane];
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
+        }
+        const float sc_raw = fmaxf(amax * (1.0f / 127.0f), 1e-12f);
+        const half  sc_h   = __float2half_rn(sc_raw);
+        const float sc     = __half2float(sc_h);
+        const float inv    = (amax > 0.0f) ? (1.0f / sc) : 0.0f;
+
+        auto q8 = [&](float x) -> uint32_t {
+            int q = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, x * inv)));
+            return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+        };
+        const uint32_t pk = q8(v.x) | (q8(v.y) << 8) | (q8(v.z) << 16) | (q8(v.w) << 24);
+        hm_q[(qb << 5) + lane] = pk;
+        dl_q[(qb << 5) + lane] = pk;
+        if (lane == 0) {
+            hm_s[qb] = sc_h;
+            dl_s[qb] = sc_h;
+        }
+    }
+
+    __threadfence_system();
+    __syncthreads();
+
+    // Phase 2: single-block arrival handshake across PCIe.
+    if (tid == 0) {
+        ggml_cuda_ar_signal_set(arrival_mine, token);
+        __threadfence_system();
+        while (ggml_cuda_ar_signal_get(arrival_other) != token) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+            __nanosleep(50);
+#else
+            NO_DEVICE_CODE;
+#endif
+        }
+    }
+
+    __syncthreads();
+    __threadfence_system();
+
+    // Phase 3: read peer packed Q8 from host_other + local quantized from L2 dev_local -> exact FP32 sum.
+    for (int qb = warp_id; qb < n_qblocks; qb += n_warps) {
+        float sc_m = 0.0f;
+        float sc_o = 0.0f;
+        if (lane == 0) {
+            sc_m = __half2float(dl_s[qb]);
+            sc_o = __half2float(ho_s[qb]);
+        }
+        sc_m = __shfl_sync(0xffffffff, sc_m, 0);
+        sc_o = __shfl_sync(0xffffffff, sc_o, 0);
+
+        const uint32_t pkm = dl_q[(qb << 5) + lane];
+        const uint32_t pko = ho_q[(qb << 5) + lane];
+
+        auto u8s = [](uint32_t pk, int shift) -> float {
+            return static_cast<float>(static_cast<int8_t>(static_cast<uint8_t>((pk >> shift) & 0xffu)));
+        };
+        float4 out;
+        out.x = u8s(pkm,  0) * sc_m + u8s(pko,  0) * sc_o;
+        out.y = u8s(pkm,  8) * sc_m + u8s(pko,  8) * sc_o;
+        out.z = u8s(pkm, 16) * sc_m + u8s(pko, 16) * sc_o;
+        out.w = u8s(pkm, 24) * sc_m + u8s(pko, 24) * sc_o;
+        r4[(qb << 5) + lane] = out;
+    }
+}
+
 // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
 // (which may be a lower-precision type than T_dst when the BF16 round-trip is
 // active).  For bit-equivalence between the two GPUs, dst is first rounded
@@ -227,11 +333,13 @@ static __global__ void ggml_cuda_ar_add_kernel(
 // from AR N-2 by the time we get to AR N.  acquire_slot's
 // cudaEventSynchronize on ev.ker for both devices makes that consumption
 // explicit before we overwrite host_buf[slot] for the new AR.
-static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
+// 128-slot ring sized to 256 KB/slot (64 MB pinned host RAM total) eliminates mid-pass CPU
+// cudaEventSynchronize stalls across a 128-AllReduce forward pass.
+static constexpr int GGML_CUDA_AR_POOL_SIZE = 128;
 
 // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
-// Larger tensors are reduced by issuing multiple chunked launches.
-static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 1024 * 1024; // 1 MB
+// Larger tensors use the copy-engine path (copy_threshold == 256 KB).
+static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 256 * 1024; // 256 KB
 
 // Copy-engine path: largest tensor accepted on this path; sets host_large /
 // dev_tmp allocation size.
@@ -239,7 +347,7 @@ static constexpr size_t GGML_CUDA_AR_COPY_MAX_BYTES = 32 * 1024 * 1024; // 32 MB
 
 // AR wire size at which the copy-engine path takes over from the chunked-
 // kernel path.  Override via GGML_CUDA_AR_COPY_THRESHOLD.
-static constexpr size_t GGML_CUDA_AR_COPY_THRESHOLD_DEFAULT = 1024 * 1024; // 1 MB
+static constexpr size_t GGML_CUDA_AR_COPY_THRESHOLD_DEFAULT = 256 * 1024; // 256 KB
 // Per-call CE chunk-size heuristic: chunk_bytes = clamp(nbytes / 4, MIN, MAX).
 // The /4 keeps ~4 chunks in flight at any moment (good D2H/H2D overlap with
 // the peer); the clamps cover the cases where nbytes/4 is too small (per-
@@ -304,12 +412,14 @@ struct ggml_cuda_ar_pipeline {
     size_t   copy_threshold;
     size_t   copy_chunk_bytes;
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
+    bool     use_q8_wire;    // use 1B/elem Q8_128 wire for small F32 decode tensors (GGML_CUDA_AR_WIRE)
     uint64_t call_count;
 
     // Per-device resources.
     ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];   // pinned staging (chunked kernel)
     ggml_cuda_ar_host_mapping host_large[GGML_CUDA_MAX_DEVICES]; // pinned staging (copy-engine)
     char *                    dev_tmp[GGML_CUDA_MAX_DEVICES];    // device scratch for copy-engine path
+    uint8_t *                 dev_q8[GGML_CUDA_MAX_DEVICES];     // L2-resident local Q8 mirror (256 KB)
     cudaStream_t             streams[GGML_CUDA_MAX_DEVICES];   // non-blocking
     ggml_cuda_ar_event_slot  ev_pool[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
 
@@ -428,6 +538,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
     // byte threshold to opt out for small tensors.
     p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
+    const char * wire_env = getenv("GGML_CUDA_AR_WIRE");
+    p->use_q8_wire = !(wire_env && std::string(wire_env) == "bf16");
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
     }
@@ -525,6 +637,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
         }
+        if (cudaMalloc(reinterpret_cast<void **>(&p->dev_q8[i]), p->buf_bytes) != cudaSuccess) {
+            GGML_LOG_ERROR("%s: cudaMalloc for dev_q8 failed (%zu bytes) on device %d\n",
+                           __func__, p->buf_bytes, p->devices[i]);
+            ggml_cuda_ar_pipeline_free(p);
+            return nullptr;
+        }
     }
 
     GGML_LOG_INFO("%s: initialized AllReduce pipeline: %zu GPUs, "
@@ -553,6 +671,10 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         if (p->dev_tmp[i]) {
             ggml_cuda_set_device(p->devices[i]);
             cudaFree(p->dev_tmp[i]);
+        }
+        if (p->dev_q8[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            cudaFree(p->dev_q8[i]);
         }
         ggml_cuda_set_device(p->devices[i]);
         for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
@@ -757,6 +879,52 @@ bool ggml_cuda_ar_allreduce(
 
     const size_t   input_nbytes = ggml_nbytes(tensors[0]);
 
+    bool compute_flag[GGML_CUDA_MAX_DEVICES] = {};
+    for (int i = 0; i < n; ++i) {
+        compute_flag[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    }
+
+    // Fast 1-block Q8_128 path for small F32 decode activations (cuts PCIe wire payload ~50% vs BF16).
+    const int scales_bytes = static_cast<int>((((ne >> 7) * 2) + 63) & ~63);
+    const size_t q8_wire_bytes = static_cast<size_t>(scales_bytes) + static_cast<size_t>(ne);
+    const bool use_q8 =
+        p->use_q8_wire &&
+        input_type == GGML_TYPE_F32 &&
+        p->bf16_threshold > 0 &&
+        input_nbytes >= p->bf16_threshold &&
+        (ne % 128) == 0 &&
+        q8_wire_bytes <= p->buf_bytes &&
+        ne <= 65536;
+
+    if (use_q8) {
+        const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
+        for (int i = 0; i < n; ++i) {
+            const int peer = 1 - i;
+            ggml_cuda_set_device(p->devices[i]);
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+            GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+            cudaStream_t stream = cuda_ctx->stream();
+
+            if (!compute_flag[i]) {
+                CUDA_CHECK(cudaMemsetAsync(tensors[i]->data, 0, input_nbytes, stream));
+            }
+            ggml_cuda_ar_q8_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+                reinterpret_cast<const float *>(tensors[i]->data),
+                reinterpret_cast<float *>(tensors[i]->data),
+                p->host_buf[i].dev + (size_t) slot * p->buf_bytes,
+                p->host_buf[peer].dev + (size_t) slot * p->buf_bytes,
+                p->dev_q8[i],
+                static_cast<int>(ne),
+                scales_bytes,
+                ggml_cuda_ar_arrival_ptr(p, slot, i),
+                ggml_cuda_ar_arrival_ptr(p, slot, peer),
+                token);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
+        }
+        return true;
+    }
+
     // BF16 round-trip: F32 inputs >= bf16_threshold are converted to BF16 for
     // the reduction (chunked or copy-engine), halving on-wire bytes. Matches
     // NCCL's behaviour. The pre-conversion zeroes inactive shards so the
@@ -770,11 +938,6 @@ bool ggml_cuda_ar_allreduce(
     const size_t    type_size   = ggml_type_size(kernel_type);
     GGML_ASSERT(p->buf_bytes >= type_size);
     const size_t    nbytes      = (size_t) ne * type_size;
-
-    bool compute_flag[GGML_CUDA_MAX_DEVICES] = {};
-    for (int i = 0; i < n; ++i) {
-        compute_flag[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
-    }
 
     // Decide between copy-engine and chunked kernel paths based on the working
     // type's actual byte count.  No upper bound: copy_outer slices reductions

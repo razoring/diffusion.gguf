@@ -25,6 +25,7 @@ struct BackendConfig {
 
     // Multi-GPU options
     int32_t split_mode = 1; // 0=none, 1=layer (default), 2=row, 3=tensor
+    bool split_auto = false; // split_mode was auto-selected: fall back to layer if unsupported
     int32_t main_gpu = 0;
     std::string tensor_split_str; // comma-separated proportions, e.g. "3,2" or "1,1"
 
@@ -61,6 +62,8 @@ struct BackendConfig {
 
     // Concurrency / slots (Phase 4)
     int32_t n_seq_max = 1;
+    // Recurrent rollback snapshot slots for hybrid/recurrent models. -1 = auto (7).
+    int32_t n_rs_seq = -1;
 
     // Embeddings (Phase 4)
     bool embeddings = false;
@@ -128,6 +131,9 @@ private:
     int n_embd_ = 0;
     int n_embd_inp_ = 0;
     bool skip_host_logits_copy_ = false;
+    // Under LLAMA_SPLIT_MODE_TENSOR the logits tensor lives in a Meta (sharded) buffer,
+    // so its ->data is not a raw CUDA pointer: device-pointer logits reduction is unusable.
+    bool tensor_split_ = false;
     std::vector<float> superpos_embd_buf_;
     int batch_capacity_ = 0;
     llama_batch batch_{};

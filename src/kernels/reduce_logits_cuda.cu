@@ -98,7 +98,9 @@ __global__ void reduce_logits_cuda_kernel(
     float l_sum_exp = 0.0f;
     float l_sum_z_exp = 0.0f;
 
-    const size_t n_vec = n_vocab / 4;
+    // float4 loads require every row base to be 16B-aligned, i.e. n_vocab % 4 == 0.
+    // Otherwise (e.g. GPT-2 style 50257 vocabs) fall back to the scalar loop below.
+    const size_t n_vec = (n_vocab % 4 == 0) ? (n_vocab / 4) : 0;
     const float4* row4 = reinterpret_cast<const float4*>(row);
     for (size_t i = threadIdx.x; i < n_vec; i += blockDim.x) {
         float4 v = row4[i];

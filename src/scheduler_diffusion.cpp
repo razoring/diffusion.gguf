@@ -737,8 +737,9 @@ GenResult SchedulerDiffusion::run(
 
             for (int k = 0; k < W && k < static_cast<int>(reds.size()); ++k) {
                 int eval_pos = wave_canvas_pos[k];
-                canvas[eval_pos].in_kv = true;
-                canvas[eval_pos].kv_tok = wave_tok1[k];
+                const bool is_discrete = (wave_w1[k] >= 0.9999f && wave_w2[k] <= 1e-4f && wave_wm[k] <= 1e-4f);
+                canvas[eval_pos].in_kv = is_discrete;
+                canvas[eval_pos].kv_tok = is_discrete ? wave_tok1[k] : -1;
                 canvas[eval_pos].passes++;
 
                 int target_pos = eval_pos + 1;
@@ -856,7 +857,8 @@ GenResult SchedulerDiffusion::run(
             }
 
             while (q_hard < n_predict) {
-                if (canvas[q_hard].state != SlotState::SOFT_LOCKED || !canvas[q_hard].in_kv) {
+                if (canvas[q_hard].state != SlotState::SOFT_LOCKED || !canvas[q_hard].in_kv ||
+                    canvas[q_hard].kv_tok != canvas[q_hard].tok1) {
                     break;
                 }
                 // Holdback check: for non-greedy sampling, slots within R_BACK wait if downstream entropy is high

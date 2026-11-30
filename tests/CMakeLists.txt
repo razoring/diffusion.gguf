@@ -28,12 +28,46 @@ if (GGML_CUDA)
     target_include_directories(test_active_query_breakdown PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
     target_link_libraries(test_active_query_breakdown PRIVATE diffusion_core)
 
+    add_executable(test_reduce_logits_bench
+        unit/test_reduce_logits_bench.cu
+    )
+    set_source_files_properties(unit/test_reduce_logits_bench.cu PROPERTIES LANGUAGE CUDA)
+    target_include_directories(test_reduce_logits_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    target_link_libraries(test_reduce_logits_bench PRIVATE diffusion_core)
+    add_test(NAME test_reduce_logits_bench COMMAND test_reduce_logits_bench)
+
+    add_executable(test_marlin_repack
+        unit/test_marlin_repack.cu
+    )
+    set_source_files_properties(unit/test_marlin_repack.cu PROPERTIES LANGUAGE CUDA)
+    target_include_directories(test_marlin_repack PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    target_link_libraries(test_marlin_repack PRIVATE diffusion_core)
+    add_test(NAME test_marlin_repack COMMAND test_marlin_repack)
+
     add_executable(test_sparse_graph_transitions
         unit/test_sparse_graph_transitions.cu
     )
     set_source_files_properties(unit/test_sparse_graph_transitions.cu PROPERTIES LANGUAGE CUDA)
     target_include_directories(test_sparse_graph_transitions PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
     target_link_libraries(test_sparse_graph_transitions PRIVATE diffusion_core)
+endif()
+
+add_executable(bench_decode
+    unit/bench_decode.cpp
+)
+target_include_directories(bench_decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(bench_decode PRIVATE diffusion_core)
+
+# Kernel-level profiler build (CUPTI activity API; works without admin GPU-counter permission).
+if (GGML_CUDA)
+    get_filename_component(_cuda_bin "${CMAKE_CUDA_COMPILER}" DIRECTORY)
+    get_filename_component(_cupti_root "${_cuda_bin}/../extras/CUPTI" ABSOLUTE)
+endif()
+if (GGML_CUDA AND EXISTS "${_cupti_root}/lib64/cupti.lib")
+    add_executable(prof_decode unit/bench_decode.cpp)
+    target_compile_definitions(prof_decode PRIVATE USE_CUPTI)
+    target_include_directories(prof_decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src ${_cupti_root}/include ${_cuda_bin}/../include)
+    target_link_libraries(prof_decode PRIVATE diffusion_core ${_cupti_root}/lib64/cupti.lib)
 endif()
 
 add_executable(test_diffusion_mock

@@ -44,6 +44,7 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
     mparams.use_mlock = config.use_mlock;
     mparams.check_tensors = config.check_tensors;
     mparams.enable_mtp = config.enable_mtp;
+    tensor_split_ = (config.split_mode == 3);
 
     if (config.split_mode == 0) {
         mparams.split_mode = LLAMA_SPLIT_MODE_NONE;
@@ -69,6 +70,17 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
     }
 
     model_ = llama_model_load_from_file(config.model_path.c_str(), mparams);
+    if (!model_ && config.split_mode == 3 && config.split_auto) {
+        // Auto-selected tensor split is unsupported for this architecture/setup: use layer split.
+        fputs("[backend] tensor split unavailable for this model; falling back to layer split\n", stderr);
+        tensor_split_ = false;
+        mparams.split_mode = LLAMA_SPLIT_MODE_LAYER;
+        if (tensor_split_floats.empty()) {
+            tensor_split_floats = {52.0f, 48.0f};
+            mparams.tensor_split = tensor_split_floats.data();
+        }
+        model_ = llama_model_load_from_file(config.model_path.c_str(), mparams);
+    }
     if (!model_) {
         throw std::runtime_error("Failed to load model from: " + config.model_path);
     }
@@ -96,7 +108,7 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
     cparams.n_seq_max = config.n_seq_max > 0 ? config.n_seq_max : 1;
     const bool is_recr_hybrid = llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_);
     cparams.n_seq_max = config.n_seq_max > 0 ? config.n_seq_max : 1;
-    cparams.n_rs_seq = is_recr_hybrid ? 7 : 0;
+    cparams.n_rs_seq = is_recr_hybrid ? (config.n_rs_seq >= 0 ? config.n_rs_seq : 7) : 0;
     cparams.n_outputs_max = 64;
     cparams.type_k = parse_ggml_type(config.cache_type_k);
     cparams.type_v = parse_ggml_type(config.cache_type_v);
@@ -355,19 +367,19 @@ LogitsView BackendLlama::eval_custom_pos(const int32_t* toks, int n, const int32
 }
 
 const float* BackendLlama::get_logits_device_ptr() const {
-    if (!ctx_) return nullptr;
+    if (!ctx_ || tensor_split_) return nullptr;
     return llama_get_logits_device_ptr(ctx_);
 }
 
 int32_t BackendLlama::get_logits_device_id() const {
-    if (!ctx_) return -1;
+    if (!ctx_ || tensor_split_) return -1;
     return llama_get_logits_device_id(ctx_);
 }
 
 void BackendLlama::set_skip_host_logits_copy(bool skip) {
-    skip_host_logits_copy_ = skip;
+    skip_host_logits_copy_ = skip && !tensor_split_;
     if (ctx_) {
-        llama_set_skip_host_logits_copy(ctx_, skip);
+        llama_set_skip_host_logits_copy(ctx_, skip_host_logits_copy_);
     }
 }
 
