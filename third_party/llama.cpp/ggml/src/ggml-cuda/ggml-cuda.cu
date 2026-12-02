@@ -29,7 +29,6 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
-#include "ggml-cuda/marlin_repack.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
@@ -59,6 +58,9 @@
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-cuda/deltalog.cuh"
+#include "ggml-cuda/marlin_repack.cuh"
+#include "ggml-cuda/fused_sublayer.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -671,7 +673,7 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
-    ggml_cuda_marlin_invalidate_range(ctx->device, ctx->dev_ptr, buffer->size);
+    ggml_cuda_marlin_unregister_range(ctx->device, ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -1689,7 +1691,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     use_mul_mat_vec_f = use_mul_mat_vec_f && ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, is_mul_mat_id ? src1->ne[2] : src1->ne[1]);
 
     //support fusion up to MMVQ_MAX_BATCH_SIZE
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] > MMVQ_MAX_BATCH_SIZE) {
+    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
         return false;
     }
 
@@ -1712,16 +1714,17 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
 
     bool use_mul_mat_vec_q = ggml_is_quantized(src0->type) && !bad_padding_clear && src1->type == GGML_TYPE_F32 &&
                              dst->type == GGML_TYPE_F32 && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE;
-    if (ggml_cuda_marlin_is_repacked(ggml_cuda_get_device(), src0->data)) {
+
+    const int cur_dev = ggml_cuda_get_device();
+    if (ggml_cuda_marlin_lookup(cur_dev, src0->data)) {
         return false;
     }
 
     // fusion is not universally faster on Pascal
-    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const int cc = ggml_cuda_info().devices[cur_dev].cc;
     if (cc <= GGML_CUDA_CC_PASCAL) {
         return false;
     }
-    //we only support fusion for ncols_dst = 1
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
         return false;
     }
@@ -1754,6 +1757,11 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
+    if (ggml_cuda_marlin_lookup(ctx.device, src0->data)) {
+        ggml_cuda_marlin_mul_mat(ctx, src0, src1, dst);
+        return;
+    }
+
     if (ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11)) {
         // The custom F16 vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
@@ -1762,9 +1770,6 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
-        return;
-    }
-    if (ggml_cuda_marlin_mul_mat(ctx, src0, src1, dst)) {
         return;
     }
     if (ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
@@ -3200,6 +3205,62 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // Fused ADD -> RMS_NORM -> MUL (keeps residual + normalized output L2-hot in 1 kernel launch)
+    if (node->op == GGML_OP_ADD) {
+        ggml_tensor * fa = nullptr, * fb = nullptr, * fw = nullptr, * fadd = nullptr, * frms = nullptr, * fmul = nullptr;
+        if (ggml_cuda_can_fuse_add_rms_norm_mul(cgraph, i, &fa, &fb, &fw, &fadd, &frms, &fmul)) {
+            ggml_cuda_op_fused_add_rms_norm_mul(*cuda_ctx, fa, fb, fw, fadd, frms, fmul);
+            return 2;
+        }
+    }
+
+    // Fused Marlin Gate + Up + GLU (SwiGLU / GeGLU / ReGLU) — works for same-quant & mixed-quant pairs at all N!
+    if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
+            cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+        const ggml_op ops[3] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU };
+        const int out_nodes[1] = { i + 2 };
+        if (ggml_can_fuse_subgraph(cgraph, i, 3, ops, out_nodes, 1)) {
+            ggml_tensor * glu  = cgraph->nodes[i + 2];
+            ggml_tensor * gate = glu->src[0];
+            ggml_tensor * up   = glu->src[1];
+            const bool pair_ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
+                                 (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
+            if (pair_ok && gate->src[1] == up->src[1] &&
+                    ggml_cuda_marlin_fused_glu(*cuda_ctx, gate->src[0], up->src[0], gate->src[1], glu, ggml_get_glu_op(glu))) {
+                return 2;
+            }
+        }
+    }
+
+    // Fused Marlin MUL_MAT + ADD (residual epilogue in 1 launch)
+    if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_ADD) {
+        const ggml_op ops[2] = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+        const int out_nodes[1] = { i + 1 };
+        ggml_tensor * add_n = cgraph->nodes[i + 1];
+        if (ggml_can_fuse_subgraph(cgraph, i, 2, ops, out_nodes, 1) &&
+                (add_n->src[0] == node || add_n->src[1] == node)) {
+            ggml_tensor * res_t = (add_n->src[0] == node) ? add_n->src[1] : add_n->src[0];
+            ggml_tensor * w_t   = node->src[0];
+            ggml_tensor * x_t   = node->src[1];
+            if (w_t && x_t && res_t &&
+                    ggml_cuda_marlin_lookup(cuda_ctx->device, w_t->data) &&
+                    x_t->type == GGML_TYPE_F32 && res_t->type == GGML_TYPE_F32 && add_n->type == GGML_TYPE_F32 &&
+                    ggml_are_same_shape(node, res_t) && ggml_are_same_shape(node, add_n) &&
+                    ggml_is_contiguous(x_t) && ggml_is_contiguous(res_t) && ggml_is_contiguous(add_n) &&
+                    w_t->ne[2] == 1 && w_t->ne[3] == 1) {
+                const int64_t K = w_t->ne[0];
+                const int64_t M = w_t->ne[1];
+                const int64_t N = x_t->ne[1] * x_t->ne[2] * x_t->ne[3];
+                if (ggml_cuda_marlin_mul_mat_raw(cuda_ctx->device, w_t->data, w_t->type,
+                        (const float *) x_t->data, (float *) add_n->data, K, M, N,
+                        (const float *) res_t->data, cuda_ctx->stream())) {
+                    return 1;
+                }
+            }
+        }
+    }
+
     // multi-(add or mul)
     if (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) {
         int     n_fuse = 0;
@@ -4006,6 +4067,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     ggml_cuda_set_device(cuda_ctx->device);
 
+    // Pin hot compute activation scratch buffer in Ampere+ L2 cache (up to 2 MB persisting window)
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * n = cgraph->nodes[i];
+        if (n && n->buffer && ggml_backend_buffer_get_usage(n->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            void * base = ggml_backend_buffer_get_base(n->buffer);
+            size_t sz   = ggml_backend_buffer_get_size(n->buffer);
+            if (base && sz > 0) {
+                ggml_cuda_configure_l2_persistence(cuda_ctx->device, cuda_ctx->stream(), base, sz);
+                break;
+            }
+        }
+    }
+
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     const void * graph_key = nullptr;
@@ -4109,7 +4183,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
     stream_context.reset();
 
-    if (!use_cuda_graph || ggml_backend_cuda_get_device_count() != 1) {
+    if (!use_cuda_graph) {
         return;
     }
 
@@ -4355,6 +4429,14 @@ static ggml_guid_t ggml_backend_cuda_guid() {
 
 bool ggml_backend_is_cuda(ggml_backend_t backend) {
     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_cuda_guid());
+}
+
+void * ggml_backend_cuda_get_stream(ggml_backend_t backend) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return nullptr;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    return ctx ? (void *) ctx->stream() : nullptr;
 }
 
 int ggml_backend_cuda_get_device_count() {
@@ -5172,6 +5254,36 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_cuda_get_stream") == 0) {
+        return (void *)ggml_backend_cuda_get_stream;
+    }
+    if (strcmp(name, "ggml_cuda_deltalog_configure") == 0) {
+        return (void *)ggml_cuda_deltalog_configure;
+    }
+    if (strcmp(name, "ggml_cuda_deltalog_clear") == 0) {
+        return (void *)ggml_cuda_deltalog_clear;
+    }
+    if (strcmp(name, "ggml_cuda_deltalog_capture_prompt") == 0) {
+        return (void *)ggml_cuda_deltalog_capture_prompt;
+    }
+    if (strcmp(name, "ggml_cuda_deltalog_prepare_blocks") == 0) {
+        return (void *)ggml_cuda_deltalog_prepare_blocks;
+    }
+    if (strcmp(name, "ggml_cuda_deltalog_set_active") == 0) {
+        return (void *)ggml_cuda_deltalog_set_active;
+    }
+    if (strcmp(name, "ggml_cuda_deltalog_invalidate_from") == 0) {
+        return (void *)ggml_cuda_deltalog_invalidate_from;
+    }
+    if (strcmp(name, "ggml_cuda_marlin_repack_tensor") == 0) {
+        return (void *)ggml_cuda_marlin_repack_tensor;
+    }
+    if (strcmp(name, "ggml_cuda_marlin_free_scratch") == 0) {
+        return (void *)ggml_cuda_marlin_free_scratch;
+    }
+    if (strcmp(name, "ggml_cuda_marlin_clear") == 0) {
+        return (void *)ggml_cuda_marlin_clear;
     }
     return nullptr;
 }

@@ -169,6 +169,7 @@ public:
     //
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
+    void     set_min_n_kv(uint32_t n) { min_n_kv = n; }
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -240,6 +241,7 @@ private:
 
     // required padding
     const uint32_t n_pad = 1;
+    uint32_t min_n_kv = 0;
 
     // SWA
     const uint32_t n_swa = 0;

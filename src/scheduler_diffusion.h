@@ -61,6 +61,9 @@ private:
     void* d_reductions_ = nullptr;
     size_t d_reductions_cap_ = 0;
     int d_reductions_dev_ = -1;
+#if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
+    kernels::ReduceLogitsCudaWorkspace* logits_cuda_ws_ = nullptr;
+#endif
 
     std::deque<uint8_t> branch_history_100_;
     int branch_count_100_ = 0;

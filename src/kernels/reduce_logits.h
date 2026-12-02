@@ -16,6 +16,32 @@ struct LogitsReduction {
     float entropy_estimate;
 };
 
+struct LogitsReduction4 {
+    int32_t tok[4]   = {-1, -1, -1, -1};
+    float   logit[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float   prob[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    float   sum_exp  = 0.0f;
+    float   sum_z_exp = 0.0f;
+    float   entropy_estimate = 1.0f;
+
+    LogitsReduction to_legacy() const {
+        return LogitsReduction{
+            tok[0], tok[1],
+            logit[0], logit[1],
+            prob[0], prob[1],
+            entropy_estimate
+        };
+    }
+};
+
+struct LogitsShardInput {
+    const float* d_logits = nullptr;
+    size_t n_vocab_shard = 0;
+    int32_t vocab_offset = 0;
+    int32_t device_id = -1;
+    void* cuda_stream = nullptr;
+};
+
 // Evaluates whether a GPU reduction backend is available for current platform
 bool has_gpu_reduction();
 
@@ -27,8 +53,47 @@ void reduce_logits_cpu(
     LogitsReduction* out_reductions
 );
 
+void reduce_logits_cpu_top4(
+    const float* logits,
+    size_t n_vocab,
+    size_t batch_size,
+    LogitsReduction4* out_reductions
+);
+
+// Merges already-reduced shard partial structs (one array per shard of size batch_size)
+void merge_logits_shards_top4(
+    const LogitsReduction4* const* shard_results,
+    size_t n_shards,
+    size_t batch_size,
+    size_t total_vocab,
+    LogitsReduction4* out_merged
+);
+
 #if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
-void reduce_logits_cuda_to_host(const float* d_logits, size_t n_vocab, size_t batch_size, LogitsReduction* h_out, void** d_buf, size_t* d_cap, int device_id = -1);
+struct ReduceLogitsCudaWorkspace;
+ReduceLogitsCudaWorkspace* reduce_logits_cuda_workspace_create();
+void reduce_logits_cuda_workspace_destroy(ReduceLogitsCudaWorkspace* ws);
+
+void reduce_logits_cuda_top4_to_host(
+    ReduceLogitsCudaWorkspace* ws,
+    const float* d_logits,
+    size_t n_vocab,
+    size_t batch_size,
+    LogitsReduction4* h_out,
+    int device_id = -1,
+    void* cuda_stream = nullptr
+);
+
+void reduce_logits_cuda_shards_to_host(
+    ReduceLogitsCudaWorkspace* ws,
+    const LogitsShardInput* shards,
+    size_t n_shards,
+    size_t batch_size,
+    size_t total_vocab,
+    LogitsReduction4* h_out
+);
+
+void reduce_logits_cuda_to_host(const float* d_logits, size_t n_vocab, size_t batch_size, LogitsReduction* h_out, void** d_buf, size_t* d_cap, int device_id = -1, void* cuda_stream = nullptr);
 void reduce_logits_cuda_free(void* d_buf, int device_id = -1);
 void reduce_logits_cuda(
     const float* d_logits,

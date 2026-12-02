@@ -69,6 +69,20 @@ bool tune_process_for_inference() {
     power_throttling.StateMask = 0;
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &power_throttling, sizeof(power_throttling));
 
+    // 6. Check Windows 11 Hardware-Accelerated GPU Scheduling (HAGS) status
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        DWORD hwSchMode = 0;
+        DWORD dwSize = sizeof(hwSchMode);
+        if (RegQueryValueExW(hKey, L"HwSchMode", nullptr, nullptr, reinterpret_cast<LPBYTE>(&hwSchMode), &dwSize) == ERROR_SUCCESS) {
+            if (hwSchMode != 2) {
+                std::cerr << "[OS Tuning] Notice: Windows HAGS is disabled (HwSchMode=" << hwSchMode
+                          << "). Enable Hardware-Accelerated GPU Scheduling for lower WDDM CUDA graph latency.\n";
+            }
+        }
+        RegCloseKey(hKey);
+    }
+
     return true;
 }
 

@@ -1234,7 +1234,8 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        result = std::max(std::min(cells.size(), std::max(n_pad_cur, GGML_PAD(cells.used_max_p1(), n_pad_cur))), result);
+        const uint32_t used_p1 = std::max(cells.used_max_p1(), min_n_kv);
+        result = std::max(std::min(cells.size(), std::max(n_pad_cur, GGML_PAD(used_p1, n_pad_cur))), result);
     }
 
     return result;

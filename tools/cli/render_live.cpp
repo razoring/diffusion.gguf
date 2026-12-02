@@ -77,16 +77,39 @@ void RenderLive::clear_tail() {
 }
 
 bool RenderLive::on_step(const StepEvent& ev) {
-    if (!ev.committed_new.empty()) {
-        for (int32_t tok : ev.committed_new) {
-            std::cout << tokenizer_.piece(tok);
-        }
-        std::cout.flush();
-    }
     if (ev.done) {
+        if (is_tty_) {
+            clear_tail();
+        }
+        const auto& final_toks = !ev.committed_new.empty() ? ev.committed_new : ev.canvas;
+        for (int32_t tok : final_toks) {
+            if (tok >= 0 && !tokenizer_.is_eog(tok)) {
+                std::cout << tokenizer_.piece(tok);
+            }
+        }
         std::cout << "\n";
         std::cout.flush();
+        return true;
     }
+
+    if (!is_tty_) {
+        // Non-TTY / benchmark pipe: wait for final equilibrium output (zero ANSI clutter)
+        return true;
+    }
+
+    // Throttle live ANSI whole-canvas redraw to render_fps (default 30 Hz) so terminal I/O never stalls GPU
+    const int fps = std::max(1, args_.render_fps);
+    const auto now = std::chrono::steady_clock::now();
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_render_time_).count();
+    if (elapsed_ms < (1000 / fps) && ev.step > 1) {
+        return true;
+    }
+    last_render_time_ = now;
+
+    int cols = 80, rows = 24;
+    get_terminal_size(cols, rows);
+    clear_tail();
+    render_canvas_and_status(ev, cols, rows);
     return true;
 }
 
@@ -148,12 +171,12 @@ void RenderLive::render_canvas_and_status(const StepEvent& ev, int cols, int row
         std::cout << "\x1b[90m"; // Dim gray
     }
 
-    int n_predict = args_.params.n_predict > 0 ? args_.params.n_predict : 128;
-    float pct = (n_predict > 0) ? (100.0f * ev.committed_upto / n_predict) : 0.0f;
-    if (pct > 100.0f) pct = 100.0f;
+    const int n_predict = args_.params.n_predict > 0 ? args_.params.n_predict : 128;
+    const int shown_len = ev.active_len > 0 ? ev.active_len : static_cast<int>(ev.canvas.size());
 
-    std::cout << "step " << ev.step
-              << " · " << ev.committed_upto << "/" << n_predict << " tok (" << static_cast<int>(pct) << "%)"
+    std::cout << "pass " << ev.step
+              << " · canvas " << shown_len << "/" << n_predict
+              << " · F=" << std::fixed << std::setprecision(3) << ev.mean_free_energy
               << " · " << std::fixed << std::setprecision(2) << ev.tok_per_iter << " tok/it"
               << " · " << std::fixed << std::setprecision(1) << ev.tok_per_s << " tok/s";
 

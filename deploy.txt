@@ -1,0 +1,13 @@
+# diffusion.gguf - Windows 11 (CUDA 13.1) Deployment Commands
+
+## 1. Set CUDA Runtime PATH (PowerShell)
+$env:PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1\bin;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1\bin\x64;$env:PATH"
+
+## 2. Start CLI (Interactive REPL)
+.\build-ninja-cuda\bin\diffusion-cli.exe -m models\Qwen3.8-27B-UD-Q4_K_M.gguf -c 16000 -n 2048
+
+## 3. Start CLI (Single-Turn Prompt)
+.\build-ninja-cuda\bin\diffusion-cli.exe -m models\Qwen3.8-27B-UD-Q4_K_M.gguf -c 16000 -n 2048 -temp 0.0 --stats -p "Your prompt here"
+
+## 4. Start OpenAI-Compatible Server
+.\build-ninja-cuda\bin\diffusion-server.exe -m models\Qwen3.8-27B-UD-Q4_K_M.gguf -c 16000 --host 0.0.0.0 --port 8080

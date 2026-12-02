@@ -30,6 +30,9 @@ struct StepEvent {
     std::vector<int32_t> committed_new;
     std::vector<int32_t> canvas;
     std::vector<TokenDiff> diffs;
+    std::vector<int32_t> updated_blocks;
+    int active_len = 0;
+    float mean_free_energy = 0.0f;
     bool done = false;
     StopReason reason = StopReason::NONE;
     double tok_per_s = 0.0;

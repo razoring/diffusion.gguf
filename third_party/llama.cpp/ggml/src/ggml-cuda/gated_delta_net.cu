@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "deltalog.cuh"
 #include "ggml-cuda/common.cuh"
 
 template <int S_v, bool KDA, bool keep_rs_t>
@@ -146,7 +147,7 @@ gated_delta_net_cuda(const float * q,
             // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
             // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
             const int target_slot = (int) n_tokens - 1 - t;
-            if (target_slot >= 0 && target_slot < K) {
+            if (target_slot >= 0 && target_slot < K && target_slot < (int) n_tokens - 1) {
                 float * curr_state = state + target_slot * state_slot_stride;
 #pragma unroll
                 for (int r = 0; r < rows_per_lane; r++) {
@@ -220,6 +221,220 @@ static void launch_gated_delta_net(
     }
 }
 
+template <int S_v, bool KDA>
+__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
+gated_delta_net_deltalog_cuda(
+        const float * q,
+        const float * k,
+        const float * v,
+        const float * g,
+        const float * beta,
+        const float * curr_state,
+        float *       dst,
+        int64_t       H,
+        int64_t       H_k,
+        int64_t       n_tokens,
+        int64_t       n_seqs,
+        int64_t       sq1,
+        int64_t       sq2,
+        int64_t       sq3,
+        int64_t       sv1,
+        int64_t       sv2,
+        int64_t       sv3,
+        int64_t       sb1,
+        int64_t       sb2,
+        int64_t       sb3,
+        const uint3   neqk1_magic,
+        const uint3   rq3_magic,
+        float         scale,
+        const ggml_cuda_deltalog_pass_dev * dl_pass,
+        block_q8_0_dl * dl_log_k,
+        float *         dl_delta_scratch,
+        half *          dl_log_g,
+        half *          dl_s_pool) {
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int      lane     = threadIdx.x;
+    const int      col      = blockIdx.z * blockDim.y + threadIdx.y;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    float * attn_data = dst + (sequence * n_tokens * H + h_idx) * S_v;
+    const int64_t state_in_offset = sequence * H * S_v * S_v + h_idx * S_v * S_v;
+    curr_state += state_in_offset + col * S_v;
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v;
+    static_assert(S_v % warp_size == 0, "S_v must be a multiple of warp_size");
+    constexpr int rows_per_lane = (S_v + warp_size - 1) / warp_size;
+    float         s_shard[rows_per_lane];
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; r++) {
+        s_shard[r] = curr_state[r * warp_size + lane];
+    }
+
+    const int32_t p_start    = dl_pass->block_starts[sequence];
+    const int32_t max_tokens = dl_pass->max_tokens;
+    const int32_t n_blk_s    = S_v / 32;
+
+    for (int t = 0; t < n_tokens; t++) {
+        const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const float * v_t = v + sequence * sv3 + t * sv2 + h_idx * sv1;
+
+        const int64_t gb_offset = sequence * sb3 + t * sb2 + h_idx * sb1;
+        const float * beta_t = beta + gb_offset;
+        const float * g_t    = g    + gb_offset * (KDA ? S_v : 1);
+        const float beta_val = *beta_t;
+
+        float k_reg[rows_per_lane];
+        float q_reg[rows_per_lane];
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i = r * warp_size + lane;
+            k_reg[r] = k_t[i];
+            q_reg[r] = q_t[i];
+        }
+
+        const int32_t p = p_start + t;
+        const bool log_ok = (p >= 0 && p < max_tokens);
+
+        // Quantize k_reg to Q8_0 once per unique K head (col == 0, h_idx < H_k)
+        if (log_ok && col == 0 && h_idx < (uint32_t) H_k && warp_size == 32) {
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const float kv = k_reg[r];
+                float amax = fabsf(kv);
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+                }
+                const float d     = amax / 127.0f;
+                const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                block_q8_0_dl * blk = &dl_log_k[((int64_t) p * H_k + h_idx) * n_blk_s + r];
+                if (lane == 0) blk->d = __float2half(d);
+                blk->qs[lane] = (int8_t) __float2int_rn(kv * inv_d);
+            }
+        }
+
+        float delta_col = 0.0f;
+        if constexpr (!KDA) {
+            const float g_val = expf(*g_t);
+            if (log_ok && col == 0 && lane == 0) {
+                dl_log_g[(int64_t) p * H + h_idx] = __float2half(g_val);
+            }
+
+            float kv_shard = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                kv_shard += s_shard[r] * k_reg[r];
+            }
+            float kv_col = warp_reduce_sum<warp_size>(kv_shard);
+            delta_col = (v_t[col] - g_val * kv_col) * beta_val;
+
+            float attn_partial = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                s_shard[r]    = g_val * s_shard[r] + k_reg[r] * delta_col;
+                attn_partial += s_shard[r] * q_reg[r];
+            }
+            float attn_col = warp_reduce_sum<warp_size>(attn_partial);
+            if (lane == 0) {
+                attn_data[col] = attn_col * scale;
+            }
+        } else {
+            float kv_shard = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i = r * warp_size + lane;
+                const float g_e = expf(g_t[i]);
+                if (log_ok && col == 0) {
+                    dl_log_g[((int64_t) p * H + h_idx) * S_v + i] = __float2half(g_e);
+                }
+                kv_shard += g_e * s_shard[r] * k_reg[r];
+            }
+            float kv_col = warp_reduce_sum<warp_size>(kv_shard);
+            delta_col = (v_t[col] - kv_col) * beta_val;
+
+            float attn_partial = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i = r * warp_size + lane;
+                s_shard[r]    = expf(g_t[i]) * s_shard[r] + k_reg[r] * delta_col;
+                attn_partial += s_shard[r] * q_reg[r];
+            }
+            float attn_col = warp_reduce_sum<warp_size>(attn_partial);
+            if (lane == 0) {
+                attn_data[col] = attn_col * scale;
+            }
+        }
+
+        if (lane == 0) {
+            dl_delta_scratch[(((int64_t) sequence * n_tokens + t) * H + h_idx) * S_v + col] = delta_col;
+        }
+        attn_data += S_v * H;
+    }
+
+    // Write final end-of-block state directly into FP16 LRU checkpoint slot (halves HBM write traffic!)
+    const int32_t out_slot = dl_pass->out_chk_slot[sequence];
+    if (out_slot >= 0) {
+        half * dst_chk = dl_s_pool + ((int64_t) out_slot * H + h_idx) * S_v * S_v + col * S_v;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            dst_chk[r * warp_size + lane] = __float2half(s_shard[r]);
+        }
+    }
+}
+
+template <bool KDA>
+static void launch_gated_delta_net_deltalog(
+        const float * q_d, const float * k_d, const float * v_d,
+        const float * g_d, const float * b_d, const float * s_d,
+        float * dst_d,
+        int64_t S_v, int64_t H, int64_t H_k, int64_t n_tokens, int64_t n_seqs,
+        int64_t sq1, int64_t sq2, int64_t sq3,
+        int64_t sv1, int64_t sv2, int64_t sv3,
+        int64_t sb1, int64_t sb2, int64_t sb3,
+        int64_t neqk1, int64_t rq3,
+        float scale,
+        const ggml_cuda_deltalog_layer_view & dl,
+        cudaStream_t stream) {
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const int num_warps = 4;
+    dim3 grid_dims(H, n_seqs, (S_v + num_warps - 1) / num_warps);
+    dim3 block_dims(warp_size <= S_v ? warp_size : S_v, num_warps, 1);
+
+    const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+    const uint3 rq3_magic   = init_fastdiv_values(rq3);
+
+    const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
+    switch (S_v) {
+        case 32:
+            ggml_cuda_kernel_launch(gated_delta_net_deltalog_cuda<32, KDA>, lp,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, H, H_k, n_tokens, n_seqs,
+                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale,
+                dl.d_pass, dl.d_log_k, dl.d_delta_scratch, dl.d_log_g, dl.d_s_pool);
+            break;
+        case 64:
+            ggml_cuda_kernel_launch(gated_delta_net_deltalog_cuda<64, KDA>, lp,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, H, H_k, n_tokens, n_seqs,
+                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale,
+                dl.d_pass, dl.d_log_k, dl.d_delta_scratch, dl.d_log_g, dl.d_s_pool);
+            break;
+        case 128:
+            ggml_cuda_kernel_launch(gated_delta_net_deltalog_cuda<128, KDA>, lp,
+                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, H, H_k, n_tokens, n_seqs,
+                sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale,
+                dl.d_pass, dl.d_log_k, dl.d_delta_scratch, dl.d_log_g, dl.d_s_pool);
+            break;
+        default:
+            GGML_ABORT("unsupported S_v for deltalog");
+    }
+    ggml_cuda_deltalog_quantize_delta(dl, stream);
+}
+
 static void ggml_cuda_op_gated_delta_net_impl(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
     ggml_tensor * src_q     = dst->src[0];
@@ -281,6 +496,24 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const float scale = 1.0f / sqrtf((float) S_v);
 
     cudaStream_t stream = ctx.stream();
+
+    // Fast path: Async Sparse DeltaLog active for this recurrent layer
+    ggml_cuda_deltalog_layer_view dl_view{};
+    if (ggml_cuda_deltalog_lookup_by_s(ctx.device, s_d, &dl_view) &&
+            dl_view.active &&
+            dl_view.S_v == S_v && dl_view.H_v == H &&
+            dl_view.n_blocks == n_seqs && dl_view.block_len == n_tokens) {
+        if (kda) {
+            launch_gated_delta_net_deltalog<true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
+                S_v, H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1, rq3, scale, dl_view, stream);
+        } else {
+            launch_gated_delta_net_deltalog<false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d,
+                S_v, H, neqk1, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1, rq3, scale, dl_view, stream);
+        }
+        return;
+    }
 
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int K = ggml_get_op_params_i32(dst, 0);

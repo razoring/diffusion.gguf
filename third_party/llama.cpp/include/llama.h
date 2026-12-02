@@ -344,6 +344,7 @@ extern "C" {
         uint32_t n_ubatch;          // physical maximum batch size
         uint32_t n_seq_max;         // max number of sequences (i.e. distinct states for recurrent models)
         uint32_t n_rs_seq;          // number of recurrent-state snapshots per seq for rollback (0 = no rollback) [EXPERIMENTAL]
+        uint32_t deltalog_max_blocks; // max parallel sparse blocks for async DeltaLog (0 = disabled)
         uint32_t n_outputs_max;     // max outputs in a ubatch (0 = n_batch)
         int32_t  n_threads;         // number of threads to use for generation
         int32_t  n_threads_batch;   // number of threads to use for batch processing
@@ -1016,9 +1017,31 @@ extern "C" {
     // Negative indices can be used to access logits in reverse order, -1 is the last logit.
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
+    struct llama_logits_shard_view {
+        const float * device_ptr;
+        int32_t       device_id;
+        void        * cuda_stream;
+        int32_t       vocab_offset;
+        int32_t       vocab_count;
+    };
+
     LLAMA_API const float * llama_get_logits_device_ptr(struct llama_context * ctx);
     LLAMA_API int32_t       llama_get_logits_device_id(struct llama_context * ctx);
+    LLAMA_API void *        llama_get_logits_cuda_stream(struct llama_context * ctx);
+    LLAMA_API int32_t       llama_get_logits_shards(struct llama_context * ctx, struct llama_logits_shard_view * out_shards, int32_t max_shards);
     LLAMA_API void          llama_set_skip_host_logits_copy(struct llama_context * ctx, bool skip);
+    LLAMA_API bool          llama_arch_name_supports_sm_tensor(const char * arch_name);
+
+    // Async Sparse DeltaLog & static KV padding API
+    LLAMA_API bool          llama_deltalog_configure(struct llama_context * ctx, int32_t max_canvas_len, int32_t n_checkpoints);
+    LLAMA_API void          llama_deltalog_capture_prompt(struct llama_context * ctx);
+    LLAMA_API void          llama_deltalog_prepare_blocks(struct llama_context * ctx, const int32_t * block_starts, int32_t n_blocks, int32_t block_len);
+    LLAMA_API void          llama_deltalog_end_blocks(struct llama_context * ctx);
+    LLAMA_API void          llama_deltalog_invalidate_from(struct llama_context * ctx, int32_t canvas_pos);
+    LLAMA_API void          llama_kv_set_min_n_kv(struct llama_context * ctx, uint32_t min_n_kv);
+
+    // In-engine first-load Marlin weight repacking (in-place in VRAM, 0 MB net VRAM overhead)
+    LLAMA_API int32_t       llama_repack_marlin_weights(struct llama_context * ctx, double * out_ms);
 
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,

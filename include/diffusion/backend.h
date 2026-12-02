@@ -7,6 +7,14 @@
 
 namespace diffusion {
 
+struct BackendLogitsShard {
+    const float* device_ptr = nullptr;
+    int32_t device_id = -1;
+    void* cuda_stream = nullptr;
+    int32_t vocab_offset = 0;
+    int32_t vocab_count = 0;
+};
+
 struct LogitsView {
     const float* data = nullptr;
     int n_vocab = 0;
@@ -59,11 +67,43 @@ public:
         return eval_custom_pos(tok1, n, custom_pos, want_all, seq_id);
     }
 
+    virtual LogitsView eval_superpos_top4(
+        const int32_t* tok1,
+        const int32_t* tok2,
+        const int32_t* tok3,
+        const int32_t* tok4,
+        const float* w1,
+        const float* w2,
+        const float* w3,
+        const float* w4,
+        int n,
+        const int32_t* custom_pos,
+        bool want_all = true,
+        int32_t seq_id = 0
+    ) {
+        (void)tok2; (void)tok3; (void)tok4; (void)w1; (void)w2; (void)w3; (void)w4;
+        return eval_custom_pos(tok1, n, custom_pos, want_all, seq_id);
+    }
+
     virtual const float* get_logits_device_ptr() const { return nullptr; }
     virtual int32_t get_logits_device_id() const { return -1; }
+    virtual void* get_logits_cuda_stream() const { return nullptr; }
+    virtual int get_logits_shards(std::vector<BackendLogitsShard>& out) const { out.clear(); return 0; }
     virtual void set_skip_host_logits_copy(bool skip) { (void)skip; }
     virtual bool kv_rm_range(int32_t p0, int32_t p1, int32_t seq_id = 0) { (void)p0; (void)p1; (void)seq_id; return false;
     }
+
+    // Async Sparse DeltaLog & static KV padding (no-op defaults for non-recurrent/mock backends)
+    virtual bool deltalog_configure(int32_t max_canvas_len, int32_t n_checkpoints) {
+        (void)max_canvas_len; (void)n_checkpoints; return false;
+    }
+    virtual void deltalog_capture_prompt() {}
+    virtual void deltalog_prepare_blocks(const int32_t* block_starts, int32_t n_blocks, int32_t block_len) {
+        (void)block_starts; (void)n_blocks; (void)block_len;
+    }
+    virtual void deltalog_end_blocks() {}
+    virtual void deltalog_invalidate_from(int32_t canvas_pos) { (void)canvas_pos; }
+    virtual void kv_set_min_n_kv(uint32_t min_n_kv) { (void)min_n_kv; }
 
     // Direct access to logits of the i-th token in the last batch (or nullptr if logits[i] == 0)
     virtual const float* get_logits_ith(int32_t i) const {

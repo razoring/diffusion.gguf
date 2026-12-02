@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "deltalog.cuh"
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
@@ -202,5 +203,13 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     } else {
         ssm_conv_f32_cuda<false>(src0_d, src1_d, bias_d, src0->nb[0], src0->nb[1], src0->nb[2], src1->nb[1], dst_d, out->nb[0], out->nb[1],
                           out->nb[2], nc, nr, n_t, n_s, stream);
+    }
+
+    ggml_cuda_deltalog_layer_view dl_view{};
+    if (ggml_cuda_deltalog_lookup_by_conv_w(ctx.device, src1_d, &dl_view) &&
+            dl_view.active &&
+            dl_view.n_blocks == n_s && dl_view.block_len == n_t &&
+            dl_view.conv_dim == nr && dl_view.d_conv_m1 == (nc - 1)) {
+        ggml_cuda_deltalog_save_conv_input(dl_view, src0_d, src0->nb[1], src0->nb[2], stream);
     }
 }

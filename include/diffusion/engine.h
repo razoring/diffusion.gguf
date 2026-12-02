@@ -100,6 +100,16 @@ struct GenParams {
     float momentum_beta = 0.30f;
     int32_t multi_candidate_k = 2;
 
+    // Lock-Free Whole-Output Asynchronous Sparse Random-Block Diffusion
+    int32_t block_size = 4;               // Micro-block size b (2, 4, 6, or 8)
+    int32_t sparse_blocks = 1;            // Distinct blocks k sampled per pass (W_sparse = k * b)
+    bool canvas_eog_trim = true;          // Soft EOG-bounded dynamic active span (100% overwritable)
+    float boltzmann_beta = 3.0f;          // Inverse temperature for Boltzmann/Gibbs block sampling
+    float boltzmann_floor = 0.02f;        // Non-zero revisit floor so EVERY block remains overwritable
+    float eq_err_thresh = 0.06f;          // Global approximate fast-exit mean error bound
+    float eq_entropy_thresh = 0.15f;      // Global approximate fast-exit mean entropy bound
+    bool debug_ar_oracle = false;         // Explicit unit-test-only AR oracle (strictly off by default)
+
     // Prompt cache options
     std::string prompt_cache_path;
     bool prompt_cache_ro = false;

@@ -82,7 +82,15 @@ void print_cli_help() {
               << "  --frequency-penalty F           Frequency penalty (default: 0.0)\n"
               << "  --mirostat N                    Mirostat (0=disabled, 1=v1, 2=v2)\n\n"
               << "Diffusion Engine Options:\n"
-              << "  --mode MODE                     Decoding mode: block (default), whole\n"
+              << "  --mode MODE                     Decoding mode: whole (default), block\n"
+              << "  --block-size N                  Micro-block size b: 2, 4 (default), 8\n"
+              << "  --sparse-blocks K               Blocks sampled per pass k (default: 2, W_sparse = k*b)\n"
+              << "  --canvas-eog-trim               Soft EOG-bounded active span (default: on, 100% overwritable)\n"
+              << "  --no-canvas-eog-trim            Sample full [0, n_predict) canvas from pass 1\n"
+              << "  --boltzmann-beta FLOAT          Boltzmann/Gibbs sampling inverse temperature (default: 3.0)\n"
+              << "  --boltzmann-floor FLOAT         Minimum sampling probability floor (default: 0.02)\n"
+              << "  --eq-err-thresh FLOAT           Global equilibrium mean error threshold (default: 0.06)\n"
+              << "  --eq-entropy-thresh FLOAT       Global equilibrium mean entropy threshold (default: 0.15)\n"
               << "  --diffusion-steps N             Diffusion steps per horizon window (default: 3)\n"
               << "  --whole-max N                   Max canvas size for whole mode (default: 512)\n"
               << "  --init STRAT                    Canvas init strategy: ngram (default), random, pad\n"
@@ -325,6 +333,24 @@ CliArgs parse_cli_args(int argc, char** argv) {
         } else if (arg == "--diffusion-steps" || arg == "--diff-steps") {
             args.params.diffusion_steps = next_int("--diffusion-steps");
             flags.diffusion_steps = true;
+        } else if (arg == "--block-size") {
+            args.params.block_size = std::max(1, std::min(8, next_int("--block-size")));
+        } else if (arg == "--sparse-blocks") {
+            args.params.sparse_blocks = std::max(1, std::min(4, next_int("--sparse-blocks")));
+        } else if (arg == "--canvas-eog-trim") {
+            args.params.canvas_eog_trim = true;
+        } else if (arg == "--no-canvas-eog-trim") {
+            args.params.canvas_eog_trim = false;
+        } else if (arg == "--boltzmann-beta") {
+            args.params.boltzmann_beta = next_float("--boltzmann-beta");
+        } else if (arg == "--boltzmann-floor") {
+            args.params.boltzmann_floor = next_float("--boltzmann-floor");
+        } else if (arg == "--eq-err-thresh") {
+            args.params.eq_err_thresh = next_float("--eq-err-thresh");
+        } else if (arg == "--eq-entropy-thresh") {
+            args.params.eq_entropy_thresh = next_float("--eq-entropy-thresh");
+        } else if (arg == "--debug-ar-oracle") {
+            args.params.debug_ar_oracle = true;
         } else if (arg == "--annealed-attn") {
             args.params.annealed_attention = true;
         } else if (arg == "--no-annealed-attn") {

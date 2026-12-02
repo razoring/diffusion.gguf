@@ -69,8 +69,8 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
         if (ubatch->embd && tokens_2) {
-            int32_t v_t2[64], v_tm[64];
-            float   v_w1[64], v_w2[64], v_wm[64];
+            int32_t v_t2[64], v_tm[64], v_t4[64];
+            float   v_w1[64], v_w2[64], v_wm[64], v_w4[64];
             for (int64_t i = 0; i < n_tokens && i < 64; ++i) {
                 const float * row = ubatch->embd + i * n_embd;
                 v_t2[i] = (int32_t) row[0];
@@ -78,12 +78,18 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
                 v_w1[i] = row[2];
                 v_w2[i] = row[3];
                 v_wm[i] = row[4];
+                v_t4[i] = (n_embd >= 7 && row[6] > 0.0f) ? (int32_t) row[5] : ubatch->token[i];
+                v_w4[i] = (n_embd >= 7) ? row[6] : 0.0f;
             }
             ggml_backend_tensor_set(tokens_2,  v_t2, 0, n_tokens * sizeof(int32_t));
             ggml_backend_tensor_set(tokens_m,  v_tm, 0, n_tokens * sizeof(int32_t));
             ggml_backend_tensor_set(weights_1, v_w1, 0, n_tokens * sizeof(float));
             ggml_backend_tensor_set(weights_2, v_w2, 0, n_tokens * sizeof(float));
             ggml_backend_tensor_set(weights_m, v_wm, 0, n_tokens * sizeof(float));
+            if (tokens_4 && weights_4) {
+                ggml_backend_tensor_set(tokens_4,  v_t4, 0, n_tokens * sizeof(int32_t));
+                ggml_backend_tensor_set(weights_4, v_w4, 0, n_tokens * sizeof(float));
+            }
             return;
         }
     }
@@ -121,8 +127,8 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     if (ubatch->token && tokens) {
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
         if (ubatch->embd && tokens_2) {
-            int32_t v_t2[64], v_tm[64];
-            float   v_w1[64], v_w2[64], v_wm[64];
+            int32_t v_t2[64], v_tm[64], v_t4[64];
+            float   v_w1[64], v_w2[64], v_wm[64], v_w4[64];
             for (int64_t i = 0; i < n_tokens && i < 64; ++i) {
                 const float * row = ubatch->embd + i * n_embd;
                 v_t2[i] = (int32_t) row[0];
@@ -130,12 +136,18 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
                 v_w1[i] = row[2];
                 v_w2[i] = row[3];
                 v_wm[i] = row[4];
+                v_t4[i] = (n_embd >= 7 && row[6] > 0.0f) ? (int32_t) row[5] : ubatch->token[i];
+                v_w4[i] = (n_embd >= 7) ? row[6] : 0.0f;
             }
             ggml_backend_tensor_set(tokens_2,  v_t2, 0, n_tokens * sizeof(int32_t));
             ggml_backend_tensor_set(tokens_m,  v_tm, 0, n_tokens * sizeof(int32_t));
             ggml_backend_tensor_set(weights_1, v_w1, 0, n_tokens * sizeof(float));
             ggml_backend_tensor_set(weights_2, v_w2, 0, n_tokens * sizeof(float));
             ggml_backend_tensor_set(weights_m, v_wm, 0, n_tokens * sizeof(float));
+            if (tokens_4 && weights_4) {
+                ggml_backend_tensor_set(tokens_4,  v_t4, 0, n_tokens * sizeof(int32_t));
+                ggml_backend_tensor_set(weights_4, v_w4, 0, n_tokens * sizeof(float));
+            }
             return;
         }
     } else if (ubatch->embd && embd) {
@@ -2255,22 +2267,32 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
         if (ubatch.token && ubatch.embd) {
             inp->tokens_2  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
             inp->tokens_m  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
+            inp->tokens_4  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
             inp->weights_1 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, ubatch.n_tokens);
             inp->weights_2 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, ubatch.n_tokens);
             inp->weights_m = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, ubatch.n_tokens);
+            inp->weights_4 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, ubatch.n_tokens);
             ggml_set_input(inp->tokens_2);
             ggml_set_input(inp->tokens_m);
+            ggml_set_input(inp->tokens_4);
             ggml_set_input(inp->weights_1);
             ggml_set_input(inp->weights_2);
             ggml_set_input(inp->weights_m);
+            ggml_set_input(inp->weights_4);
             ggml_tensor * e1 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
             ggml_tensor * e2 = ggml_get_rows(ctx0, tok_embd, inp->tokens_2);
             ggml_tensor * em = ggml_get_rows(ctx0, tok_embd, inp->tokens_m);
-            cur = ggml_add(ctx0,
+            ggml_tensor * e4 = ggml_get_rows(ctx0, tok_embd, inp->tokens_4);
+            ggml_tensor * mix = ggml_add(ctx0,
                     ggml_add(ctx0,
                         ggml_mul(ctx0, e1, inp->weights_1),
                         ggml_mul(ctx0, e2, inp->weights_2)),
-                    ggml_mul(ctx0, em, inp->weights_m));
+                    ggml_add(ctx0,
+                        ggml_mul(ctx0, em, inp->weights_m),
+                        ggml_mul(ctx0, e4, inp->weights_4)));
+            // Soft-Thinking L2 norm preservation: keep mixed embedding norm matched to ||e1||_2
+            ggml_tensor * e1_norm = ggml_sqrt(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, e1)));
+            cur = ggml_mul(ctx0, ggml_l2_norm(ctx0, mix, 1e-12f), e1_norm);
         } else {
             cur = ggml_get_rows(ctx0, tok_embd, inp->tokens);
         }

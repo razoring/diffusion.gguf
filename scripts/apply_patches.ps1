@@ -7,7 +7,12 @@ Write-Host "Applying patches to third_party/llama.cpp..." -ForegroundColor Cyan
 
 $patches = @(
     (Join-Path $RootDir "patches\llama_context_mrope_update.patch"),
-    (Join-Path $RootDir "patches\ggml_cuda_multibucket_graph.patch")
+    (Join-Path $RootDir "patches\ggml_cuda_multibucket_graph.patch"),
+    (Join-Path $RootDir "patches\01_tp_allreduce_graph_bf16.patch"),
+    (Join-Path $RootDir "patches\02_async_deltalog_and_dkv.patch"),
+    (Join-Path $RootDir "patches\03_marlin_in_vram_repacker.patch"),
+    (Join-Path $RootDir "patches\04_persistent_sublayer_and_l2.patch"),
+    (Join-Path $RootDir "patches\05_cuda_graphs_and_superpos_hook.patch")
 )
 
 foreach ($patch in $patches) {

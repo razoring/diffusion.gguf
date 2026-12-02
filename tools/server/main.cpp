@@ -1683,37 +1683,31 @@ int main(int argc, char **argv) {
           [&, prompt, params, id, created, slot](size_t,
                                                  httplib::DataSink &sink) {
             std::string pending_text;
+            auto last_keepalive = std::chrono::steady_clock::now();
 
             auto callback = [&](const diffusion::StepEvent &ev) -> bool {
               if (!sink.is_writable())
                 return false;
 
-              for (int32_t tok : ev.committed_new) {
-                pending_text += engine->tokenizer().piece(tok);
-              }
-              slot->tokens_generated = ev.committed_upto;
+              slot->tokens_generated = ev.active_len > 0 ? ev.active_len : ev.committed_upto;
 
               if (!ev.done) {
-                size_t safe_len = diffusion::compute_safe_prefix_len(
-                    pending_text, params.stop_strings);
-                if (safe_len > 0) {
-                  std::string delta_text = pending_text.substr(0, safe_len);
-                  pending_text.erase(0, safe_len);
-
-                  json chunk = {
-                      {"id", id},
-                      {"object", "text_completion"},
-                      {"created", created},
-                      {"model", "diffusion-model"},
-                      {"choices", json::array({{{"text", delta_text},
-                                                {"index", 0},
-                                                {"logprobs", nullptr},
-                                                {"finish_reason", nullptr}}})}};
-                  std::string sse = "data: " + chunk.dump() + "\n\n";
-                  sink.write(sse.data(), sse.size());
+                // Lock-free diffusion: buffer until global equilibrium so overwritten tokens never leak!
+                auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_keepalive).count() >= 500) {
+                  last_keepalive = now;
+                  std::string ka = ": diffusing pass=" + std::to_string(ev.step) +
+                                   " free_energy=" + std::to_string(ev.mean_free_energy) + "\n\n";
+                  sink.write(ka.data(), ka.size());
                 }
               } else {
-                // Final flush
+                // Final equilibrium reached: emit finalized completion text
+                const auto &final_toks = !ev.committed_new.empty() ? ev.committed_new : ev.canvas;
+                for (int32_t tok : final_toks) {
+                  if (tok >= 0 && !engine->tokenizer().is_eog(tok)) {
+                    pending_text += engine->tokenizer().piece(tok);
+                  }
+                }
                 for (const auto &stop : params.stop_strings) {
                   if (!stop.empty() && pending_text.size() >= stop.size()) {
                     if (pending_text.compare(pending_text.size() - stop.size(),
@@ -2049,28 +2043,29 @@ int main(int argc, char **argv) {
               return sink.is_writable();
             };
 
+            auto last_keepalive_chat = std::chrono::steady_clock::now();
             auto callback = [&](const diffusion::StepEvent &ev) -> bool {
               if (!sink.is_writable())
                 return false;
 
-              for (int32_t tok : ev.committed_new) {
-                pending_text += engine->tokenizer().piece(tok);
-              }
-              slot->tokens_generated = ev.committed_upto;
+              slot->tokens_generated = ev.active_len > 0 ? ev.active_len : ev.committed_upto;
 
               if (!ev.done) {
-                size_t safe_len = diffusion::compute_safe_prefix_len(
-                    pending_text, params.stop_strings);
-                if (safe_len > 0) {
-                  std::string delta_text = pending_text.substr(0, safe_len);
-                  pending_text.erase(0, safe_len);
-
-                  auto items = filter.process(delta_text, false);
-                  if (!emit_items(items))
-                    return false;
+                // Lock-free diffusion: buffer until global equilibrium, send SSE keep-alive comment
+                auto now = std::chrono::steady_clock::now();
+                if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_keepalive_chat).count() >= 500) {
+                  last_keepalive_chat = now;
+                  std::string ka = ": diffusing pass=" + std::to_string(ev.step) +
+                                   " free_energy=" + std::to_string(ev.mean_free_energy) + "\n\n";
+                  sink.write(ka.data(), ka.size());
                 }
               } else {
-                // Final flush
+                const auto &final_toks = !ev.committed_new.empty() ? ev.committed_new : ev.canvas;
+                for (int32_t tok : final_toks) {
+                  if (tok >= 0 && !engine->tokenizer().is_eog(tok)) {
+                    pending_text += engine->tokenizer().piece(tok);
+                  }
+                }
                 for (const auto &stop : params.stop_strings) {
                   if (!stop.empty() && pending_text.size() >= stop.size()) {
                     if (pending_text.compare(pending_text.size() - stop.size(),

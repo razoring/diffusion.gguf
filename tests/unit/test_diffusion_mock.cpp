@@ -45,7 +45,6 @@ public:
     }
 
     int32_t sample(const float* logits, int, float* out_prob) override {
-        // Greedy argmax over logits
         int best_idx = 0;
         float best_val = logits[0];
         for (int i = 1; i < 1000; ++i) {
@@ -64,8 +63,9 @@ private:
 
 class MockBackend : public IModelBackend {
 public:
-    // Fixed target trajectory: 1 -> 10 -> 20 -> 30 -> 40 -> 50 -> 60 -> 70 -> 80 -> 90 -> 999 (EOS)
     std::vector<int32_t> target = {1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 999};
+    bool flip_early_on_revisit = false;
+    int eval_calls = 0;
 
     int n_vocab() const override { return 1000; }
     int n_ctx() const override { return 2048; }
@@ -75,18 +75,13 @@ public:
         (void)toks;
         (void)seq_id;
         int n_rows = want_all ? n : 1;
-        buf_.assign(n_rows * 1000, -100.0f);
+        buf_.assign(static_cast<size_t>(n_rows) * 1000, -100.0f);
 
         for (int r = 0; r < n_rows; ++r) {
             int token_pos = want_all ? (pos0 + r) : (pos0 + n - 1);
             int next_target_pos = token_pos + 1;
-            int32_t correct_tok = 0;
-            if (next_target_pos < static_cast<int>(target.size())) {
-                correct_tok = target[next_target_pos];
-            } else {
-                correct_tok = 999; // EOS
-            }
-            buf_[r * 1000 + correct_tok] = 100.0f; // High confidence for target
+            int32_t correct_tok = (next_target_pos < static_cast<int>(target.size())) ? target[next_target_pos] : 999;
+            buf_[static_cast<size_t>(r) * 1000 + correct_tok] = 100.0f;
         }
         return LogitsView{buf_.data(), 1000, n_rows};
     }
@@ -94,18 +89,26 @@ public:
     LogitsView eval_custom_pos(const int32_t* toks, int n, const int32_t* custom_pos, bool want_all = true, int32_t seq_id = 0) override {
         (void)toks;
         (void)seq_id;
+        eval_calls++;
         int n_rows = want_all ? n : 1;
-        buf_.assign(n_rows * 1000, -100.0f);
+        buf_.assign(static_cast<size_t>(n_rows) * 1000, -100.0f);
         for (int r = 0; r < n_rows; ++r) {
             int token_pos = custom_pos ? custom_pos[r] : r;
             int next_target_pos = token_pos + 1;
-            int32_t correct_tok = 0;
-            if (next_target_pos < static_cast<int>(target.size())) {
-                correct_tok = target[next_target_pos];
-            } else {
-                correct_tok = 999;
+            int32_t correct_tok = (next_target_pos < static_cast<int>(target.size())) ? target[next_target_pos] : 999;
+
+            // Lock-free overwrite test: on call 1, pos 1 predicts 20 with moderate uncertainty;
+            // on call >= 2, posterior shifts to 22 (must overwrite token 20 -> 22, proving zero locking!)
+            if (flip_early_on_revisit && next_target_pos == 2) {
+                if (eval_calls == 1) {
+                    buf_[static_cast<size_t>(r) * 1000 + 20] = 2.0f;
+                    buf_[static_cast<size_t>(r) * 1000 + 22] = 1.2f;
+                    continue;
+                } else {
+                    correct_tok = 22;
+                }
             }
-            buf_[r * 1000 + correct_tok] = 100.0f;
+            buf_[static_cast<size_t>(r) * 1000 + correct_tok] = 100.0f;
         }
         return LogitsView{buf_.data(), 1000, n_rows};
     }
@@ -131,17 +134,18 @@ int main() {
     MockSampler sampler;
     MockBackend backend;
 
-    std::cout << "[test_diffusion_mock] Starting unit tests for SchedulerDiffusion...\n";
+    std::cout << "[test_diffusion_mock] Starting unit tests for Lock-Free Async Sparse SchedulerDiffusion...\n";
 
-    // Test 1: B=1 AR baseline
+    // Test 1: Explicit --debug-ar-oracle reference baseline
     {
         SchedulerDiffusion scheduler(backend, tokenizer, sampler, 1);
         GenParams params;
         params.n_predict = 10;
-        std::vector<int32_t> prompt = {1}; // BOS
+        params.debug_ar_oracle = true;
+        std::vector<int32_t> prompt = {1};
 
         GenResult res = scheduler.run(prompt, params);
-        std::cout << "[Test 1: B=1] Generated " << res.tokens.size() << " tokens. Stop reason: " << (int)res.stop_reason << "\n";
+        std::cout << "[Test 1: Debug AR Oracle] Generated " << res.tokens.size() << " tokens. Stop reason: " << (int)res.stop_reason << "\n";
         assert(!res.tokens.empty());
         assert(res.tokens.front() == 10);
         assert(res.tokens.back() == 999);
@@ -150,31 +154,49 @@ int main() {
         std::cout << "  Passed!\n";
     }
 
-    // Test 2: Whole-Canvas Wave Diffusion
+    // Test 2: Lock-Free Whole-Output Asynchronous Sparse Random-Block Diffusion
     {
         MockSampler sampler2;
         SchedulerDiffusion scheduler(backend, tokenizer, sampler2, 4);
         GenParams params;
         params.n_predict = 10;
-        params.n_predict = 10;
-        std::vector<int32_t> prompt = {1}; // BOS
+        params.block_size = 4;
+        params.sparse_blocks = 2;
+        std::vector<int32_t> prompt = {1};
 
         GenResult res = scheduler.run(prompt, params);
-        std::cout << "[Test 2: B=8] Generated " << res.tokens.size() << " tokens in " << res.iterations << " iterations.\n";
-        std::cout << "  C_effective (cumulative active work): " << res.cumulative_active_work << "\n";
-        std::cout << "  Total blocks: " << res.total_blocks << ", Total passes: " << res.total_diffusion_passes << "\n";
-        std::cout << "  Avg active tokens/pass: " << res.avg_active_tokens_per_pass << "\n";
-        std::cout << "  Avg passes/block: " << res.avg_passes_per_block << "\n";
-
-        assert(!res.tokens.empty());
-        assert(res.tokens.front() == 10);
-        assert(res.tokens.back() == 999);
+        std::cout << "[Test 2: Lock-Free Async Sparse] Generated " << res.tokens.size()
+                  << " tokens in " << res.iterations << " passes (" << res.tok_per_iter << " tok/it).\n";
+        assert(res.tokens.size() == 10);
+        assert(res.tokens[0] == 10);
+        assert(res.tokens[1] == 20);
+        assert(res.tokens[8] == 90);
+        assert(res.tokens[9] == 999);
         assert(res.stop_reason == StopReason::EOG);
         assert(res.cumulative_active_work > 0);
         assert(res.total_blocks > 0);
         assert(res.total_diffusion_passes > 0);
-        assert(res.avg_active_tokens_per_pass > 0.0);
-        assert(res.avg_passes_per_block >= 1.0);
+        std::cout << "  Passed!\n";
+    }
+
+    // Test 3: Lock-Free Overwrite Invariant (earlier canvas token MUST remain overwritable!)
+    {
+        MockBackend overwrite_backend;
+        overwrite_backend.flip_early_on_revisit = true;
+        MockSampler sampler3;
+        SchedulerDiffusion scheduler(overwrite_backend, tokenizer, sampler3, 4);
+        GenParams params;
+        params.n_predict = 10;
+        params.block_size = 4;
+        params.sparse_blocks = 2;
+        std::vector<int32_t> prompt = {1};
+
+        GenResult res = scheduler.run(prompt, params);
+        std::cout << "[Test 3: Lock-Free Overwrite] tok[1]=" << res.tokens[1] << " (expected 22 after revisit)\n";
+        assert(res.tokens.size() == 10);
+        assert(res.tokens[0] == 10);
+        assert(res.tokens[1] == 22); // Proves block 0 was NOT locked and WAS overwritten!
+        assert(res.tokens[9] == 999);
         std::cout << "  Passed!\n";
     }
 

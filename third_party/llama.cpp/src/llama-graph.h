@@ -130,9 +130,11 @@ public:
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * tokens_2  = nullptr; // I32 [n_batch]
     ggml_tensor * tokens_m  = nullptr; // I32 [n_batch]
+    ggml_tensor * tokens_4  = nullptr; // I32 [n_batch]
     ggml_tensor * weights_1 = nullptr; // F32 [1, n_batch]
     ggml_tensor * weights_2 = nullptr; // F32 [1, n_batch]
     ggml_tensor * weights_m = nullptr; // F32 [1, n_batch]
+    ggml_tensor * weights_4 = nullptr; // F32 [1, n_batch]
 
     const int64_t n_embd = 0;
 };
@@ -151,9 +153,11 @@ public:
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * tokens_2  = nullptr; // I32 [n_batch]
     ggml_tensor * tokens_m  = nullptr; // I32 [n_batch]
+    ggml_tensor * tokens_4  = nullptr; // I32 [n_batch]
     ggml_tensor * weights_1 = nullptr; // F32 [1, n_batch]
     ggml_tensor * weights_2 = nullptr; // F32 [1, n_batch]
     ggml_tensor * weights_m = nullptr; // F32 [1, n_batch]
+    ggml_tensor * weights_4 = nullptr; // F32 [1, n_batch]
     ggml_tensor * h      = nullptr; // F32 [n_embd, n_batch]
 
     const int64_t n_embd = 0;
@@ -715,6 +719,7 @@ struct llm_graph_params {
     }
 
     uint32_t n_outputs;
+    uint32_t deltalog_cur_blocks = 0;
 
     llm_graph_cb cb;
 
@@ -755,6 +760,10 @@ struct llm_graph_params {
         }
 
         if (n_outputs != other.n_outputs) {
+            return false;
+        }
+
+        if (deltalog_cur_blocks != other.deltalog_cur_blocks) {
             return false;
         }
 

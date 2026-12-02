@@ -7,6 +7,10 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-kv-cache.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-ext.h"
@@ -83,6 +87,8 @@ llama_context::llama_context(
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
+    cparams.deltalog_max_blocks = params.deltalog_max_blocks;
+    cparams.deltalog_cur_blocks = 0;
     if (cparams.n_rs_seq > 0 && !llm_arch_supports_rs_rollback(model.arch)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model arch does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
@@ -454,6 +460,12 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    deltalog_end_blocks();
+    if (ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA")) {
+        using clear_fn_t = void (*)();
+        auto fn = (clear_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_clear");
+        if (fn) fn();
+    }
     if (active_bucket_key != 0) {
         auto it = gf_res_buckets.find(0);
         if (it != gf_res_buckets.end() && it->second.sched) {
@@ -1310,8 +1322,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    const uint64_t bucket_key = (ubatch.n_tokens <= 32)
-        ? ((uint64_t(ubatch.n_tokens) << 32) | uint64_t(n_outputs) | ((ubatch.token && ubatch.embd) ? (1ULL << 48) : 0ULL) | (sampling.samplers.empty() ? 0ULL : (1ULL << 63)))
+    bool has_meta_backend = false;
+    for (const auto & b : backends) {
+        const char * bname = ggml_backend_name(b.get());
+        if (bname && strncmp(bname, "Meta(", 5) == 0) {
+            has_meta_backend = true;
+            break;
+        }
+    }
+
+    const uint64_t bucket_key = (!has_meta_backend && ubatch.n_tokens <= 32)
+        ? ((uint64_t(ubatch.n_tokens) << 32) | uint64_t(n_outputs) | ((ubatch.token && ubatch.embd) ? (1ULL << 48) : 0ULL) | (uint64_t(cparams.deltalog_cur_blocks & 0xF) << 52) | (sampling.samplers.empty() ? 0ULL : (1ULL << 63)))
         : 0ULL;
 
     if (bucket_key != 0 && bucket_key != active_bucket_key && gf_res_buckets.size() < 4) {
@@ -2444,8 +2465,9 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.samplers    =*/ sampling.samplers,
-        /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(),
+        /*.n_outputs           =*/ n_outputs,
+        /*.deltalog_cur_blocks =*/ cparams.deltalog_cur_blocks,
+        /*.cb                  =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
 }
@@ -3483,6 +3505,7 @@ llama_context_params llama_context_default_params() {
         /*.n_ubatch                    =*/ 512,
         /*.n_seq_max                   =*/ 1,
         /*.n_rs_seq                    =*/ 0,
+        /*.deltalog_max_blocks         =*/ 0,
         /*.n_outputs_max               =*/ 0,
         /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
         /*.n_threads_batch             =*/ GGML_DEFAULT_N_THREADS,
@@ -3697,10 +3720,412 @@ int32_t llama_get_logits_device_id(llama_context * ctx) {
     return ctx ? ctx->get_logits_device_id() : -1;
 }
 
+void * llama_context::get_logits_cuda_stream() const {
+    if (!gf_res_prev || !gf_res_prev->get_logits() || !sched) {
+        return nullptr;
+    }
+    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), gf_res_prev->get_logits());
+    if (!backend_res) {
+        return nullptr;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend_res);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg) {
+        return nullptr;
+    }
+    using get_stream_fn_t = void * (*)(ggml_backend_t);
+    auto fn = (get_stream_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_stream");
+    return fn ? fn(backend_res) : nullptr;
+}
+
+void * llama_get_logits_cuda_stream(llama_context * ctx) {
+    return ctx ? ctx->get_logits_cuda_stream() : nullptr;
+}
+
+static int32_t parse_cuda_dev_id_from_backend(ggml_backend_t be) {
+    if (!be) return -1;
+    ggml_backend_dev_t dev = ggml_backend_get_device(be);
+    const char * name = dev ? ggml_backend_dev_name(dev) : ggml_backend_name(be);
+    if (name && strncmp(name, "CUDA", 4) == 0 && name[4] >= '0' && name[4] <= '9') {
+        return atoi(name + 4);
+    }
+    return -1;
+}
+
+static void * get_cuda_stream_from_backend(ggml_backend_t be) {
+    if (!be) return nullptr;
+    ggml_backend_dev_t dev = ggml_backend_get_device(be);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg) return nullptr;
+    using get_stream_fn_t = void * (*)(ggml_backend_t);
+    auto fn = (get_stream_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_get_stream");
+    return fn ? fn(be) : nullptr;
+}
+
+int32_t llama_context::get_logits_shards(llama_logits_shard_view * out_shards, int32_t max_shards) const {
+    if (!out_shards || max_shards <= 0 || !gf_res_prev || !gf_res_prev->get_logits() || !sched) {
+        return 0;
+    }
+    ggml_tensor * t_logits = gf_res_prev->get_logits();
+    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+    if (!backend_res) {
+        return 0;
+    }
+
+    ggml_backend_meta_tensor_shard meta_shards[GGML_BACKEND_META_MAX_DEVICES];
+    const int32_t n_meta = ggml_backend_meta_get_tensor_shards(
+        backend_res, t_logits, meta_shards, std::min<int32_t>(max_shards, GGML_BACKEND_META_MAX_DEVICES));
+    if (n_meta > 0) {
+        int32_t out_n = 0;
+        for (int32_t i = 0; i < n_meta; ++i) {
+            const int32_t dev_id = parse_cuda_dev_id_from_backend(meta_shards[i].backend);
+            if (dev_id < 0 || !meta_shards[i].data) {
+                return 0; // non-CUDA shard present; fall back cleanly
+            }
+            out_shards[out_n].device_ptr   = (const float *) meta_shards[i].data;
+            out_shards[out_n].device_id    = dev_id;
+            out_shards[out_n].cuda_stream  = get_cuda_stream_from_backend(meta_shards[i].backend);
+            out_shards[out_n].vocab_offset = (int32_t) meta_shards[i].offset0;
+            out_shards[out_n].vocab_count  = (int32_t) meta_shards[i].ne0;
+            out_n++;
+        }
+        return out_n;
+    }
+
+    const int32_t dev_id = get_logits_device_id();
+    if (dev_id >= 0 && t_logits->data) {
+        out_shards[0].device_ptr   = (const float *) t_logits->data;
+        out_shards[0].device_id    = dev_id;
+        out_shards[0].cuda_stream  = get_cuda_stream_from_backend(backend_res);
+        out_shards[0].vocab_offset = 0;
+        out_shards[0].vocab_count  = (int32_t) t_logits->ne[0];
+        return 1;
+    }
+    return 0;
+}
+
+int32_t llama_get_logits_shards(llama_context * ctx, llama_logits_shard_view * out_shards, int32_t max_shards) {
+    return ctx ? ctx->get_logits_shards(out_shards, max_shards) : 0;
+}
+
 void llama_set_skip_host_logits_copy(llama_context * ctx, bool skip) {
     if (ctx) {
         ctx->set_skip_host_logits_copy(skip);
     }
+}
+
+bool llama_arch_name_supports_sm_tensor(const char * arch_name) {
+    if (!arch_name || arch_name[0] == '\0') {
+        return false;
+    }
+    const llm_arch arch = llm_arch_from_string(std::string(arch_name));
+    if (arch == LLM_ARCH_UNKNOWN) {
+        return false;
+    }
+    return llm_arch_supports_sm_tensor(arch);
+}
+
+namespace {
+
+struct dl_layer_desc_abi {
+    int32_t      device_id;
+    void       * s_base;
+    void       * r_base;
+    const void * conv_w;
+    int32_t      S_v;
+    int32_t      H_v;
+    int32_t      H_k;
+    int32_t      d_conv_m1;
+    int32_t      conv_dim;
+    int32_t      is_kda;
+};
+
+static ggml_backend_reg_t find_cuda_reg() {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    if (reg && ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_configure")) {
+        return reg;
+    }
+    return nullptr;
+}
+
+static llama_memory_recurrent * get_mem_recr_from_memory(llama_memory_i * mem) {
+    if (!mem) return nullptr;
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        return hyb->get_mem_recr();
+    }
+    if (auto * hyb_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        return hyb_iswa->get_mem_recr();
+    }
+    return dynamic_cast<llama_memory_recurrent *>(mem);
+}
+
+static llama_kv_cache * get_mem_attn_from_memory(llama_memory_i * mem) {
+    if (!mem) return nullptr;
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        return hyb->get_mem_attn();
+    }
+    return dynamic_cast<llama_kv_cache *>(mem);
+}
+
+static int32_t parse_cuda_dev_id_from_buffer(ggml_backend_buffer_t buf) {
+    if (!buf) return -1;
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+    const char * name = dev ? ggml_backend_dev_name(dev) : nullptr;
+    if (!name || strncmp(name, "CUDA", 4) != 0) return -1;
+    return atoi(name + 4);
+}
+
+} // namespace
+
+bool llama_context::deltalog_configure(int32_t max_canvas_len, int32_t n_checkpoints) {
+    auto * mem_recr = get_mem_recr_from_memory(memory.get());
+    if (!mem_recr) return false;
+    ggml_backend_reg_t reg = find_cuda_reg();
+    if (!reg) return false;
+
+    using cfg_fn_t = bool (*)(const dl_layer_desc_abi *, int32_t, int32_t, int32_t);
+    auto fn = (cfg_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_configure");
+    if (!fn) return false;
+
+    deltalog_streams_by_dev.assign(16, nullptr);
+    ggml_backend_t meta_be = nullptr;
+    for (const auto & b : backends) {
+        const char * bname = ggml_backend_name(b.get());
+        if (bname && strncmp(bname, "Meta(", 5) == 0) {
+            meta_be = b.get();
+        } else {
+            const int32_t dev_id = parse_cuda_dev_id_from_backend(b.get());
+            if (dev_id >= 0 && dev_id < (int32_t) deltalog_streams_by_dev.size()) {
+                deltalog_streams_by_dev[dev_id] = get_cuda_stream_from_backend(b.get());
+            }
+        }
+    }
+
+    const auto & hp = model.hparams;
+    const int32_t n_layer = hp.n_layer();
+    const int32_t S_v = (int32_t) hp.ssm_d_state;
+    if (S_v <= 0 || (S_v % 32) != 0) return false;
+
+    std::vector<dl_layer_desc_abi> descs;
+    descs.reserve(n_layer * 2);
+
+    for (int32_t il = 0; il < n_layer; ++il) {
+        ggml_tensor * s_t = mem_recr->s_l[il];
+        ggml_tensor * r_t = mem_recr->r_l[il];
+        ggml_tensor * w_t = model.layers[il].ssm_conv1d;
+        if (!s_t || !r_t || !w_t) continue;
+
+        const int32_t d_conv_m1 = (int32_t) w_t->ne[0] - 1;
+        if (d_conv_m1 <= 0) continue;
+
+        ggml_backend_meta_tensor_shard s_sh[GGML_BACKEND_META_MAX_DEVICES];
+        const int32_t ns = meta_be ? ggml_backend_meta_get_tensor_shards(meta_be, s_t, s_sh, GGML_BACKEND_META_MAX_DEVICES) : 0;
+        if (ns > 0) {
+            ggml_backend_meta_tensor_shard r_sh[GGML_BACKEND_META_MAX_DEVICES];
+            ggml_backend_meta_tensor_shard w_sh[GGML_BACKEND_META_MAX_DEVICES];
+            const int32_t nr = ggml_backend_meta_get_tensor_shards(meta_be, r_t, r_sh, GGML_BACKEND_META_MAX_DEVICES);
+            const int32_t nw = ggml_backend_meta_get_tensor_shards(meta_be, w_t, w_sh, GGML_BACKEND_META_MAX_DEVICES);
+            if (ns != nr || ns != nw) {
+                return false;
+            }
+            for (int32_t j = 0; j < ns; ++j) {
+                const int32_t dev_id = parse_cuda_dev_id_from_backend(s_sh[j].backend);
+                if (dev_id < 0 || !s_sh[j].data || !r_sh[j].data || !w_sh[j].data) return false;
+                if (dev_id < (int32_t) deltalog_streams_by_dev.size()) {
+                    deltalog_streams_by_dev[dev_id] = get_cuda_stream_from_backend(s_sh[j].backend);
+                }
+                const int32_t H_v_loc = (int32_t) (s_sh[j].ne0 / (S_v * S_v));
+                const int32_t conv_dim_loc = (int32_t) w_sh[j].ne0;
+                const int32_t H_k_loc = (conv_dim_loc - H_v_loc * S_v) / (2 * S_v);
+                if (H_v_loc <= 0 || H_k_loc <= 0 || conv_dim_loc <= 0) return false;
+                descs.push_back(dl_layer_desc_abi{
+                    dev_id, s_sh[j].data, r_sh[j].data, w_sh[j].data,
+                    S_v, H_v_loc, H_k_loc, d_conv_m1, conv_dim_loc, 0
+                });
+            }
+        } else {
+            const int32_t dev_id = parse_cuda_dev_id_from_buffer(s_t->buffer);
+            if (dev_id < 0 || !s_t->data || !r_t->data || !w_t->data) return false;
+            const int32_t H_v_loc = (int32_t) hp.ssm_dt_rank;
+            const int32_t H_k_loc = (int32_t) hp.ssm_n_group;
+            const int32_t conv_dim_loc = (int32_t) w_t->ne[1];
+            descs.push_back(dl_layer_desc_abi{
+                dev_id, s_t->data, r_t->data, w_t->data,
+                S_v, H_v_loc, H_k_loc, d_conv_m1, conv_dim_loc, 0
+            });
+        }
+    }
+
+    if (descs.empty()) return false;
+    const bool ok = fn(descs.data(), (int32_t) descs.size(), max_canvas_len, n_checkpoints);
+    mem_recr->deltalog_enabled = ok;
+    return ok;
+}
+
+void llama_context::deltalog_capture_prompt() {
+    auto * mem_recr = get_mem_recr_from_memory(memory.get());
+    if (!mem_recr || !mem_recr->deltalog_enabled) return;
+    ggml_backend_reg_t reg = find_cuda_reg();
+    if (!reg) return;
+    using cap_fn_t = void (*)(void * const *, int32_t);
+    auto fn = (cap_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_capture_prompt");
+    if (!fn) return;
+    fn(deltalog_streams_by_dev.data(), (int32_t) deltalog_streams_by_dev.size());
+}
+
+void llama_context::deltalog_prepare_blocks(const int32_t * block_starts, int32_t n_blocks, int32_t block_len) {
+    auto * mem_recr = get_mem_recr_from_memory(memory.get());
+    if (!mem_recr || !mem_recr->deltalog_enabled || n_blocks <= 0) {
+        cparams.deltalog_cur_blocks = 0;
+        return;
+    }
+    ggml_backend_reg_t reg = find_cuda_reg();
+    if (!reg) return;
+    using prep_fn_t = void (*)(const int32_t *, int32_t, int32_t, void * const *, int32_t);
+    auto fn = (prep_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_prepare_blocks");
+    if (!fn) return;
+    fn(block_starts, n_blocks, block_len, deltalog_streams_by_dev.data(), (int32_t) deltalog_streams_by_dev.size());
+    cparams.deltalog_cur_blocks = (uint32_t) n_blocks;
+}
+
+void llama_context::deltalog_end_blocks() {
+    cparams.deltalog_cur_blocks = 0;
+    ggml_backend_reg_t reg = find_cuda_reg();
+    if (!reg) return;
+    using act_fn_t = void (*)(bool);
+    auto fn = (act_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_set_active");
+    if (fn) fn(false);
+}
+
+void llama_context::deltalog_invalidate_from(int32_t canvas_pos) {
+    auto * mem_recr = get_mem_recr_from_memory(memory.get());
+    if (!mem_recr || !mem_recr->deltalog_enabled) return;
+    ggml_backend_reg_t reg = find_cuda_reg();
+    if (!reg) return;
+    using inv_fn_t = void (*)(int32_t);
+    auto fn = (inv_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_invalidate_from");
+    if (fn) fn(canvas_pos);
+}
+
+void llama_context::kv_set_min_n_kv(uint32_t min_n_kv) {
+    if (auto * kv = get_mem_attn_from_memory(memory.get())) {
+        kv->set_min_n_kv(min_n_kv);
+    }
+}
+
+bool llama_deltalog_configure(llama_context * ctx, int32_t max_canvas_len, int32_t n_checkpoints) {
+    return ctx ? ctx->deltalog_configure(max_canvas_len, n_checkpoints) : false;
+}
+void llama_deltalog_capture_prompt(llama_context * ctx) {
+    if (ctx) ctx->deltalog_capture_prompt();
+}
+void llama_deltalog_prepare_blocks(llama_context * ctx, const int32_t * block_starts, int32_t n_blocks, int32_t block_len) {
+    if (ctx) ctx->deltalog_prepare_blocks(block_starts, n_blocks, block_len);
+}
+void llama_deltalog_end_blocks(llama_context * ctx) {
+    if (ctx) ctx->deltalog_end_blocks();
+}
+void llama_deltalog_invalidate_from(llama_context * ctx, int32_t canvas_pos) {
+    if (ctx) ctx->deltalog_invalidate_from(canvas_pos);
+}
+void llama_kv_set_min_n_kv(llama_context * ctx, uint32_t min_n_kv) {
+    if (ctx) ctx->kv_set_min_n_kv(min_n_kv);
+}
+
+int32_t llama_context::repack_marlin_weights(double * out_ms) {
+    if (out_ms) *out_ms = 0.0;
+    const char * env_dis = getenv("GGML_CUDA_DISABLE_MARLIN");
+    if (env_dis && atoi(env_dis) != 0) {
+        return 0;
+    }
+
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    if (!reg) return 0;
+
+    using repack_fn_t = bool (*)(int32_t, void *, ggml_type, int64_t, int64_t, void **, size_t *);
+    using free_fn_t   = void (*)(int32_t, void *);
+    auto repack_fn = (repack_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_marlin_repack_tensor");
+    auto free_fn   = (free_fn_t)   ggml_backend_reg_get_proc_address(reg, "ggml_cuda_marlin_free_scratch");
+    if (!repack_fn || !free_fn) return 0;
+
+    const int64_t t0 = ggml_time_us();
+
+    ggml_backend_t meta_be = nullptr;
+    for (const auto & b : backends) {
+        const char * bname = ggml_backend_name(b.get());
+        if (bname && strncmp(bname, "Meta(", 5) == 0) {
+            meta_be = b.get();
+            break;
+        }
+    }
+
+    void * d_scratch[16] = { nullptr };
+    size_t cap_scratch[16] = { 0 };
+    int32_t repacked_count = 0;
+
+    auto try_repack = [&](ggml_tensor * t, int split_dim) {
+        if (!t || !t->buffer) return;
+        if (t->ne[2] != 1 || t->ne[3] != 1) return;
+
+        ggml_backend_meta_tensor_shard shards[GGML_BACKEND_META_MAX_DEVICES];
+        const int32_t ns = meta_be ? ggml_backend_meta_get_tensor_shards(meta_be, t, shards, GGML_BACKEND_META_MAX_DEVICES) : 0;
+        if (ns > 0) {
+            for (int32_t j = 0; j < ns; ++j) {
+                const int32_t dev_id = parse_cuda_dev_id_from_backend(shards[j].backend);
+                if (dev_id < 0 || dev_id >= 16 || !shards[j].data) continue;
+                const int64_t loc_ne0 = (split_dim == 0) ? shards[j].ne0 : t->ne[0];
+                const int64_t loc_ne1 = (split_dim == 1) ? shards[j].ne0 : t->ne[1];
+                if (repack_fn(dev_id, shards[j].data, t->type, loc_ne0, loc_ne1, &d_scratch[dev_id], &cap_scratch[dev_id])) {
+                    repacked_count++;
+                }
+            }
+        } else {
+            const int32_t dev_id = parse_cuda_dev_id_from_buffer(t->buffer);
+            if (dev_id < 0 || dev_id >= 16 || !t->data) return;
+            if (repack_fn(dev_id, t->data, t->type, t->ne[0], t->ne[1], &d_scratch[dev_id], &cap_scratch[dev_id])) {
+                repacked_count++;
+            }
+        }
+    };
+
+    const int32_t n_layer = model.hparams.n_layer();
+    for (int32_t il = 0; il < n_layer; ++il) {
+        const auto & layer = model.layers[il];
+        // Row-split weights (SPLIT_AXIS_1 under -sm tensor)
+        try_repack(layer.wq,        1);
+        try_repack(layer.wk,        1);
+        try_repack(layer.wv,        1);
+        try_repack(layer.wqkv,      1);
+        try_repack(layer.wqkv_gate, 1);
+        try_repack(layer.ffn_gate,  1);
+        try_repack(layer.ffn_up,    1);
+        // Col-split weights (SPLIT_AXIS_0 under -sm tensor)
+        try_repack(layer.wo,        0);
+        try_repack(layer.ssm_out,   0);
+        try_repack(layer.ffn_down,  0);
+    }
+
+    // Untied output (lm_head) only — never repack tok_embd (used by GET_ROWS)
+    if (model.output && model.output != model.tok_embd && model.output->data != model.tok_embd->data) {
+        try_repack(model.output, 1);
+    }
+
+    for (int dev = 0; dev < 16; ++dev) {
+        if (d_scratch[dev]) {
+            free_fn(dev, d_scratch[dev]);
+            d_scratch[dev] = nullptr;
+        }
+    }
+
+    if (out_ms) {
+        *out_ms = (double) (ggml_time_us() - t0) / 1000.0;
+    }
+    return repacked_count;
+}
+
+int32_t llama_repack_marlin_weights(llama_context * ctx, double * out_ms) {
+    return ctx ? ctx->repack_marlin_weights(out_ms) : 0;
 }
 
 float * llama_get_logits(llama_context * ctx) {

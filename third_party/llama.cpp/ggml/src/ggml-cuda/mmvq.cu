@@ -324,16 +324,7 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
                 return turing_mma_available(cc) ? (ne11 <= 4) : (ne11 <= MMVQ_MAX_BATCH_SIZE);
         }
     }
-    // dp4a MMVQ is compute-bound beyond a few columns; tensor-core MMQ wins for small waves (W>=5).
-    // Measured on RTX 3060 (CC 8.6) / Qwen3.8-27B, W=8: 101 ms -> 78 ms per pass; W<=4 unchanged.
-    // Override with GGML_CUDA_MMVQ_MAX_COLS (1..8).
-    static const int mmvq_max_cols = [cc] {
-        const char * e = getenv("GGML_CUDA_MMVQ_MAX_COLS");
-        const int def = turing_mma_available(cc) ? 4 : MMVQ_MAX_BATCH_SIZE;
-        const int v = e ? atoi(e) : def;
-        return v < 1 ? 1 : (v > MMVQ_MAX_BATCH_SIZE ? MMVQ_MAX_BATCH_SIZE : v);
-    }();
-    return ne11 <= mmvq_max_cols;
+    return ne11 <= MMVQ_MAX_BATCH_SIZE;
 }
 
 // Device constexpr: returns the max batch size for the current arch+type at compile time.
@@ -365,12 +356,11 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
             case 2:
             case 3:
             case 4:
-                return 4;
             case 5:
             case 6:
             case 7:
             case 8:
-                return 2;
+                return 4;
             default:
                 return 1;
         }

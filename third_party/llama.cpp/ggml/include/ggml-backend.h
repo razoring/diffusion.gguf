@@ -405,6 +405,19 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    struct ggml_backend_meta_tensor_shard {
+        void *         data;
+        ggml_backend_t backend;
+        int64_t        ne0;
+        int64_t        offset0;
+    };
+
+    GGML_API int32_t ggml_backend_meta_get_tensor_shards(
+        ggml_backend_t backend,
+        const struct ggml_tensor * tensor,
+        struct ggml_backend_meta_tensor_shard * out_shards,
+        int32_t max_shards);
+
     //
     // Utils
     //

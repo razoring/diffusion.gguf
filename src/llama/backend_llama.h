@@ -25,7 +25,7 @@ struct BackendConfig {
 
     // Multi-GPU options
     int32_t split_mode = 1; // 0=none, 1=layer (default), 2=row, 3=tensor
-    bool split_auto = false; // split_mode was auto-selected: fall back to layer if unsupported
+    bool split_auto = false;
     int32_t main_gpu = 0;
     std::string tensor_split_str; // comma-separated proportions, e.g. "3,2" or "1,1"
 
@@ -62,8 +62,6 @@ struct BackendConfig {
 
     // Concurrency / slots (Phase 4)
     int32_t n_seq_max = 1;
-    // Recurrent rollback snapshot slots for hybrid/recurrent models. -1 = auto (7).
-    int32_t n_rs_seq = -1;
 
     // Embeddings (Phase 4)
     bool embeddings = false;
@@ -97,10 +95,32 @@ public:
         bool want_all = true,
         int32_t seq_id = 0
     ) override;
+    LogitsView eval_superpos_top4(
+        const int32_t* tok1,
+        const int32_t* tok2,
+        const int32_t* tok3,
+        const int32_t* tok4,
+        const float* w1,
+        const float* w2,
+        const float* w3,
+        const float* w4,
+        int n,
+        const int32_t* custom_pos,
+        bool want_all = true,
+        int32_t seq_id = 0
+    ) override;
     const float* get_logits_device_ptr() const override;
     int32_t get_logits_device_id() const override;
+    void* get_logits_cuda_stream() const override;
+    int get_logits_shards(std::vector<BackendLogitsShard>& out) const override;
     void set_skip_host_logits_copy(bool skip) override;
     bool kv_rm_range(int32_t p0, int32_t p1, int32_t seq_id = 0) override;
+    bool deltalog_configure(int32_t max_canvas_len, int32_t n_checkpoints) override;
+    void deltalog_capture_prompt() override;
+    void deltalog_prepare_blocks(const int32_t* block_starts, int32_t n_blocks, int32_t block_len) override;
+    void deltalog_end_blocks() override;
+    void deltalog_invalidate_from(int32_t canvas_pos) override;
+    void kv_set_min_n_kv(uint32_t min_n_kv) override;
     const float* get_logits_ith(int32_t i) const override;
     bool set_sampler(int32_t seq_id, void* sampler) override;
     int32_t get_sampled_token(int32_t idx = 0) const override;
@@ -131,10 +151,9 @@ private:
     int n_embd_ = 0;
     int n_embd_inp_ = 0;
     bool skip_host_logits_copy_ = false;
-    // Under LLAMA_SPLIT_MODE_TENSOR the logits tensor lives in a Meta (sharded) buffer,
-    // so its ->data is not a raw CUDA pointer: device-pointer logits reduction is unusable.
-    bool tensor_split_ = false;
     std::vector<float> superpos_embd_buf_;
+    float* superpos_pinned_buf_ = nullptr;
+    size_t superpos_pinned_elems_ = 0;
     int batch_capacity_ = 0;
     llama_batch batch_{};
     bool batch_initialized_ = false;

@@ -4,81 +4,78 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <deque>
 #include <iostream>
+#include <numeric>
 #include <unordered_map>
 
 namespace diffusion {
 
 namespace {
 
-enum class SlotState : uint8_t {
-    MASKED = 0,
-    ACTIVE = 1,
-    SOFT_LOCKED = 2,
-    HARD_LOCKED = 3
+// Lock-Free Whole-Output Asynchronous Sparse Random-Block Diffusion Data Structures
+// Zero token locking: NO SOFT_LOCKED, NO HARD_LOCKED, NO irreversible freezing.
+struct AsyncCanvasSlot {
+    int32_t  tok[4]        = {-1, -1, -1, -1}; // Top-4 candidate tokens from neural posterior
+    float    prob[4]       = {0.0f, 0.0f, 0.0f, 0.0f};
+    float    entropy       = 1.0f;             // Normalized Shannon entropy H_u in [0, 1]
+    float    temp_anneal   = 1.0f;             // Smooth continuous temperature (NO discrete lock)
+    uint16_t visits        = 0;                // Neural evaluation count for this slot
+    uint16_t stable_streak = 0;                // Consecutive visits with unchanged tok[0]
 };
 
-struct CanvasSlot {
-    int32_t tok1 = -1;
-    int32_t tok2 = -1;
-    int32_t kv_tok = -1;
-    float p1 = 0.0f;
-    float p2 = 0.0f;
-    float entropy = 1.0f;
-    float energy = 0.0f;
-    SlotState state = SlotState::MASKED;
-    bool in_kv = false;
-    uint8_t passes = 0;
+struct AsyncBlockState {
+    int32_t  start_pos    = 0;                 // m * b
+    int32_t  len          = 0;                 // b (or tail length)
+    float    mean_entropy = 1.0f;              // Mean H_u across block
+    float    mean_err     = 1.0f;              // Mean (1 - prob[0]) across block
+    float    fp_resid     = 1.0f;              // Fixed-point flip residual in [0, 1] (0 when 0 flips!)
+    float    staleness    = 0.0f;              // Causal surprise debt from upstream/self overwrites
+    uint32_t last_pass    = 0;                 // Last pass this block was sampled
+    uint16_t visits       = 0;
+    bool     has_eog      = false;             // True if any slot's tok[0] is EOG
+    bool     in_kv        = false;             // True if block K/V currently resides in KV cache
 };
 
-static inline void compute_annealed_weights(
-    const CanvasSlot& slot,
-    float alpha_mask,
-    float& w1,
-    float& w2,
-    float& wm
-) {
-    if (slot.state == SlotState::SOFT_LOCKED || slot.state == SlotState::HARD_LOCKED) {
-        w1 = 1.0f;
-        w2 = 0.0f;
-        wm = 0.0f;
-        return;
-    }
-    if (slot.state == SlotState::MASKED && slot.tok1 < 0) {
-        w1 = 0.0f;
-        w2 = 0.0f;
-        wm = 1.0f;
-        return;
-    }
-    const float u_u = std::clamp(slot.entropy * (1.0f - slot.energy), 0.0f, 1.0f);
-    wm = alpha_mask * u_u;
-    const float w_cand = std::max(0.0f, 1.0f - wm);
+struct Xoshiro256pp {
+    uint64_t s[4];
 
-    if (slot.tok2 < 0 || slot.tok2 == slot.tok1 || slot.p2 <= 1e-4f) {
-        w1 = w_cand;
-        w2 = 0.0f;
-        return;
+    explicit Xoshiro256pp(uint64_t seed) {
+        auto splitmix64 = [](uint64_t& x) -> uint64_t {
+            uint64_t z = (x += 0x9e3779b97f4a7c15ULL);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            return z ^ (z >> 31);
+        };
+        uint64_t x = seed ? seed : 0x123456789abcdef0ULL;
+        for (int i = 0; i < 4; ++i) s[i] = splitmix64(x);
     }
 
-    const float tau = std::max(0.15f, u_u);
-    const float inv_tau = 1.0f / tau;
-    const float p1_safe = std::max(1e-4f, slot.p1);
-    const float p2_safe = std::max(1e-4f, slot.p2);
-    const float tp1 = std::pow(p1_safe, inv_tau);
-    const float tp2 = std::pow(p2_safe, inv_tau);
-    const float sum_tp = tp1 + tp2 + 1e-6f;
+    uint64_t next_u64() {
+        auto rotl = [](uint64_t x, int k) { return (x << k) | (x >> (64 - k)); };
+        const uint64_t result = rotl(s[0] + s[3], 23) + s[0];
+        const uint64_t t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = rotl(s[3], 45);
+        return result;
+    }
 
-    w1 = w_cand * (tp1 / sum_tp);
-    w2 = std::max(0.0f, w_cand - w1);
-}
+    float next_unit() {
+        // Uniform in (1e-7, 1 - 1e-7) safe for log(-log(u))
+        const double u = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+        return static_cast<float>(std::clamp(u, 1e-7, 1.0 - 1e-7));
+    }
+};
 
 struct ModelTransition {
-    int32_t tok1 = -1;
-    int32_t tok2 = -1;
-    float p1 = 0.0f;
-    float p2 = 0.0f;
-    uint16_t count = 0;
-    uint16_t misses = 0;
+    int32_t  tok[4]  = {-1, -1, -1, -1};
+    float    prob[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint16_t count   = 0;
 };
 
 static inline uint64_t hash_pair(int32_t a, int32_t b) {
@@ -97,6 +94,58 @@ static inline uint64_t hash_triple(int32_t a, int32_t b, int32_t c) {
     return h;
 }
 
+// Compute on-manifold Soft-Thinking Top-4 continuous superposition weights (NO mask token, NO hard lock)
+static inline void compute_soft_thinking_weights(
+    const AsyncCanvasSlot& slot,
+    float block_staleness,
+    int32_t fallback_tok,
+    int32_t out_tok[4],
+    float out_w[4]
+) {
+    const int32_t t0 = (slot.tok[0] >= 0) ? slot.tok[0] : fallback_tok;
+    out_tok[0] = t0;
+    out_tok[1] = (slot.tok[1] >= 0) ? slot.tok[1] : t0;
+    out_tok[2] = (slot.tok[2] >= 0) ? slot.tok[2] : t0;
+    out_tok[3] = (slot.tok[3] >= 0) ? slot.tok[3] : t0;
+
+    // Virgin slot, or confident/stable posterior -> discrete on-manifold top-1 (100% overwritable!)
+    // Only blend via Soft-Thinking when slot itself is genuinely uncertain/high-entropy so we never
+    // blur an already-exact neural prediction and cause redundant un-blur passes.
+    if (slot.visits == 0 ||
+        slot.prob[0] >= 0.45f ||
+        slot.entropy <= 0.45f ||
+        (slot.stable_streak >= 1 && block_staleness < 0.35f) ||
+        slot.prob[1] <= 1e-2f) {
+        out_w[0] = 1.0f;
+        out_w[1] = 0.0f;
+        out_w[2] = 0.0f;
+        out_w[3] = 0.0f;
+        return;
+    }
+
+    // Tight on-manifold Soft-Thinking continuous annealing; re-heats automatically when upstream overwrites inject staleness
+    const float anneal = 1.0f / static_cast<float>(1 + slot.stable_streak);
+    const float tau = std::clamp((0.30f * slot.entropy + 0.25f * block_staleness) * anneal, 0.08f, 0.35f);
+    const float inv_tau = 1.0f / tau;
+
+    float raw[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sum = 0.0f;
+    for (int c = 0; c < 4; ++c) {
+        if (slot.tok[c] >= 0 && slot.prob[c] > 1e-5f) {
+            raw[c] = std::pow(std::max(1e-5f, slot.prob[c]), inv_tau);
+            sum += raw[c];
+        }
+    }
+    if (sum <= 1e-6f) {
+        out_w[0] = 1.0f; out_w[1] = 0.0f; out_w[2] = 0.0f; out_w[3] = 0.0f;
+        return;
+    }
+    const float inv_sum = 1.0f / sum;
+    for (int c = 0; c < 4; ++c) {
+        out_w[c] = raw[c] * inv_sum;
+    }
+}
+
 struct SkipLogitsGuard {
     IModelBackend& backend;
     bool active = false;
@@ -107,6 +156,24 @@ struct SkipLogitsGuard {
         if (active) backend.set_skip_host_logits_copy(false);
     }
 };
+
+struct DeltaLogSessionGuard {
+    IModelBackend& backend;
+    explicit DeltaLogSessionGuard(IModelBackend& b) : backend(b) {}
+    ~DeltaLogSessionGuard() {
+        backend.deltalog_end_blocks();
+        backend.kv_set_min_n_kv(0);
+    }
+};
+
+static bool check_stop_strings(const std::string& text, const std::vector<std::string>& stop_strings) {
+    for (const auto& s : stop_strings) {
+        if (!s.empty() && text.find(s) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
 
 } // namespace
 
@@ -129,6 +196,10 @@ SchedulerDiffusion::~SchedulerDiffusion() {
         device_bufs_allocated_ = false;
     }
 #if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
+    if (logits_cuda_ws_) {
+        kernels::reduce_logits_cuda_workspace_destroy(logits_cuda_ws_);
+        logits_cuda_ws_ = nullptr;
+    }
     if (d_reductions_) {
         kernels::reduce_logits_cuda_free(d_reductions_, d_reductions_dev_);
         d_reductions_ = nullptr;
@@ -147,6 +218,11 @@ GenResult SchedulerDiffusion::run(
     GenResult result;
     if (prompt.empty()) return result;
 
+    // Ensure clean non-deltalog mode for prefill
+    backend_.deltalog_end_blocks();
+    backend_.kv_set_min_n_kv(0);
+    DeltaLogSessionGuard dl_guard(backend_);
+
     std::vector<int32_t> effective_prompt = prompt;
     if (backend_.n_ctx() > 0 && static_cast<int>(effective_prompt.size()) >= backend_.n_ctx()) {
         int max_prompt = std::max(1, backend_.n_ctx() - std::max(64, params.n_predict > 0 ? std::min(params.n_predict, 512) : 128));
@@ -160,83 +236,75 @@ GenResult SchedulerDiffusion::run(
         }
     }
 
-    int prompt_len = static_cast<int>(effective_prompt.size());
+    const int prompt_len = static_cast<int>(effective_prompt.size());
     if (reuse_prefix_len < 0) reuse_prefix_len = 0;
     if (reuse_prefix_len > prompt_len) reuse_prefix_len = prompt_len;
 
-    int n_predict = params.n_predict > 0 ? params.n_predict : 128;
-    // Dynamic whole canvas evaluation wave width (bounded by hardware-optimal batch headroom)
-    int B_target = 16;
-    if (!backend_.supports_kv_truncate()) {
-        B_target = 1;
-    }
-    int max_iters = (params.max_iters > 16) ? params.max_iters : (n_predict * 2 + 32);
+    const int max_avail_ctx = (backend_.n_ctx() > prompt_len + 8) ? (backend_.n_ctx() - prompt_len - 4) : std::max(1, params.n_predict);
+    const int n_predict = std::max(1, std::min(params.n_predict > 0 ? params.n_predict : 128, max_avail_ctx));
+    const int n_vocab = backend_.n_vocab();
+    const bool pure_greedy = sampler_.is_pure_greedy() && !params.logprobs;
 
     backend_.set_sampler(params.seq_id, nullptr);
 
-    const bool pure_greedy = sampler_.is_pure_greedy() && !params.logprobs;
-    int n_vocab = backend_.n_vocab();
-
-    auto reduce_rows = [&](const LogitsView& L, int n_rows) -> std::vector<kernels::LogitsReduction> {
-        std::vector<kernels::LogitsReduction> out(std::max(0, n_rows), kernels::LogitsReduction{-1, -1, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+    // Unified Top-4 logits reducer (sharded multi-GPU Split-K CUDA -> single-GPU Split-K CUDA -> CPU fallback)
+    auto reduce_rows_top4 = [&](const LogitsView& L, int n_rows) -> std::vector<kernels::LogitsReduction4> {
+        std::vector<kernels::LogitsReduction4> out(static_cast<size_t>(std::max(0, n_rows)));
         if (n_rows <= 0 || L.data == nullptr) return out;
 #if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
-        const float* d_logits = backend_.get_logits_device_ptr();
-        int dev_id = backend_.get_logits_device_id();
-        if (d_logits != nullptr && L.data == d_logits && dev_id >= 0) {
-            if (d_reductions_ && d_reductions_dev_ != dev_id) {
-                kernels::reduce_logits_cuda_free(d_reductions_, d_reductions_dev_);
-                d_reductions_ = nullptr;
-                d_reductions_cap_ = 0;
+        std::vector<BackendLogitsShard> shards;
+        const int n_shards = backend_.get_logits_shards(shards);
+        if (n_shards > 0) {
+            if (!logits_cuda_ws_) {
+                logits_cuda_ws_ = kernels::reduce_logits_cuda_workspace_create();
             }
-            d_reductions_dev_ = dev_id;
-            kernels::reduce_logits_cuda_to_host(d_logits, static_cast<size_t>(n_vocab), static_cast<size_t>(n_rows), out.data(), &d_reductions_, &d_reductions_cap_, dev_id);
-            return out;
+            if (logits_cuda_ws_) {
+                std::vector<kernels::LogitsShardInput> inputs(static_cast<size_t>(n_shards));
+                for (int s = 0; s < n_shards; ++s) {
+                    inputs[s].d_logits      = shards[s].device_ptr;
+                    inputs[s].n_vocab_shard = static_cast<size_t>(shards[s].vocab_count);
+                    inputs[s].vocab_offset  = shards[s].vocab_offset;
+                    inputs[s].device_id     = shards[s].device_id;
+                    inputs[s].cuda_stream   = shards[s].cuda_stream;
+                }
+                kernels::reduce_logits_cuda_shards_to_host(
+                    logits_cuda_ws_, inputs.data(), static_cast<size_t>(n_shards),
+                    static_cast<size_t>(n_rows), static_cast<size_t>(n_vocab), out.data());
+                return out;
+            }
+        }
+        const float* d_logits = backend_.get_logits_device_ptr();
+        const int dev_id = backend_.get_logits_device_id();
+        if (d_logits != nullptr && L.data == d_logits && dev_id >= 0) {
+            if (!logits_cuda_ws_) {
+                logits_cuda_ws_ = kernels::reduce_logits_cuda_workspace_create();
+            }
+            if (logits_cuda_ws_) {
+                kernels::reduce_logits_cuda_top4_to_host(
+                    logits_cuda_ws_, d_logits, static_cast<size_t>(n_vocab), static_cast<size_t>(n_rows),
+                    out.data(), dev_id, backend_.get_logits_cuda_stream());
+                return out;
+            }
         }
 #endif
-        kernels::reduce_logits_cpu(L.data, static_cast<size_t>(n_vocab), static_cast<size_t>(n_rows), out.data());
+        kernels::reduce_logits_cpu_top4(L.data, static_cast<size_t>(n_vocab), static_cast<size_t>(n_rows), out.data());
         return out;
+    };
+
+    auto sample_row = [&](const LogitsView& L, int row, const kernels::LogitsReduction4& red) -> int32_t {
+        if (pure_greedy || L.data == nullptr || backend_.get_logits_device_ptr() == L.data) {
+            return red.tok[0];
+        }
+        float p_out = 0.0f;
+        return sampler_.sample(L.data + static_cast<size_t>(row) * static_cast<size_t>(n_vocab), n_vocab, &p_out);
     };
 
     SkipLogitsGuard skip_guard(backend_, pure_greedy && kernels::has_gpu_reduction());
 
-    // In-context LLM transition cache (populated from prefill + every diffusion wave)
-    std::unordered_map<int32_t, ModelTransition> unigram_table;
-    std::unordered_map<uint64_t, ModelTransition> bigram_table;
-    std::unordered_map<uint64_t, ModelTransition> trigram_table;
-    unigram_table.reserve(512);
-    bigram_table.reserve(1024);
-    trigram_table.reserve(1024);
-
-    auto record_transition = [&](int32_t prev2, int32_t prev1, int32_t cur_tok, const kernels::LogitsReduction& red) {
-        if (cur_tok < 0 || red.top_token < 0 || tokenizer_.is_eog(red.top_token)) return;
-        auto update_entry = [&](ModelTransition& entry) {
-            if (entry.tok1 == red.top_token) {
-                entry.count = static_cast<uint16_t>(std::min<int>(65535, entry.count + 1));
-                entry.p1 = std::max(entry.p1, red.top_prob);
-                entry.tok2 = red.second_token;
-                entry.p2 = red.second_prob;
-            } else if (entry.tok1 < 0) {
-                entry = ModelTransition{red.top_token, red.second_token, red.top_prob, red.second_prob, 1, 0};
-            } else {
-                uint16_t m = static_cast<uint16_t>(std::min<int>(65535, entry.misses + 1));
-                entry = ModelTransition{red.top_token, red.second_token, red.top_prob, red.second_prob, 1, m};
-            }
-        };
-        if (red.top_prob >= 0.25f || unigram_table.find(cur_tok) != unigram_table.end()) {
-            update_entry(unigram_table[cur_tok]);
-        }
-        if (prev1 >= 0 && (red.top_prob >= 0.20f || bigram_table.find(hash_pair(prev1, cur_tok)) != bigram_table.end())) {
-            update_entry(bigram_table[hash_pair(prev1, cur_tok)]);
-        }
-        if (prev2 >= 0 && prev1 >= 0 && (red.top_prob >= 0.15f || trigram_table.find(hash_triple(prev2, prev1, cur_tok)) != trigram_table.end())) {
-            update_entry(trigram_table[hash_triple(prev2, prev1, cur_tok)]);
-        }
-    };
-
-    // 1. Prefill prompt
+    // 1. Prompt Prefill
+    const auto t_start = std::chrono::steady_clock::now();
     LogitsView prefill_logits;
-    bool prefill_all = pure_greedy && (B_target > 1) && (reuse_prefix_len == 0) && (prompt_len <= 64);
+    const bool prefill_all = pure_greedy && !params.debug_ar_oracle && (reuse_prefix_len == 0) && (prompt_len <= 64);
     if (reuse_prefix_len == 0) {
         backend_.kv_clear(params.seq_id);
         prefill_logits = backend_.eval(effective_prompt.data(), prompt_len, 0, prefill_all, params.seq_id);
@@ -245,7 +313,7 @@ GenResult SchedulerDiffusion::run(
         }
     } else {
         backend_.kv_truncate(reuse_prefix_len, params.seq_id);
-        int new_len = prompt_len - reuse_prefix_len;
+        const int new_len = prompt_len - reuse_prefix_len;
         if (new_len > 0) {
             prefill_logits = backend_.eval(effective_prompt.data() + reuse_prefix_len, new_len, reuse_prefix_len, false, params.seq_id);
             for (int i = reuse_prefix_len; i < prompt_len; ++i) {
@@ -257,722 +325,767 @@ GenResult SchedulerDiffusion::run(
         }
     }
 
-    int P_0 = prompt_len;
-    StopReason stop_reason = StopReason::NONE;
-    std::vector<int32_t> running_history = effective_prompt;
+    const int P_0 = prompt_len;
     if (guesser_) {
         guesser_->update_ngram(effective_prompt);
     }
 
-    kernels::LogitsReduction first_red{-1, -1, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-    if (pure_greedy) {
-        auto preds = reduce_rows(prefill_logits, prefill_logits.n_rows);
+    // In-context neural transition tables (strictly for seeding virgin visits==0 slots; NEVER overwrites visited slots!)
+    std::unordered_map<int32_t, ModelTransition> unigram_table;
+    std::unordered_map<uint64_t, ModelTransition> bigram_table;
+    std::unordered_map<uint64_t, ModelTransition> trigram_table;
+    unigram_table.reserve(512);
+    bigram_table.reserve(1024);
+    trigram_table.reserve(1024);
+
+    auto record_transition = [&](int32_t prev2, int32_t prev1, int32_t cur_tok, const kernels::LogitsReduction4& red) {
+        if (cur_tok < 0 || red.tok[0] < 0 || tokenizer_.is_eog(red.tok[0])) return;
+        auto upd = [&](ModelTransition& e) {
+            if (e.tok[0] == red.tok[0]) {
+                e.count = static_cast<uint16_t>(std::min<int>(65535, e.count + 1));
+                for (int c = 0; c < 4; ++c) { e.tok[c] = red.tok[c]; e.prob[c] = std::max(e.prob[c], red.prob[c]); }
+            } else {
+                for (int c = 0; c < 4; ++c) { e.tok[c] = red.tok[c]; e.prob[c] = red.prob[c]; }
+                e.count = 1;
+            }
+        };
+        if (red.prob[0] >= 0.25f || unigram_table.find(cur_tok) != unigram_table.end()) upd(unigram_table[cur_tok]);
+        if (prev1 >= 0 && (red.prob[0] >= 0.20f || bigram_table.find(hash_pair(prev1, cur_tok)) != bigram_table.end())) {
+            upd(bigram_table[hash_pair(prev1, cur_tok)]);
+        }
+        if (prev2 >= 0 && prev1 >= 0 && (red.prob[0] >= 0.15f || trigram_table.find(hash_triple(prev2, prev1, cur_tok)) != trigram_table.end())) {
+            upd(trigram_table[hash_triple(prev2, prev1, cur_tok)]);
+        }
+    };
+
+    kernels::LogitsReduction4 first_red;
+    {
+        auto preds = reduce_rows_top4(prefill_logits, prefill_logits.n_rows);
         if (prefill_all && static_cast<int>(preds.size()) == prompt_len) {
-            for (int i = 0; i < prompt_len - 1; ++i) {
-                int32_t p2 = (i >= 2) ? effective_prompt[i - 2] : -1;
-                int32_t p1 = (i >= 1) ? effective_prompt[i - 1] : -1;
+            for (int i = 0; i < prompt_len; ++i) {
+                const int32_t p2 = (i >= 2) ? effective_prompt[i - 2] : -1;
+                const int32_t p1 = (i >= 1) ? effective_prompt[i - 1] : -1;
                 record_transition(p2, p1, effective_prompt[i], preds[i]);
             }
         }
         if (!preds.empty()) {
             first_red = preds.back();
         }
-    } else {
-        const float* prefill_row = prefill_logits.row(prefill_logits.n_rows - 1);
-        if (prefill_row) {
-            float conf = 1.0f;
-            first_red.top_token = sampler_.sample(prefill_row, P_0, &conf);
-            first_red.top_prob = conf;
-        }
+    }
+    if (!pure_greedy && prefill_logits.data != nullptr && backend_.get_logits_device_ptr() != prefill_logits.data) {
+        first_red.tok[0] = sample_row(prefill_logits, prefill_logits.n_rows - 1, first_red);
     }
 
-    auto t_start = std::chrono::steady_clock::now();
-
-    if (B_target == 1) {
-        // Fast single-token decode path (GPU-reduced when greedy)
-        int P = P_0;
-        int32_t current_token = first_red.top_token;
-
-        while (static_cast<int>(result.tokens.size()) < n_predict && result.iterations < max_iters && current_token >= 0) {
-            result.iterations++;
-            result.total_diffusion_passes++;
-            result.cumulative_active_work += 1;
-
-            if (P + 1 >= backend_.n_ctx()) {
-                if (params.ctx_shift && backend_.supports_kv_shift()) {
-                    int n_keep = params.n_keep > 0 ? params.n_keep : 1;
-                    int n_discard = params.n_discard > 0 ? params.n_discard : std::max(1, (backend_.n_ctx() - n_keep) / 2);
-                    if (n_discard > 0 && P - n_discard >= n_keep) {
-                        backend_.kv_truncate(n_keep + n_discard, params.seq_id);
-                        backend_.kv_shift(params.seq_id, n_keep + n_discard, P, -n_discard);
-                        P -= n_discard;
-                    } else {
-                        stop_reason = StopReason::MAX_TOKENS;
-                        break;
-                    }
-                } else {
-                    stop_reason = StopReason::MAX_TOKENS;
-                    break;
-                }
-            }
-
-            LogitsView L = backend_.eval(&current_token, 1, P, params.logprobs, params.seq_id);
-            int32_t next_tok = -1;
-            if (pure_greedy) {
-                auto reds = reduce_rows(L, 1);
-                if (!reds.empty()) next_tok = reds[0].top_token;
-            } else {
-                const float* r0 = L.row(0);
-                float next_conf = 1.0f;
-                if (r0) next_tok = sampler_.sample(r0, P + 1, &next_conf);
-            }
-
-            sampler_.accept(current_token);
-            result.tokens.push_back(current_token);
-            result.total_blocks++;
-
-            if (tokenizer_.is_eog(current_token)) {
+    // Optional unit-test-only AR oracle (--debug-ar-oracle; strictly OFF by default)
+    if (params.debug_ar_oracle) {
+        std::vector<int32_t> toks;
+        toks.reserve(n_predict);
+        int32_t cur_tok = first_red.tok[0];
+        StopReason stop_reason = StopReason::MAX_TOKENS;
+        int iters = 0;
+        for (int step = 0; step < n_predict; ++step) {
+            toks.push_back(cur_tok);
+            iters++;
+            if (tokenizer_.is_eog(cur_tok)) {
                 stop_reason = StopReason::EOG;
-                if (callback) {
-                    StepEvent ev;
-                    ev.step = result.iterations;
-                    ev.committed_upto = static_cast<int>(result.tokens.size());
-                    ev.done = true;
-                    ev.reason = stop_reason;
-                    callback(ev);
-                }
                 break;
             }
-
-            result.text += tokenizer_.piece(current_token);
-
-            bool should_stop = false;
-            for (const auto& s : params.stop_strings) {
-                if (!s.empty() && result.text.size() >= s.size() &&
-                    result.text.compare(result.text.size() - s.size(), s.size(), s) == 0) {
-                    result.text.resize(result.text.size() - s.size());
-                    stop_reason = StopReason::STOP_STRING;
-                    should_stop = true;
-                    break;
-                }
-            }
-
-            if (!should_stop && static_cast<int>(result.tokens.size()) >= n_predict) {
-                stop_reason = StopReason::MAX_TOKENS;
-                should_stop = true;
-            }
-
-            if (callback) {
-                StepEvent ev;
-                ev.step = result.iterations;
-                ev.committed_upto = static_cast<int>(result.tokens.size());
-                ev.committed_new = { current_token };
-                ev.canvas = { next_tok };
-                ev.done = should_stop;
-                ev.reason = stop_reason;
-                if (!callback(ev)) {
-                    stop_reason = StopReason::CANCELLED;
-                    break;
-                }
-            }
-
-            if (should_stop) break;
-
-            P += 1;
-            current_token = next_tok;
+            if (step + 1 >= n_predict) break;
+            LogitsView lv = backend_.eval(&cur_tok, 1, P_0 + step, false, params.seq_id);
+            auto r = reduce_rows_top4(lv, 1);
+            cur_tok = sample_row(lv, 0, r[0]);
         }
-    } else {
-        // =========================================================================
-        // Pure Field-Driven Wave Diffusion Engine
-        // (Annealed S3 + Bidirectional Free-Energy Ripple + Island Crystallization)
-        // =========================================================================
-        constexpr float THETA_LOCK = 1.0f;
-        constexpr float THETA_WAKE = 0.85f;
-        constexpr float LAMBDA_FWD = 0.35f;
-        constexpr float LAMBDA_BACK = 0.45f;
-        constexpr float TAU_H = 0.72f;
-        constexpr float TAU_P = 0.20f;
-        constexpr float ETA_REPULSIVE = 0.50f;
-        constexpr int R_BACK = 2;
-        constexpr float ALPHA_MASK = 0.25f;
+        const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+        result.tokens = toks;
+        for (int32_t t : toks) if (!tokenizer_.is_eog(t)) result.text += tokenizer_.piece(t);
+        result.iterations = iters;
+        result.total_diffusion_passes = iters;
+        result.cumulative_active_work = static_cast<int>(toks.size());
+        result.total_blocks = iters;
+        result.avg_active_tokens_per_pass = 1.0;
+        result.avg_passes_per_block = 1.0;
+        result.tok_per_iter = iters > 0 ? static_cast<double>(toks.size()) / iters : 0.0;
+        result.total_time_ms = total_ms;
+        result.tok_per_s = total_ms > 0.0 ? (toks.size() * 1000.0 / total_ms) : 0.0;
+        result.stop_reason = stop_reason;
+        if (callback) {
+            StepEvent ev;
+            ev.step = iters;
+            ev.committed_upto = static_cast<int>(toks.size());
+            ev.committed_new = toks;
+            ev.canvas = toks;
+            ev.active_len = static_cast<int>(toks.size());
+            ev.done = true;
+            ev.reason = stop_reason;
+            ev.tok_per_s = result.tok_per_s;
+            ev.tok_per_iter = result.tok_per_iter;
+            callback(ev);
+        }
+        return result;
+    }
 
-        std::vector<CanvasSlot> canvas(n_predict);
-        canvas[0].tok1 = first_red.top_token;
-        canvas[0].tok2 = first_red.second_token;
-        canvas[0].p1 = first_red.top_prob;
-        canvas[0].p2 = first_red.second_prob;
-        canvas[0].entropy = first_red.entropy_estimate;
-        canvas[0].energy = 1.0f;
-        canvas[0].state = SlotState::SOFT_LOCKED;
-        canvas[0].in_kv = false;
-        canvas[0].passes = 1;
+    // 2. Configure Whole-Output Lock-Free Asynchronous Sparse Random-Block Canvas
+    const int b = std::max(1, std::min(8, params.block_size));
+    const int M = std::max(1, (n_predict + b - 1) / b);
+    const int L_padded = M * b;
+    const int k_req = std::max(1, std::min(4, params.sparse_blocks));
+    const int32_t fallback_tok = std::max<int32_t>(0, tokenizer_.pad_or_fallback());
 
-        const int32_t mask_id = tokenizer_.pad_or_fallback();
-        const bool is_hybrid_recr = backend_.is_recurrent_or_hybrid();
+    // Configure Async Sparse DeltaLog for recurrent/hybrid models (zero n_rs_seq snapshots!)
+    bool deltalog_ok = false;
+    if (backend_.is_recurrent_or_hybrid()) {
+        deltalog_ok = backend_.deltalog_configure(L_padded + b, /*n_checkpoints=*/16);
+        if (deltalog_ok) {
+            backend_.deltalog_capture_prompt();
+        }
+    }
 
-        // Wave width: W=8 on pure attention, W=6 on recurrent/hybrid models (n_rs_seq = 7)
-        const int max_W = is_hybrid_recr ? 6 : 8;
+    // Static padded KV window (rounded up to 256) so kq_mask->ne[0] stays constant -> 100% CUDA Graph hits
+    uint32_t cur_min_n_kv = static_cast<uint32_t>(std::min(backend_.n_ctx(), ((P_0 + std::min(L_padded, 256) + 255) / 256) * 256));
+    backend_.kv_set_min_n_kv(cur_min_n_kv);
 
-        int q_hard = 0;       // First slot not yet finalized to HARD_LOCKED
-        int q_active_min = 0; // Earliest slot not yet SOFT_LOCKED or HARD_LOCKED
-        bool should_stop = false;
+    // Allocate whole-output canvas [0, L_padded + 1) (extra +1 slot receives prediction from last position)
+    std::vector<AsyncCanvasSlot> canvas(static_cast<size_t>(L_padded + 1));
+    std::vector<AsyncBlockState> blocks(static_cast<size_t>(M));
+    std::vector<uint8_t> slot_in_kv(static_cast<size_t>(L_padded + 1), 0);
+    std::vector<uint8_t> slot_agreed(static_cast<size_t>(L_padded + 1), 0);
+    for (int m = 0; m < M; ++m) {
+        blocks[m].start_pos = m * b;
+        blocks[m].len = b;
+    }
 
-        std::vector<int32_t> wave_canvas_pos(max_W);
-        std::vector<int32_t> wave_tok1(max_W);
-        std::vector<int32_t> wave_tok2(max_W);
-        std::vector<int32_t> wave_pos(max_W);
-        std::vector<float> wave_w1(max_W);
-        std::vector<float> wave_w2(max_W);
-        std::vector<float> wave_wm(max_W);
+    // Initialize slot 0 from exact prefill posterior (remains 100% overwritable — NO locking!)
+    for (int c = 0; c < 4; ++c) {
+        canvas[0].tok[c]  = (first_red.tok[c] >= 0) ? first_red.tok[c] : fallback_tok;
+        canvas[0].prob[c] = first_red.prob[c];
+    }
+    canvas[0].entropy = first_red.entropy_estimate;
+    canvas[0].visits  = 1;
+    slot_agreed[0]    = 1;
 
-        auto get_tok_at = [&](int canvas_idx) -> int32_t {
-            if (canvas_idx >= 0 && canvas_idx < n_predict) {
-                return canvas[canvas_idx].tok1;
-            }
-            int prompt_idx = static_cast<int>(effective_prompt.size()) + canvas_idx;
-            if (prompt_idx >= 0 && prompt_idx < static_cast<int>(effective_prompt.size())) {
-                return effective_prompt[prompt_idx];
-            }
-            return -1;
+    // Seed virgin slots ONLY (visits == 0) using ContextTrie(12) / in-context n-gram transition prior
+    auto predict_prior_tok = [&](int p, ModelTransition* out_hit) -> int32_t {
+        if (out_hit) *out_hit = ModelTransition{};
+        auto prev_tok = [&](int offset) -> int32_t {
+            const int idx = p - offset;
+            if (idx >= 0) return (canvas[idx].tok[0] >= 0) ? canvas[idx].tok[0] : fallback_tok;
+            const int pr_idx = P_0 + idx;
+            return (pr_idx >= 0 && pr_idx < P_0) ? effective_prompt[pr_idx] : -1;
         };
+        const int32_t p1 = prev_tok(1);
+        const int32_t p2 = prev_tok(2);
+        const int32_t p3 = prev_tok(3);
 
-        while (q_hard < n_predict && result.iterations < max_iters && !should_stop) {
-            // Find earliest unconverged slot
-            q_active_min = q_hard;
-            while (q_active_min < n_predict && (canvas[q_active_min].state == SlotState::SOFT_LOCKED || canvas[q_active_min].state == SlotState::HARD_LOCKED)) {
-                q_active_min++;
+        // 1. Check longest suffix match via ContextTrie (up to 12 tokens) + NgramPool first!
+        if (guesser_) {
+            std::vector<int32_t> ctx_toks;
+            ctx_toks.reserve(12);
+            for (int off = 12; off >= 1; --off) {
+                int32_t t = prev_tok(off);
+                if (t >= 0) ctx_toks.push_back(t);
             }
-
-            if (q_active_min >= n_predict) {
-                // All slots up to n_predict reached locked state
-                while (q_hard < n_predict) {
-                    canvas[q_hard].state = SlotState::HARD_LOCKED;
-                    int32_t tok = canvas[q_hard].tok1;
-                    if (tok >= 0) {
-                        sampler_.accept(tok);
-                        result.tokens.push_back(tok);
-                        result.text += tokenizer_.piece(tok);
-                    }
-                    q_hard++;
-                }
-                break;
-            }
-
-            // Termination guarantee: if slot has undergone too many passes without locking, force lock to top candidate
-            int check_slot = is_hybrid_recr ? q_hard : q_active_min;
-            if (canvas[check_slot].passes >= default_max_diffusion_steps_ && canvas[check_slot].tok1 >= 0) {
-                canvas[check_slot].energy = 1.0f;
-                canvas[check_slot].state = SlotState::SOFT_LOCKED;
-                if (!is_hybrid_recr) continue;
-            }
-
-            // Context window shift if needed
-            if (P_0 + q_active_min + max_W >= backend_.n_ctx()) {
-                if (params.ctx_shift && backend_.supports_kv_shift()) {
-                    int n_keep = params.n_keep > 0 ? params.n_keep : 1;
-                    int n_discard = params.n_discard > 0 ? params.n_discard : std::max(1, (backend_.n_ctx() - n_keep) / 2);
-                    int cur_total = P_0 + q_active_min;
-                    if (n_discard > 0 && cur_total - n_discard >= n_keep) {
-                        backend_.kv_truncate(n_keep + n_discard, params.seq_id);
-                        backend_.kv_shift(params.seq_id, n_keep + n_discard, cur_total, -n_discard);
-                        P_0 -= n_discard;
-                    } else {
-                        stop_reason = StopReason::MAX_TOKENS;
-                        break;
-                    }
-                } else {
-                    stop_reason = StopReason::MAX_TOKENS;
-                    break;
-                }
-            }
-
-            // 1. Assemble active diffusion wave slots
-            int W = 0;
-            bool any_superpos = false;
-
-            if (is_hybrid_recr) {
-                // Recurrent / hybrid models: sequential evaluation starting at q_hard
-                int start_pos = q_hard;
-                int target_W = std::min(max_W, n_predict - start_pos);
-                for (int r = 0; r < target_W; ++r) {
-                    int pos = start_pos + r;
-                    wave_canvas_pos[r] = pos;
-                    int32_t cand1 = -1;
-                    int32_t cand2 = -1;
-
-                    if (r == 0 || canvas[pos].state == SlotState::SOFT_LOCKED || canvas[pos].state == SlotState::HARD_LOCKED) {
-                        cand1 = canvas[pos].tok1;
-                        cand2 = canvas[pos].tok2;
-                    } else {
-                        // Chained N-gram / Guesser continuation from previous slot in wave
-                        int32_t prev1 = wave_tok1[r - 1];
-                        int32_t prev2 = (r >= 2) ? wave_tok1[r - 2] : get_tok_at(pos - 2);
-                        int32_t prev3 = (r >= 3) ? wave_tok1[r - 3] : get_tok_at(pos - 3);
-
-                        if (prev3 >= 0 && prev2 >= 0 && prev1 >= 0) {
-                            auto it3 = trigram_table.find(hash_triple(prev3, prev2, prev1));
-                            if (it3 != trigram_table.end() && (it3->second.p1 >= 0.20f || it3->second.count >= 1)) {
-                                cand1 = it3->second.tok1;
-                                cand2 = it3->second.tok2;
-                            }
-                        }
-                        if (cand1 < 0 && prev2 >= 0 && prev1 >= 0) {
-                            auto it2 = bigram_table.find(hash_pair(prev2, prev1));
-                            if (it2 != bigram_table.end() && (it2->second.count >= 1 || it2->second.p1 >= 0.20f)) {
-                                cand1 = it2->second.tok1;
-                                cand2 = it2->second.tok2;
-                            }
-                        }
-                        if (cand1 < 0 && guesser_) {
-                            std::vector<int32_t> local_ctx;
-                            for (int k = std::min(15, pos); k >= 1; --k) {
-                                int wave_idx = (pos - k) - start_pos;
-                                if (wave_idx >= 0 && wave_idx < r) {
-                                    local_ctx.push_back(wave_tok1[wave_idx]);
-                                } else {
-                                    local_ctx.push_back(get_tok_at(pos - k));
-                                }
-                            }
-                            auto trie_g = guesser_->make_guesses(1, local_ctx);
-                            if (!trie_g.empty()) cand1 = trie_g[0];
-                        }
-                        if (cand1 < 0 && prev1 >= 0) {
-                            auto it1 = unigram_table.find(prev1);
-                            if (it1 != unigram_table.end()) {
-                                cand1 = it1->second.tok1;
-                                cand2 = it1->second.tok2;
-                            }
-                        }
-                        // Fall back to neural posterior from previous wave if available
-                        if (cand1 < 0 && canvas[pos].tok1 >= 0) {
-                            cand1 = canvas[pos].tok1;
-                            cand2 = canvas[pos].tok2;
-                        }
-
-                        if (cand1 >= 0 && !tokenizer_.is_eog(cand1)) {
-                            canvas[pos].tok1 = cand1;
-                            canvas[pos].tok2 = cand2;
-                            canvas[pos].p1 = 0.50f;
-                            canvas[pos].p2 = (cand2 >= 0 && cand2 != cand1) ? 0.30f : 0.0f;
-                            canvas[pos].entropy = 0.80f;
-                            canvas[pos].energy = 0.0f;
-                            canvas[pos].state = SlotState::ACTIVE;
-                        } else {
-                            cand1 = mask_id;
-                            cand2 = -1;
-                            canvas[pos].tok1 = mask_id;
-                            canvas[pos].tok2 = -1;
-                            canvas[pos].p1 = 0.0f;
-                            canvas[pos].p2 = 0.0f;
-                            canvas[pos].entropy = 1.0f;
-                            canvas[pos].energy = 0.0f;
-                            canvas[pos].state = SlotState::ACTIVE;
-                        }
-                    }
-
-                    wave_tok1[r] = cand1;
-                    wave_tok2[r] = (cand2 >= 0 && cand2 != cand1) ? cand2 : cand1;
-                    wave_pos[r] = P_0 + pos;
-
-                    float w1 = 1.0f, w2 = 0.0f, wm = 0.0f;
-                    if (r <= 1) {
-                        w1 = 1.0f;
-                        w2 = 0.0f;
-                        wm = 0.0f;
-                    } else {
-                        compute_annealed_weights(canvas[pos], ALPHA_MASK, w1, w2, wm);
-                    }
-                    wave_w1[r] = w1;
-                    wave_w2[r] = w2;
-                    wave_wm[r] = wm;
-                    if (w2 > 0.0f || wm > 0.0f) any_superpos = true;
-                    W++;
-                }
-            } else {
-                // Pure Attention models: non-sequential sparse leapfrogging of in_kv SOFT_LOCKED islands
-                int curr = (q_active_min > 0 && !canvas[q_active_min - 1].in_kv) ? (q_active_min - 1) : q_active_min;
-                while (W < max_W && curr < n_predict) {
-                    if (canvas[curr].state == SlotState::SOFT_LOCKED && canvas[curr].in_kv) {
-                        // If island is in KV and the next token is also in KV and SOFT_LOCKED, leapfrog!
-                        if (curr + 1 < n_predict && canvas[curr + 1].state == SlotState::SOFT_LOCKED && canvas[curr + 1].in_kv) {
-                            curr++;
-                            continue;
-                        }
-                    }
-
-                    int r = W;
-                    int pos = curr;
-                    wave_canvas_pos[r] = pos;
-                    int32_t cand1 = -1;
-                    int32_t cand2 = -1;
-
-                    if (r == 0 || canvas[pos].state == SlotState::SOFT_LOCKED || canvas[pos].state == SlotState::HARD_LOCKED) {
-                        cand1 = canvas[pos].tok1;
-                        cand2 = canvas[pos].tok2;
-                    } else {
-                        // Chained N-gram / Guesser continuation from previous slot in wave
-                        int32_t prev1 = wave_tok1[r - 1];
-                        int32_t prev2 = (r >= 2) ? wave_tok1[r - 2] : get_tok_at(pos - 2);
-                        int32_t prev3 = (r >= 3) ? wave_tok1[r - 3] : get_tok_at(pos - 3);
-
-                        if (prev3 >= 0 && prev2 >= 0 && prev1 >= 0) {
-                            auto it3 = trigram_table.find(hash_triple(prev3, prev2, prev1));
-                            if (it3 != trigram_table.end() && (it3->second.p1 >= 0.20f || it3->second.count >= 1)) {
-                                cand1 = it3->second.tok1;
-                                cand2 = it3->second.tok2;
-                            }
-                        }
-                        if (cand1 < 0 && prev2 >= 0 && prev1 >= 0) {
-                            auto it2 = bigram_table.find(hash_pair(prev2, prev1));
-                            if (it2 != bigram_table.end() && (it2->second.count >= 1 || it2->second.p1 >= 0.20f)) {
-                                cand1 = it2->second.tok1;
-                                cand2 = it2->second.tok2;
-                            }
-                        }
-                        if (cand1 < 0 && guesser_) {
-                            std::vector<int32_t> local_ctx;
-                            for (int k = std::min(15, pos); k >= 1; --k) {
-                                int wave_idx = (pos - k) - wave_canvas_pos[0];
-                                if (wave_idx >= 0 && wave_idx < r) {
-                                    local_ctx.push_back(wave_tok1[wave_idx]);
-                                } else {
-                                    local_ctx.push_back(get_tok_at(pos - k));
-                                }
-                            }
-                            auto trie_g = guesser_->make_guesses(1, local_ctx);
-                            if (!trie_g.empty()) cand1 = trie_g[0];
-                        }
-                        if (cand1 < 0 && prev1 >= 0) {
-                            auto it1 = unigram_table.find(prev1);
-                            if (it1 != unigram_table.end()) {
-                                cand1 = it1->second.tok1;
-                                cand2 = it1->second.tok2;
-                            }
-                        }
-                        // Fall back to neural posterior from previous wave if available
-                        if (cand1 < 0 && canvas[pos].tok1 >= 0) {
-                            cand1 = canvas[pos].tok1;
-                            cand2 = canvas[pos].tok2;
-                        }
-
-                        if (cand1 >= 0 && !tokenizer_.is_eog(cand1)) {
-                            canvas[pos].tok1 = cand1;
-                            canvas[pos].tok2 = cand2;
-                            canvas[pos].p1 = 0.50f;
-                            canvas[pos].p2 = (cand2 >= 0 && cand2 != cand1) ? 0.30f : 0.0f;
-                            canvas[pos].entropy = 0.80f;
-                            canvas[pos].energy = 0.0f;
-                            canvas[pos].state = SlotState::ACTIVE;
-                        } else {
-                            cand1 = mask_id;
-                            cand2 = -1;
-                            canvas[pos].tok1 = mask_id;
-                            canvas[pos].tok2 = -1;
-                            canvas[pos].p1 = 0.0f;
-                            canvas[pos].p2 = 0.0f;
-                            canvas[pos].entropy = 1.0f;
-                            canvas[pos].energy = 0.0f;
-                            canvas[pos].state = SlotState::ACTIVE;
-                        }
-                    }
-
-                    wave_tok1[r] = cand1;
-                    wave_tok2[r] = (cand2 >= 0 && cand2 != cand1) ? cand2 : cand1;
-                    wave_pos[r] = P_0 + pos;
-
-                    float w1 = 1.0f, w2 = 0.0f, wm = 0.0f;
-                    if (r <= 1) {
-                        w1 = 1.0f;
-                        w2 = 0.0f;
-                        wm = 0.0f;
-                    } else {
-                        compute_annealed_weights(canvas[pos], ALPHA_MASK, w1, w2, wm);
-                    }
-                    wave_w1[r] = w1;
-                    wave_w2[r] = w2;
-                    wave_wm[r] = wm;
-                    if (w2 > 0.0f || wm > 0.0f) any_superpos = true;
-                    W++;
-                    curr++;
-                }
-            }
-
-            if (W <= 0) break;
-
-            result.iterations++;
-            result.total_diffusion_passes++;
-            result.cumulative_active_work += W;
-
-            // 2. Evaluate active wave on GPU
-            // Use eval_superpos to maintain invariant batch.embd presence and 100% graph reuse
-            LogitsView L = backend_.eval_superpos(
-                wave_tok1.data(),
-                wave_tok2.data(),
-                mask_id,
-                wave_w1.data(),
-                wave_w2.data(),
-                wave_wm.data(),
-                W,
-                wave_pos.data(),
-                true,
-                params.seq_id
-            );
-
-            // 3. GPU Logits Reduction / Sampling
-            std::vector<kernels::LogitsReduction> reds = reduce_rows(L, W);
-            if (!pure_greedy) {
-                for (int r = 0; r < W && r < static_cast<int>(reds.size()); ++r) {
-                    const float* row = L.row(r);
-                    if (!row) row = backend_.get_logits_ith(r);
-                    if (row) {
-                        float conf = 1.0f;
-                        reds[r].top_token = sampler_.sample(row, wave_pos[r] + 1, &conf);
-                        reds[r].top_prob = conf;
-                    }
-                }
-            }
-
-            // 4. In-Place Field Update & Bidirectional Free-Energy Ripple
-            std::vector<TokenDiff> step_diffs;
-
-            for (int k = 0; k < W && k < static_cast<int>(reds.size()); ++k) {
-                int eval_pos = wave_canvas_pos[k];
-                const bool is_discrete = (wave_w1[k] >= 0.9999f && wave_w2[k] <= 1e-4f && wave_wm[k] <= 1e-4f);
-                canvas[eval_pos].in_kv = is_discrete;
-                canvas[eval_pos].kv_tok = is_discrete ? wave_tok1[k] : -1;
-                canvas[eval_pos].passes++;
-
-                int target_pos = eval_pos + 1;
-                if (target_pos >= n_predict) continue;
-
-                const auto& red = reds[k];
-                if (red.top_token < 0) continue;
-
-                bool matched_wave_cand = (k + 1 < W && wave_canvas_pos[k + 1] == target_pos && wave_tok1[k + 1] == red.top_token);
-
-                if (matched_wave_cand) {
-                    // Neural prediction verified the candidate token fed at target_pos!
-                    // This satisfies exact mathematical fixed-point equivalence: f(x) = x.
-                    canvas[target_pos].tok1 = red.top_token;
-                    canvas[target_pos].tok2 = red.second_token;
-                    canvas[target_pos].p1 = red.top_prob;
-                    canvas[target_pos].p2 = red.second_prob;
-                    canvas[target_pos].entropy = red.entropy_estimate;
-                    canvas[target_pos].energy = 1.0f;
-                    canvas[target_pos].state = SlotState::SOFT_LOCKED;
-                    canvas[target_pos].passes = 1;
-                } else if (canvas[target_pos].state == SlotState::MASKED || canvas[target_pos].passes == 0) {
-                    // First neural evaluation of target_pos
-                    canvas[target_pos].tok1 = red.top_token;
-                    canvas[target_pos].tok2 = red.second_token;
-                    canvas[target_pos].p1 = red.top_prob;
-                    canvas[target_pos].p2 = red.second_prob;
-                    canvas[target_pos].entropy = red.entropy_estimate;
-                    canvas[target_pos].energy = (k == 0) ? 1.0f : (red.top_prob * (1.0f - red.entropy_estimate));
-                    canvas[target_pos].state = (canvas[target_pos].energy >= THETA_LOCK) ? SlotState::SOFT_LOCKED : SlotState::ACTIVE;
-                    canvas[target_pos].passes = 1;
-                } else {
-                    // Multi-pass refinement of target_pos
-                    if (red.top_token == canvas[target_pos].tok1) {
-                        // Neural attractor agreement!
-                        canvas[target_pos].p1 = 0.65f * canvas[target_pos].p1 + 0.35f * red.top_prob;
-                        canvas[target_pos].p2 = 0.65f * canvas[target_pos].p2 + 0.35f * red.second_prob;
-                        canvas[target_pos].entropy = 0.65f * canvas[target_pos].entropy + 0.35f * red.entropy_estimate;
-                        float delta_agree = 0.35f * (1.0f - red.entropy_estimate);
-                        canvas[target_pos].energy = std::min(1.0f, 0.65f * canvas[target_pos].energy + 0.35f * red.top_prob + delta_agree);
-                        if (canvas[target_pos].energy >= THETA_LOCK) {
-                            canvas[target_pos].state = SlotState::SOFT_LOCKED;
-                        }
-                    } else {
-                        // Mode transition!
-                        float delta_f_mode = canvas[target_pos].energy + (1.0f - red.top_prob) * red.entropy_estimate;
-                        if (canvas[target_pos].passes >= 2) {
-                            TokenDiff diff;
-                            diff.pos = target_pos;
-                            diff.old_id = canvas[target_pos].tok1;
-                            diff.new_id = red.top_token;
-                            diff.old_text = tokenizer_.piece(canvas[target_pos].tok1);
-                            diff.new_text = tokenizer_.piece(red.top_token);
-                            diff.confidence = red.top_prob;
-                            step_diffs.push_back(std::move(diff));
-                        }
-
-                        canvas[target_pos].tok1 = red.top_token;
-                        canvas[target_pos].tok2 = red.second_token;
-                        canvas[target_pos].p1 = red.top_prob;
-                        canvas[target_pos].p2 = red.second_prob;
-                        canvas[target_pos].entropy = red.entropy_estimate;
-                        canvas[target_pos].energy = 0.35f * red.top_prob * (1.0f - red.entropy_estimate);
-                        canvas[target_pos].state = SlotState::ACTIVE;
-                        if (canvas[target_pos].in_kv) {
-                            backend_.kv_rm_range(P_0 + target_pos, P_0 + target_pos + 1);
-                            canvas[target_pos].in_kv = false;
-                        }
-
-                        // Forward Ripple
-                        int ripple_end = std::min(n_predict, target_pos + 16);
-                        for (int d = target_pos + 1; d < ripple_end; ++d) {
-                            if (canvas[d].state != SlotState::MASKED) {
-                                float damp = std::exp(-LAMBDA_FWD * delta_f_mode / static_cast<float>(d - target_pos));
-                                canvas[d].energy *= damp;
-                                if (canvas[d].state == SlotState::SOFT_LOCKED && canvas[d].energy < THETA_WAKE) {
-                                    canvas[d].state = SlotState::ACTIVE;
-                                    if (canvas[d].in_kv) {
-                                        backend_.kv_rm_range(P_0 + d, P_0 + d + 1);
-                                        canvas[d].in_kv = false;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Continuation Free-Energy Check & Backward Ripple
-                if (red.entropy_estimate > TAU_H && red.top_prob < TAU_P) {
-                    float delta_f_back = (red.entropy_estimate - TAU_H) + (TAU_P - red.top_prob);
-                    for (int up = target_pos - 1; up >= std::max(q_hard, target_pos - R_BACK); --up) {
-                        float damp = std::exp(-LAMBDA_BACK * delta_f_back / static_cast<float>(target_pos - up));
-                        canvas[up].energy *= damp;
-                        if (canvas[up].state == SlotState::SOFT_LOCKED && canvas[up].energy < THETA_WAKE) {
-                            canvas[up].state = SlotState::ACTIVE;
-                            if (canvas[up].in_kv) {
-                                backend_.kv_rm_range(P_0 + up, P_0 + up + 1);
-                                canvas[up].in_kv = false;
-                            }
-                        }
-                    }
-                    if (target_pos - 1 >= q_hard) {
-                        canvas[target_pos - 1].p1 *= std::exp(-ETA_REPULSIVE * delta_f_back);
-                    }
-                }
-            }
-
-            // 5. Finalize Verified HARD_LOCKED Prefix
-            std::vector<int32_t> newly_locked_tokens;
-
-            // Recompute q_active_min after ripples
-            q_active_min = q_hard;
-            while (q_active_min < n_predict && (canvas[q_active_min].state == SlotState::SOFT_LOCKED || canvas[q_active_min].state == SlotState::HARD_LOCKED)) {
-                q_active_min++;
-            }
-
-            while (q_hard < n_predict) {
-                if (canvas[q_hard].state != SlotState::SOFT_LOCKED || !canvas[q_hard].in_kv ||
-                    canvas[q_hard].kv_tok != canvas[q_hard].tok1) {
-                    break;
-                }
-                // Holdback check: for non-greedy sampling, slots within R_BACK wait if downstream entropy is high
-                if (!pure_greedy && q_hard >= q_active_min - R_BACK) {
-                    if (q_active_min < n_predict && canvas[q_active_min].entropy > TAU_H) {
-                        break;
-                    }
-                }
-
-                int32_t tok = canvas[q_hard].tok1;
-                if (tok < 0) break;
-
-                canvas[q_hard].state = SlotState::HARD_LOCKED;
-                sampler_.accept(tok);
-                result.tokens.push_back(tok);
-                newly_locked_tokens.push_back(tok);
-
-                int32_t prev1 = (q_hard >= 1) ? canvas[q_hard - 1].tok1 : get_tok_at(q_hard - 1);
-                int32_t prev2 = (q_hard >= 2) ? canvas[q_hard - 2].tok1 : get_tok_at(q_hard - 2);
-                int32_t next_tok = (q_hard + 1 < n_predict) ? canvas[q_hard + 1].tok1 : -1;
-                if (next_tok >= 0) {
-                    kernels::LogitsReduction red_info{next_tok, canvas[q_hard + 1].tok2, canvas[q_hard + 1].p1, canvas[q_hard + 1].p2, canvas[q_hard + 1].entropy, 0.0f, 0.0f};
-                    record_transition(prev2, prev1, tok, red_info);
-                }
-
-                if (tokenizer_.is_eog(tok)) {
-                    stop_reason = StopReason::EOG;
-                    should_stop = true;
-                    break;
-                }
-
-                result.text += tokenizer_.piece(tok);
-
-                for (const auto& s : params.stop_strings) {
-                    if (!s.empty() && result.text.size() >= s.size() &&
-                        result.text.compare(result.text.size() - s.size(), s.size(), s) == 0) {
-                        result.text.resize(result.text.size() - s.size());
-                        stop_reason = StopReason::STOP_STRING;
-                        should_stop = true;
-                        break;
-                    }
-                }
-                if (should_stop) break;
-
-                if (static_cast<int>(result.tokens.size()) >= n_predict) {
-                    stop_reason = StopReason::MAX_TOKENS;
-                    should_stop = true;
-                    break;
-                }
-
-                q_hard++;
-            }
-
-            // Recurrent state rollback for hybrid models
-            if (is_hybrid_recr) {
-                if (q_hard < n_predict) {
-                    backend_.kv_truncate(P_0 + q_hard, params.seq_id);
-                    for (int u = q_hard; u < n_predict; ++u) {
-                        canvas[u].in_kv = false;
-                    }
-                }
-            } else {
-                // Pure attention: remove any uncommitted active KV cells
-                for (int k = 0; k < W; ++k) {
-                    int p = wave_canvas_pos[k];
-                    if (canvas[p].state == SlotState::ACTIVE && canvas[p].in_kv) {
-                        backend_.kv_rm_range(P_0 + p, P_0 + p + 1, params.seq_id);
-                        canvas[p].in_kv = false;
-                    }
-                }
-            }
-
-            if (guesser_ && !newly_locked_tokens.empty()) {
-                guesser_->update_ngram(newly_locked_tokens);
-            }
-
-            result.total_blocks++;
-
-            if (callback && (!newly_locked_tokens.empty() || !step_diffs.empty() || should_stop)) {
-                StepEvent ev;
-                ev.step = result.iterations;
-                ev.committed_upto = static_cast<int>(result.tokens.size());
-                ev.committed_new = newly_locked_tokens;
-                ev.diffs = std::move(step_diffs);
-                ev.canvas.assign(wave_tok1.begin(), wave_tok1.begin() + W);
-                ev.done = should_stop;
-                ev.reason = stop_reason;
-                auto now = std::chrono::steady_clock::now();
-                double elapsed = std::chrono::duration<double, std::milli>(now - t_start).count();
-                ev.tok_per_s = elapsed > 0.0 ? (result.tokens.size() * 1000.0 / elapsed) : 0.0;
-                ev.tok_per_iter = result.iterations > 0 ? (static_cast<double>(result.tokens.size()) / result.iterations) : 0.0;
-                if (!callback(ev)) {
-                    stop_reason = StopReason::CANCELLED;
-                    should_stop = true;
+            if (!ctx_toks.empty()) {
+                auto g_out = guesser_->make_guesses(1, ctx_toks);
+                if (!g_out.empty() && g_out[0] >= 0 && g_out[0] != fallback_tok) {
+                    return g_out[0];
                 }
             }
         }
+
+        // 2. Fallback to live neural transition table (3-gram -> 2-gram -> 1-gram)
+        const ModelTransition* hit = nullptr;
+        if (p3 >= 0 && p2 >= 0 && p1 >= 0) {
+            auto it = trigram_table.find(hash_triple(p3, p2, p1));
+            if (it != trigram_table.end()) hit = &it->second;
+        }
+        if (!hit && p2 >= 0 && p1 >= 0) {
+            auto it = bigram_table.find(hash_pair(p2, p1));
+            if (it != bigram_table.end()) hit = &it->second;
+        }
+        if (!hit && p1 >= 0) {
+            auto it = unigram_table.find(p1);
+            if (it != unigram_table.end()) hit = &it->second;
+        }
+        if (hit && hit->tok[0] >= 0) {
+            if (out_hit) *out_hit = *hit;
+            return hit->tok[0];
+        }
+        return -1;
+    };
+
+    auto seed_virgin_range = [&](int from_p, int to_p) {
+        for (int p = std::max(1, from_p); p < std::min(L_padded, to_p); ++p) {
+            if (canvas[p].visits > 0) continue; // Zero Field Amnesia: NEVER touch visited neural slots!
+            ModelTransition hit;
+            int32_t guess = predict_prior_tok(p, &hit);
+            if (hit.tok[0] >= 0) {
+                for (int c = 0; c < 4; ++c) {
+                    canvas[p].tok[c]  = (hit.tok[c] >= 0) ? hit.tok[c] : hit.tok[0];
+                    canvas[p].prob[c] = hit.prob[c];
+                }
+                continue;
+            }
+            if (guess < 0) {
+                const int32_t p1 = (p - 1 >= 0) ? canvas[p - 1].tok[0] : fallback_tok;
+                guess = (p1 >= 0 && !tokenizer_.is_eog(p1)) ? p1 : fallback_tok;
+            }
+            canvas[p].tok[0] = guess;
+            canvas[p].prob[0] = 0.25f;
+        }
+    };
+
+    // Dynamic Soft EOG-Bounded Active Span M_active (100% Overwritable!)
+    int M_active = params.canvas_eog_trim
+        ? std::min(M, std::max(k_req, k_req * 2))
+        : M;
+    int ngram_indexed_upto = 0;
+    seed_virgin_range(1, M_active * b);
+
+    auto recompute_block_stats = [&](int m) {
+        auto& blk = blocks[m];
+        float sum_h = 0.0f;
+        float sum_err = 0.0f;
+        int unagreed = 0;
+        bool eog = false;
+        const int p0 = blk.start_pos;
+        const int p1 = std::min(L_padded, p0 + blk.len);
+        const int cnt = std::max(1, p1 - p0);
+        for (int p = p0; p < p1; ++p) {
+            sum_h += canvas[p].entropy;
+            sum_err += (1.0f - std::clamp(canvas[p].prob[0], 0.0f, 1.0f));
+            if (!slot_agreed[p]) unagreed++;
+            if (canvas[p].tok[0] >= 0 && tokenizer_.is_eog(canvas[p].tok[0])) {
+                eog = true;
+            }
+        }
+        blk.mean_entropy = sum_h / static_cast<float>(cnt);
+        blk.mean_err     = sum_err / static_cast<float>(cnt);
+        blk.fp_resid     = static_cast<float>(unagreed) / static_cast<float>(cnt);
+        blk.has_eog      = eog;
+    };
+    for (int m = 0; m < M_active; ++m) recompute_block_stats(m);
+
+    // Budget & Boltzmann / Gibbs sampling state
+    const int max_iters = (params.max_iters > 0)
+        ? params.max_iters
+        : std::max(64, n_predict + 64);
+
+    Xoshiro256pp rng(static_cast<uint64_t>(params.sampling.seed) ^ 0x9e3779b97f4a7c15ULL);
+    const float w_H   = 0.20f;
+    const float w_FP  = 2.6f;
+    const float w_S   = 2.4f;
+    const float w_V   = 1.8f;
+    const float w_age = 0.10f;
+    const float beta  = std::max(0.1f, params.boltzmann_beta);
+    const float eps_floor = std::max(1e-4f, params.boltzmann_floor);
+
+    std::deque<float> recent_flip_rates;
+    int total_passes = 0;
+    int total_block_evals = 0;
+    int cumulative_active_work = 0;
+    StopReason stop_reason = StopReason::MAX_TOKENS;
+
+    const bool profile_pass = (std::getenv("DIFFUSION_PROFILE_PASS") != nullptr);
+    double prof_kv_ms = 0.0, prof_dl_ms = 0.0, prof_fwd_ms = 0.0, prof_red_ms = 0.0, prof_cpu_ms = 0.0;
+
+    // Reusable per-pass host buffers (zero heap allocation inside loop!)
+    std::vector<int32_t> sel_blocks;
+    std::vector<int32_t> block_starts;
+    std::vector<int32_t> custom_pos;
+    std::vector<int32_t> tok1, tok2, tok3, tok4;
+    std::vector<float>   w1, w2, w3, w4;
+    std::vector<std::pair<float, int32_t>> gumbel_keys;
+    sel_blocks.reserve(4);
+    block_starts.reserve(4);
+    gumbel_keys.reserve(static_cast<size_t>(M));
+
+    // 3. Main Lock-Free Asynchronous Sparse Random-Block Diffusion Loop
+    for (int iter = 1; iter <= max_iters; ++iter) {
+        // Grow static padded KV window in 256-token increments only when active canvas crosses boundary
+        const uint32_t needed_kv = static_cast<uint32_t>(std::min(backend_.n_ctx(), ((P_0 + M_active * b + 255) / 256) * 256));
+        if (needed_kv > cur_min_n_kv) {
+            cur_min_n_kv = needed_kv;
+            backend_.kv_set_min_n_kv(cur_min_n_kv);
+        }
+
+        const int k = std::min(M_active, k_req);
+        const int W_sparse = k * b;
+
+        // 3a. Boltzmann / Gibbs Free-Energy Weighted Random Block Sampling (Gumbel-top-k without replacement)
+        // Find earliest unsettled block (for causal-wave energy shaping; NEVER locks any earlier block!)
+        int earliest_unsettled = M_active;
+        for (int m = 0; m < M_active; ++m) {
+            if (blocks[m].visits == 0 || blocks[m].fp_resid > 0.05f || blocks[m].staleness > 0.15f) {
+                earliest_unsettled = m;
+                break;
+            }
+        }
+
+        gumbel_keys.clear();
+        float sum_free_energy = 0.0f;
+        for (int m = 0; m < M_active; ++m) {
+            const auto& blk = blocks[m];
+            const float unvisited = (blk.visits == 0) ? 1.0f : 0.0f;
+            const float age = std::min(1.0f, static_cast<float>(iter - static_cast<int>(blk.last_pass)) / static_cast<float>(std::max(1, M_active)));
+
+            float F_m = w_V * unvisited + w_FP * blk.fp_resid + w_S * blk.staleness
+                      + w_H * blk.mean_entropy * (blk.fp_resid > 0.0f || blk.staleness > 0.05f ? 1.0f : 0.15f)
+                      + w_age * age;
+
+            if (m >= earliest_unsettled) {
+                const int dist = m - earliest_unsettled;
+                if (dist == 0) {
+                    F_m += 2.6f; // Primary causal wavefront block
+                } else if (dist < k) {
+                    F_m += 1.4f; // Parallel wavefront lookahead block(s)
+                } else {
+                    // Damp far-future unready blocks so compute focuses on causally ready wavefront
+                    // (remains strictly > 0 + eps_floor so any block can still be sampled!)
+                    F_m *= std::exp(-1.1f * static_cast<float>(dist - k + 1));
+                }
+            }
+            sum_free_energy += F_m;
+
+            const float score = std::exp(std::min(12.0f, beta * F_m)) + eps_floor;
+            const float u = rng.next_unit();
+            const float gumbel = -std::log(-std::log(u));
+            const float key = std::log(score) + gumbel;
+            gumbel_keys.emplace_back(key, m);
+        }
+        const float mean_F = sum_free_energy / static_cast<float>(std::max(1, M_active));
+
+        std::nth_element(gumbel_keys.begin(), gumbel_keys.begin() + k, gumbel_keys.end(),
+                         [](const auto& a, const auto& b_item) { return a.first > b_item.first; });
+        sel_blocks.clear();
+        for (int j = 0; j < k; ++j) {
+            sel_blocks.push_back(gumbel_keys[j].second);
+        }
+        // Sort selected blocks ascending by position for causal consistency
+        std::sort(sel_blocks.begin(), sel_blocks.end());
+
+        // 3b. Prepare dKV-Cache (selective per-block refresh) & Async Sparse DeltaLog
+        block_starts.clear();
+        custom_pos.resize(static_cast<size_t>(W_sparse));
+        tok1.resize(static_cast<size_t>(W_sparse));
+        tok2.resize(static_cast<size_t>(W_sparse));
+        tok3.resize(static_cast<size_t>(W_sparse));
+        tok4.resize(static_cast<size_t>(W_sparse));
+        w1.resize(static_cast<size_t>(W_sparse));
+        w2.resize(static_cast<size_t>(W_sparse));
+        w3.resize(static_cast<size_t>(W_sparse));
+        w4.resize(static_cast<size_t>(W_sparse));
+
+        const auto tp0 = std::chrono::steady_clock::now();
+        bool all_discrete = true;
+        for (int j = 0; j < k; ++j) {
+            const int m = sel_blocks[j];
+            int p0 = blocks[m].start_pos;
+
+            // Wavefront alignment: when evaluating the primary unsettled wavefront block (and not
+            // revisiting an earlier block via Boltzmann eps_floor or staleness), align the b-token
+            // window to start at (first_unagreed - 1) so all b slots perform fresh forward work
+            // without wasting slots re-running already-agreed interior tokens. Zero token locking:
+            // any earlier block m < earliest_unsettled still runs at its exact [m*b, m*b+b) range!
+            if (m == earliest_unsettled && blocks[m].staleness <= 0.15f) {
+                int first_unagreed = -1;
+                const int scan_end = M_active * b;
+                for (int p = std::max(1, blocks[m].start_pos); p < scan_end; ++p) {
+                    if (!slot_agreed[p]) {
+                        first_unagreed = p;
+                        break;
+                    }
+                }
+                if (first_unagreed >= 1) {
+                    int max_p0 = M_active * b - b;
+                    if (j + 1 < k) {
+                        max_p0 = std::min(max_p0, blocks[sel_blocks[j + 1]].start_pos - b);
+                    }
+                    p0 = std::max(0, std::min(first_unagreed - 1, max_p0));
+                }
+            }
+            block_starts.push_back(p0);
+
+            // dKV-Cache: remove ONLY previously populated KV cells inside [p0, p0 + b)
+            bool any_in_kv = false;
+            for (int r = 0; r < b; ++r) {
+                if (slot_in_kv[p0 + r]) { any_in_kv = true; break; }
+            }
+            if (any_in_kv) {
+                backend_.kv_rm_range(P_0 + p0, P_0 + p0 + b, params.seq_id);
+            }
+
+            for (int r = 0; r < b; ++r) {
+                const int idx = j * b + r;
+                const int p = p0 + r;
+                custom_pos[idx] = P_0 + p;
+                const int m_owner = std::min(M - 1, p / b);
+                int32_t st_tok[4];
+                float   st_w[4];
+                compute_soft_thinking_weights(canvas[p], blocks[m_owner].staleness, fallback_tok, st_tok, st_w);
+                tok1[idx] = st_tok[0]; tok2[idx] = st_tok[1]; tok3[idx] = st_tok[2]; tok4[idx] = st_tok[3];
+                w1[idx]   = st_w[0];   w2[idx]   = st_w[1];   w3[idx]   = st_w[2];   w4[idx]   = st_w[3];
+                if (st_w[0] < 0.9999f) all_discrete = false;
+            }
+        }
+        const auto tp1 = std::chrono::steady_clock::now();
+
+        if (deltalog_ok) {
+            backend_.deltalog_prepare_blocks(block_starts.data(), k, b);
+        }
+        const auto tp2 = std::chrono::steady_clock::now();
+
+        // 3c. Single Parallel Forward Pass across all k selected sparse blocks (W_sparse = k * b tokens)
+        // Fast discrete path avoids 14 redundant superpos cudaMemcpy stalls when all active tokens are sharp.
+        LogitsView lv = all_discrete
+            ? backend_.eval_custom_pos(tok1.data(), W_sparse, custom_pos.data(), /*want_all=*/true, params.seq_id)
+            : backend_.eval_superpos_top4(
+                tok1.data(), tok2.data(), tok3.data(), tok4.data(),
+                w1.data(), w2.data(), w3.data(), w4.data(),
+                W_sparse, custom_pos.data(), /*want_all=*/true, params.seq_id);
+        const auto tp3 = std::chrono::steady_clock::now();
+
+        auto preds = reduce_rows_top4(lv, W_sparse);
+        const auto tp4 = std::chrono::steady_clock::now();
+        if (profile_pass) {
+            prof_kv_ms  += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+            prof_dl_ms  += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+            prof_fwd_ms += std::chrono::duration<double, std::milli>(tp3 - tp2).count();
+            prof_red_ms += std::chrono::duration<double, std::milli>(tp4 - tp3).count();
+        }
+        total_passes++;
+        total_block_evals += k;
+        cumulative_active_work += W_sparse;
+
+        // 3d. Apply Posterior Updates, Emit TokenDiffs, Propagate Forward Causal & Backward Continuation Ripples
+        // CRITICAL: Clear pre-pass staleness for all evaluated blocks BEFORE ripple propagation
+        // so ripples from an earlier co-sampled block m_0 into m_1 > m_0 are NEVER erased!
+        for (int j = 0; j < k; ++j) {
+            const int m = sel_blocks[j];
+            const int p0 = block_starts[j];
+            for (int r = 0; r < b; ++r) slot_in_kv[p0 + r] = 1;
+            const int m_lo = std::max(0, p0 / b);
+            const int m_hi = std::min(M_active - 1, (p0 + b - 1) / b);
+            for (int mm = m_lo; mm <= m_hi; ++mm) {
+                blocks[mm].in_kv = true;
+                blocks[mm].visits++;
+                blocks[mm].last_pass = static_cast<uint32_t>(iter);
+                blocks[mm].staleness = 0.0f;
+            }
+            blocks[m].staleness = 0.0f;
+            if (blocks[m].visits == 0) blocks[m].visits = 1;
+            blocks[m].last_pass = static_cast<uint32_t>(iter);
+        }
+
+        std::vector<TokenDiff> step_diffs;
+        int pass_flips = 0;
+        int earliest_dirty_pos = INT32_MAX;
+
+        for (int j = 0; j < k; ++j) {
+            const int m = sel_blocks[j];
+            const int p0 = block_starts[j];
+
+            int interior_flips = 0;
+            int boundary_flip  = 0;
+            float kl_shift_sum = 0.0f;
+            bool upstream_flipped_in_blk = false;
+            const bool base_consistent = (p0 == 0) || (slot_agreed[p0] != 0);
+
+            for (int r = 0; r < b; ++r) {
+                const int row = j * b + r;
+                const int target_p = p0 + r + 1;
+                if (target_p >= L_padded) continue;
+
+                kernels::LogitsReduction4 red = preds[static_cast<size_t>(row)];
+                if (!pure_greedy) {
+                    const int32_t sampled = sample_row(lv, row, red);
+                    if (sampled >= 0 && sampled != red.tok[0]) {
+                        red.tok[0] = sampled;
+                    }
+                }
+                if (red.tok[0] < 0) red.tok[0] = fallback_tok;
+
+                // Record in-context neural transitions only when input token was causally consistent
+                const int cur_p = p0 + r;
+                if (base_consistent && !upstream_flipped_in_blk) {
+                    const int32_t c_tok = tok1[static_cast<size_t>(row)];
+                    const int32_t p1 = (cur_p >= 1) ? canvas[cur_p - 1].tok[0] : (P_0 >= 1 ? effective_prompt[P_0 - 1] : -1);
+                    const int32_t p2 = (cur_p >= 2) ? canvas[cur_p - 2].tok[0] : (P_0 >= 2 ? effective_prompt[P_0 - 2] : -1);
+                    record_transition(p2, p1, c_tok, red);
+                }
+
+                // If an earlier slot inside THIS block already flipped, this row's neural output
+                // was conditioned on the OLD wrong token -> prefer ContextTrie/ModelTransition match on NEW prefix!
+                if (upstream_flipped_in_blk) {
+                    ModelTransition prior_hit;
+                    const int32_t prior_tok = predict_prior_tok(target_p, &prior_hit);
+                    if (prior_tok >= 0 && !tokenizer_.is_eog(prior_tok)) {
+                        red.tok[0] = prior_tok;
+                        if (prior_hit.tok[0] >= 0) {
+                            for (int c = 0; c < 4; ++c) {
+                                red.tok[c] = (prior_hit.tok[c] >= 0) ? prior_hit.tok[c] : prior_tok;
+                                red.prob[c] = prior_hit.prob[c];
+                            }
+                        } else {
+                            red.prob[0] = 0.55f;
+                        }
+                    }
+                }
+
+                auto& dst = canvas[target_p];
+                const int32_t old_tok = dst.tok[0];
+                const bool tok_changed = (old_tok != red.tok[0]);
+                const bool flipped = (dst.visits == 0) || tok_changed;
+
+                // Causally consistent prediction: target_p now holds the exact neural prediction
+                // from an agreed prefix! (Still 100% overwritable — NO locking!)
+                if (base_consistent && !upstream_flipped_in_blk) {
+                    slot_agreed[target_p] = 1;
+                } else {
+                    slot_agreed[target_p] = 0;
+                }
+
+                if (!flipped) {
+                    // Smooth posterior blend when top-1 agrees (NO locking!)
+                    for (int c = 0; c < 4; ++c) {
+                        dst.tok[c]  = (red.tok[c] >= 0) ? red.tok[c] : red.tok[0];
+                        dst.prob[c] = 0.5f * dst.prob[c] + 0.5f * red.prob[c];
+                    }
+                    dst.entropy = 0.5f * dst.entropy + 0.5f * red.entropy_estimate;
+                    dst.stable_streak = static_cast<uint16_t>(std::min<int>(65535, dst.stable_streak + 1));
+                } else {
+                    const float p_old = std::max(1e-4f, dst.prob[0]);
+                    const float p_new = std::max(1e-4f, red.prob[0]);
+                    kl_shift_sum += std::abs(p_new - p_old);
+                    for (int c = 0; c < 4; ++c) {
+                        dst.tok[c]  = (red.tok[c] >= 0) ? red.tok[c] : red.tok[0];
+                        dst.prob[c] = red.prob[c];
+                    }
+                    dst.entropy = red.entropy_estimate;
+                    dst.stable_streak = 0;
+
+                    if (tok_changed) {
+                        pass_flips++;
+                        if (r < b - 1) {
+                            interior_flips++;
+                            upstream_flipped_in_blk = true;
+                        } else {
+                            boundary_flip++;
+                        }
+                        earliest_dirty_pos = std::min(earliest_dirty_pos, target_p);
+                        if (callback) {
+                            step_diffs.push_back(TokenDiff{target_p, old_tok, red.tok[0], "", "", red.prob[0]});
+                        }
+                    }
+                }
+                dst.visits = static_cast<uint16_t>(std::min<int>(65535, dst.visits + 1));
+            }
+
+            // If an earlier revisit flipped a token, mark all downstream slots > earliest_dirty_pos un-agreed
+            // so downstream blocks causally re-verify against the newly overwritten token!
+            if (m < earliest_unsettled && (interior_flips + boundary_flip) > 0 && earliest_dirty_pos < L_padded) {
+                for (int p_dn = earliest_dirty_pos + 1; p_dn < M_active * b; ++p_dn) {
+                    slot_agreed[p_dn] = 0;
+                }
+            }
+
+            const int m_lo = std::max(0, p0 / b);
+            const int m_hi = std::min(M_active - 1, (p0 + b) / b);
+            for (int mm = m_lo; mm <= m_hi; ++mm) {
+                recompute_block_stats(mm);
+            }
+
+            // Forward causal staleness ripple to downstream blocks when an earlier block overwrote tokens
+            const int total_block_flips = interior_flips + boundary_flip;
+            if (total_block_flips > 0 && m < earliest_unsettled) {
+                const float delta_F = (static_cast<float>(total_block_flips) / static_cast<float>(b)) * (1.2f + kl_shift_sum);
+                const int dn_end = std::min(M_active, m + 8);
+                for (int m_dn = m + 1; m_dn < dn_end; ++m_dn) {
+                    const float ripple = delta_F * std::exp(-0.55f * static_cast<float>(m_dn - m));
+                    if (ripple > 0.08f) {
+                        blocks[m_dn].staleness += ripple;
+                    }
+                }
+            }
+
+            // Backward continuation ripple: if block m exhibits extreme perplexity spike on a fresh pass, nudge m-1!
+            if (blocks[m].visits <= 2 && blocks[m].mean_entropy > 0.85f && blocks[m].mean_err > 0.88f && m > 0) {
+                blocks[m - 1].staleness += 0.30f * (blocks[m].mean_entropy - 0.85f);
+            }
+        }
+
+        // Feed newly agreed prefix immediately into ContextTrie(12) + NgramPool and refresh downstream virgin slots!
+        if (guesser_) {
+            int agreed_toks = 0;
+            const int span_lim = M_active * b;
+            while (agreed_toks < span_lim && slot_agreed[agreed_toks]) {
+                agreed_toks++;
+            }
+            if (agreed_toks > ngram_indexed_upto) {
+                std::vector<int32_t> chunk;
+                chunk.reserve(static_cast<size_t>(agreed_toks - ngram_indexed_upto));
+                for (int p = ngram_indexed_upto; p < agreed_toks && p < L_padded; ++p) {
+                    if (canvas[p].tok[0] >= 0) chunk.push_back(canvas[p].tok[0]);
+                }
+                if (!chunk.empty()) guesser_->update_ngram(chunk);
+                ngram_indexed_upto = agreed_toks;
+            }
+        }
+        if (earliest_dirty_pos < INT32_MAX) {
+            // Re-seed any unvisited downstream slots using the newly updated prefix!
+            seed_virgin_range(earliest_dirty_pos + 1, M_active * b);
+        }
+
+        // Lazy DeltaLog checkpoint invalidation downstream of earliest flipped position
+        if (deltalog_ok && earliest_dirty_pos < INT32_MAX) {
+            backend_.deltalog_invalidate_from(earliest_dirty_pos);
+        }
+
+        // 3e. Dynamic Soft EOG Horizon Management (100% Overwritable!)
+        if (params.canvas_eog_trim) {
+            int earliest_eog_blk = -1;
+            for (int m = 0; m < M_active; ++m) {
+                if (blocks[m].has_eog && blocks[m].visits >= 1 && blocks[m].fp_resid <= 0.05f) {
+                    earliest_eog_blk = m;
+                    break;
+                }
+            }
+            if (earliest_eog_blk >= 0) {
+                // Keep 1-2 mutable trailing blocks after EOG so EOG itself can still be overwritten away
+                M_active = std::min(M, std::max(k_req, earliest_eog_blk + 2));
+            } else if (M_active < M) {
+                // Expand active span smoothly once prefix up to M_active - k_req is settled
+                int unsettled_prefix = 0;
+                const int check_end = std::max(1, M_active - k_req);
+                for (int m = 0; m < check_end; ++m) {
+                    if (blocks[m].visits == 0 || blocks[m].fp_resid > 0.05f || blocks[m].staleness > 0.15f) {
+                        unsettled_prefix++;
+                    }
+                }
+                if (unsettled_prefix == 0) {
+                    const int old_active = M_active;
+                    M_active = std::min(M, M_active + std::max(k_req * 2, 2));
+                    seed_virgin_range(old_active * b, M_active * b);
+                    for (int m = old_active; m < M_active; ++m) recompute_block_stats(m);
+                }
+            }
+        }
+
+        // Track rolling flip rate
+        const float flip_rate = static_cast<float>(pass_flips) / static_cast<float>(std::max(1, W_sparse));
+        const size_t flip_win = static_cast<size_t>(std::max(4, M_active / 4));
+        recent_flip_rates.push_back(flip_rate);
+        while (recent_flip_rates.size() > flip_win) recent_flip_rates.pop_front();
+        float rolling_flip = 0.0f;
+        for (float f : recent_flip_rates) rolling_flip += f;
+        rolling_flip /= static_cast<float>(std::max<size_t>(1, recent_flip_rates.size()));
+
+        // 3f. Global Approximate Fast-Exit Equilibrium Check across [0, M_active)
+        // Measures true fixed-point convergence (fp_resid + staleness + flip stability) WITHOUT token locking!
+        bool all_visited = true;
+        float sum_fp_resid = 0.0f;
+        float max_fp_resid = 0.0f;
+        float max_stale = 0.0f;
+        bool has_confirmed_eog = false;
+
+        for (int m = 0; m < M_active; ++m) {
+            if (blocks[m].visits == 0) all_visited = false;
+            sum_fp_resid += blocks[m].fp_resid;
+            max_fp_resid = std::max(max_fp_resid, blocks[m].fp_resid);
+            max_stale = std::max(max_stale, blocks[m].staleness);
+            if (blocks[m].has_eog && blocks[m].visits >= 1 && blocks[m].fp_resid <= 0.05f) {
+                has_confirmed_eog = true;
+            }
+        }
+        const float mean_fp_resid = sum_fp_resid / static_cast<float>(std::max(1, M_active));
+
+        const bool span_complete = (!params.canvas_eog_trim) || (M_active == M) || has_confirmed_eog;
+        const bool equilibrium = all_visited && span_complete &&
+                                 (mean_fp_resid <= params.eq_err_thresh) &&
+                                 (max_fp_resid <= 0.25f) &&
+                                 (max_stale <= 0.15f) &&
+                                 (pass_flips == 0 || rolling_flip <= 0.02f);
+
+        // Emit live progress event (whole canvas, non-final)
+        if (callback && !equilibrium) {
+            const double el_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+            StepEvent ev;
+            ev.step = iter;
+            ev.active_len = std::min(n_predict, M_active * b);
+            ev.committed_upto = 0; // Zero premature locking!
+            ev.updated_blocks = sel_blocks;
+            ev.mean_free_energy = mean_F;
+            ev.diffs = std::move(step_diffs);
+            ev.canvas.resize(static_cast<size_t>(ev.active_len));
+            for (int p = 0; p < ev.active_len; ++p) ev.canvas[p] = canvas[p].tok[0];
+            ev.done = false;
+            ev.tok_per_iter = static_cast<double>(ev.active_len) / static_cast<double>(total_passes);
+            ev.tok_per_s = el_ms > 0.0 ? (ev.active_len * 1000.0 / el_ms) : 0.0;
+            if (!callback(ev)) {
+                stop_reason = StopReason::CANCELLED;
+                break;
+            }
+        }
+
+        if (equilibrium) {
+            stop_reason = has_confirmed_eog ? StopReason::EOG : StopReason::MAX_TOKENS;
+            break;
+        }
     }
 
-    if (result.iterations >= max_iters && stop_reason == StopReason::NONE) {
-        stop_reason = StopReason::MAX_TOKENS;
+    // 4. Finalize Converged Canvas (trim at earliest EOG or stop string or n_predict)
+    const int final_limit = std::min(n_predict, M_active * b);
+    result.tokens.reserve(static_cast<size_t>(final_limit));
+    for (int p = 0; p < final_limit; ++p) {
+        const int32_t tok = (canvas[p].tok[0] >= 0) ? canvas[p].tok[0] : fallback_tok;
+        result.tokens.push_back(tok);
+        if (tokenizer_.is_eog(tok)) {
+            stop_reason = StopReason::EOG;
+            break;
+        }
+        result.text += tokenizer_.piece(tok);
+        if (!params.stop_strings.empty() && check_stop_strings(result.text, params.stop_strings)) {
+            stop_reason = StopReason::STOP_STRING;
+            break;
+        }
     }
 
-    auto t_end = std::chrono::steady_clock::now();
-    result.total_time_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-    result.tok_per_iter = result.iterations > 0 ? (static_cast<double>(result.tokens.size()) / result.iterations) : 0.0;
-    result.tok_per_s = result.total_time_ms > 0.0 ? (result.tokens.size() * 1000.0 / result.total_time_ms) : 0.0;
+    const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    if (profile_pass && total_passes > 0) {
+        const double inv_p = 1.0 / static_cast<double>(total_passes);
+        const double sum_p = prof_kv_ms + prof_dl_ms + prof_fwd_ms + prof_red_ms;
+        prof_cpu_ms = std::max(0.0, total_ms - sum_p);
+        std::cerr << "[profile_pass] passes=" << total_passes
+                  << " total=" << (total_ms * inv_p) << "ms/pass"
+                  << " | kv=" << (prof_kv_ms * inv_p)
+                  << " dl=" << (prof_dl_ms * inv_p)
+                  << " fwd=" << (prof_fwd_ms * inv_p)
+                  << " red=" << (prof_red_ms * inv_p)
+                  << " other=" << (prof_cpu_ms * inv_p) << " ms/pass\n";
+    }
+    result.iterations = total_passes;
+    result.total_diffusion_passes = total_passes;
+    result.cumulative_active_work = cumulative_active_work;
+    result.total_blocks = total_block_evals;
+    result.avg_active_tokens_per_pass = total_passes > 0 ? static_cast<double>(cumulative_active_work) / total_passes : 0.0;
+    result.avg_passes_per_block = M_active > 0 ? static_cast<double>(total_block_evals) / static_cast<double>(M_active) : 0.0;
+    result.tok_per_iter = total_passes > 0 ? static_cast<double>(result.tokens.size()) / static_cast<double>(total_passes) : 0.0;
+    result.total_time_ms = total_ms;
+    result.tok_per_s = total_ms > 0.0 ? (static_cast<double>(result.tokens.size()) * 1000.0 / total_ms) : 0.0;
     result.stop_reason = stop_reason;
 
-    if (result.total_diffusion_passes > 0) {
-        result.avg_active_tokens_per_pass = static_cast<double>(result.cumulative_active_work) / result.total_diffusion_passes;
-    }
-    if (result.total_blocks > 0) {
-        result.avg_passes_per_block = static_cast<double>(result.total_diffusion_passes) / result.total_blocks;
+    if (callback) {
+        StepEvent ev;
+        ev.step = total_passes;
+        ev.committed_upto = static_cast<int>(result.tokens.size());
+        ev.committed_new = result.tokens;
+        ev.canvas = result.tokens;
+        ev.active_len = static_cast<int>(result.tokens.size());
+        ev.mean_free_energy = 0.0f;
+        ev.done = true;
+        ev.reason = stop_reason;
+        ev.tok_per_s = result.tok_per_s;
+        ev.tok_per_iter = result.tok_per_iter;
+        callback(ev);
     }
 
     return result;

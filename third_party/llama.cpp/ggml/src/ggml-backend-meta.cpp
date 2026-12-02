@@ -1499,7 +1499,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
     const size_t n_simple_bufts = ggml_backend_meta_buft_n_bufts(buft);
 
     const ggml_init_params params = {
-        /*.mem_size   =*/ 1024*1024*ggml_tensor_overhead(), // FIXME
+        /*.mem_size   =*/ 64*1024*ggml_tensor_overhead(), // 65536 tensors per simple buffer (~24 MiB instead of 385 MiB)
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -1608,6 +1608,7 @@ struct ggml_backend_meta_context {
     std::vector<ggml_tensor *>  nodes_aux;
     size_t                      n_reduce_steps;
     int                         max_nnodes    = 0;
+    int                         max_sub_nodes = 0;
     size_t                      max_tmp_size  = 0;
     size_t                      max_subgraphs = 0;
     size_t                      n_subgraphs   = 0;
@@ -1813,8 +1814,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
             stc.simple_tensors.clear();
         }
-        size_t n_subgraphs  = 0;
-        size_t max_tmp_size = 0;
+        size_t n_subgraphs       = 0;
+        int    cur_max_sub_nodes = 0;
+        size_t max_tmp_size      = 0;
 
         for (size_t j = 0; j < n_backends; j++) {
             auto & bcj = backend_ctx->backend_configs[j];
@@ -1972,6 +1974,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     auto & bcj = backend_ctx->backend_configs[j];
                     bcj.cgraphs[n_subgraphs].offset = i_start;
                 }
+                cur_max_sub_nodes = std::max(cur_max_sub_nodes, i + 1 - i_start);
                 n_subgraphs++;
                 i_start = i + 1;
             }
@@ -1991,11 +1994,12 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             backend_ctx->max_tmp_size = max_tmp_size;
         }
 
-        if (max_nnodes_raised || n_subgraphs > backend_ctx->max_subgraphs) {
+        if (cur_max_sub_nodes > backend_ctx->max_sub_nodes || n_subgraphs > backend_ctx->max_subgraphs) {
             backend_ctx->max_subgraphs = std::max(backend_ctx->max_subgraphs, n_subgraphs);
+            backend_ctx->max_sub_nodes = std::max(backend_ctx->max_sub_nodes, std::max(cur_max_sub_nodes, 64));
             const size_t n_nodes_per_device = 3 * backend_ctx->n_reduce_steps; // tmp + ADD (+zeroing) graph per step and device
             const size_t n_cgraphs_per_device = 2 * backend_ctx->n_reduce_steps; // ADD ( + zeroing) graph per step and device
-            const size_t mem_per_device_graphs_main = backend_ctx->max_subgraphs*ggml_graph_overhead_custom(backend_ctx->max_nnodes, cgraph->grads);
+            const size_t mem_per_device_graphs_main = backend_ctx->max_subgraphs*ggml_graph_overhead_custom(backend_ctx->max_sub_nodes, cgraph->grads);
             const size_t mem_per_device_graphs_aux = n_cgraphs_per_device*backend_ctx->max_subgraphs*ggml_graph_overhead_custom(1, cgraph->grads);
             const size_t mem_per_device_nodes_aux = n_nodes_per_device*backend_ctx->max_subgraphs*ggml_tensor_overhead();
             const ggml_init_params params = {
@@ -2006,8 +2010,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             backend_ctx->ctx.reset(ggml_init(params));
             for (size_t j = 0; j < n_backends; j++) {
                 auto & bcj = backend_ctx->backend_configs[j];
-                for (size_t i = 0; i < n_subgraphs; i++) {
-                    bcj.cgraphs[i].cgraph_main = ggml_new_graph_custom(backend_ctx->ctx.get(), cgraph->n_nodes, /*grads =*/ false);
+                for (size_t i = 0; i < backend_ctx->max_subgraphs; i++) {
+                    bcj.cgraphs[i].cgraph_main = ggml_new_graph_custom(backend_ctx->ctx.get(), backend_ctx->max_sub_nodes, /*grads =*/ false);
                 }
             }
             backend_ctx->cgraphs_aux.resize(n_backends*n_cgraphs_per_device*backend_ctx->max_subgraphs);
@@ -2263,4 +2267,46 @@ ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, siz
     GGML_ASSERT(ggml_backend_is_meta(meta_backend));
     const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) meta_backend->context;
     return backend_ctx->backend_configs[index].backend;
+}
+
+int32_t ggml_backend_meta_get_tensor_shards(
+        ggml_backend_t backend,
+        const struct ggml_tensor * tensor,
+        struct ggml_backend_meta_tensor_shard * out_shards,
+        int32_t max_shards) {
+    if (!backend || !tensor || !out_shards || max_shards <= 0) {
+        return 0;
+    }
+    if (!ggml_backend_is_meta(backend) || !tensor->buffer || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return 0;
+    }
+    const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ true);
+
+    if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+        const ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
+        if (!st || !st->data) return 0;
+        out_shards[0].data    = st->data;
+        out_shards[0].backend = ggml_backend_meta_simple_backend(backend, 0);
+        out_shards[0].ne0     = st->ne[0];
+        out_shards[0].offset0 = 0;
+        return 1;
+    }
+    if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1) {
+        const int dim = (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0) ? 0 : 1;
+        int32_t count = 0;
+        int64_t running_off = 0;
+        for (size_t j = 0; j < n_backends && count < max_shards; ++j) {
+            const ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+            if (!st || !st->data || st->ne[dim] <= 0) continue;
+            out_shards[count].data    = st->data;
+            out_shards[count].backend = ggml_backend_meta_simple_backend(backend, j);
+            out_shards[count].ne0     = st->ne[dim];
+            out_shards[count].offset0 = running_off;
+            running_off += st->ne[dim];
+            count++;
+        }
+        return count;
+    }
+    return 0;
 }

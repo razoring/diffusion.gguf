@@ -1,1052 +1,1256 @@
 #include "marlin_repack.cuh"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 
 namespace {
 
-constexpr int MARLIN_TILE_M = 16;
-constexpr int MARLIN_TILE_K = 256;
-constexpr size_t MARLIN_POOL_THRESHOLD = 64ULL * 1024ULL * 1024ULL;
-
-static __device__ __constant__ int8_t c_marlin_iq4nl[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+struct MarlinKey {
+    int32_t      dev;
+    const void * ptr;
+    bool operator==(const MarlinKey & o) const { return dev == o.dev && ptr == o.ptr; }
 };
 
-struct MarlinDeviceRegistry {
-    std::mutex mtx;
-    std::unordered_map<uintptr_t, size_t> ptrs;
+struct MarlinKeyHash {
+    size_t operator()(const MarlinKey & k) const {
+        return std::hash<const void *>()(k.ptr) ^ (size_t(k.dev) * 0x9e3779b97f4a7c15ULL);
+    }
 };
 
-static MarlinDeviceRegistry g_marlin_reg[GGML_CUDA_MAX_DEVICES];
+struct MarlinRegistry {
+    std::mutex mutex;
+    std::unordered_map<MarlinKey, ggml_cuda_marlin_meta, MarlinKeyHash> map;
+};
 
-static __device__ __forceinline__ void get_scale_min_u32(int j, uint32_t q0, uint32_t q1, uint32_t q2, uint8_t & d, uint8_t & m) {
-    // q0 = scales[0..3], q1 = scales[4..7], q2 = scales[8..11]
-    if (j < 4) {
-        d = (uint8_t) ((q0 >> (8 * j)) & 63u);
-        m = (uint8_t) ((q1 >> (8 * j)) & 63u);
-    } else {
-        const int s = j - 4;
-        const uint32_t b_hi = (q2 >> (8 * s)) & 0xFFu;
-        const uint32_t b_q0 = (q0 >> (8 * s)) & 0xFFu;
-        const uint32_t b_q1 = (q1 >> (8 * s)) & 0xFFu;
-        d = (uint8_t) ((b_hi & 0xFu) | ((b_q0 >> 6) << 4));
-        m = (uint8_t) ((b_hi >>  4) | ((b_q1 >> 6) << 4));
+static MarlinRegistry & marlin_reg() {
+    static MarlinRegistry r;
+    return r;
+}
+
+// ============================================================================
+// Byte-Exact Marlin Super-Tile Structs (16 rows x 256 cols == 16 * native size)
+// ============================================================================
+
+struct alignas(16) marlin_tile_q4_K {
+    half2    dm[16];          //   64 B
+    uint32_t scales[16 * 3];  //  192 B (3 x uint32 per row for 32-bit coalesced load)
+    uint2    qs[8 * 32];      // 2048 B
+};
+static_assert(sizeof(marlin_tile_q4_K) == 16 * sizeof(block_q4_K), "marlin_tile_q4_K size mismatch");
+
+struct alignas(16) marlin_tile_q5_K {
+    half2    dm[16];          //   64 B
+    uint32_t scales[16 * 3];  //  192 B
+    uint16_t qh[8 * 32];      //  512 B
+    uint2    qs[8 * 32];      // 2048 B
+};
+static_assert(sizeof(marlin_tile_q5_K) == 16 * sizeof(block_q5_K), "marlin_tile_q5_K size mismatch");
+
+struct alignas(16) marlin_tile_iq4_xs {
+    half     d[16];           //   32 B
+    uint16_t scales_h[16];    //   32 B
+    uint32_t scales_l[16];    //   64 B (1 x uint32 per row)
+    uint2    qs[8 * 32];      // 2048 B
+};
+static_assert(sizeof(marlin_tile_iq4_xs) == 16 * sizeof(block_iq4_xs), "marlin_tile_iq4_xs size mismatch");
+
+struct alignas(16) marlin_tile_q6_K {
+    half     d[16];           //   32 B
+    uint4    scales[16];      //  256 B (1 x uint4 = 16 int8 per row)
+    uint32_t qh[8 * 32];      // 1024 B
+    uint2    ql[8 * 32];      // 2048 B
+};
+static_assert(sizeof(marlin_tile_q6_K) == 16 * sizeof(block_q6_K), "marlin_tile_q6_K size mismatch");
+
+struct alignas(16) marlin_tile_q8_0 {
+    half  d[16][8];           //  256 B (row-major [16][8] -> 1 x uint4 load per row!)
+    uint4 qs[8 * 32];         // 4096 B
+};
+static_assert(sizeof(marlin_tile_q8_0) == 16 * 8 * sizeof(block_q8_0), "marlin_tile_q8_0 size mismatch");
+
+struct alignas(16) marlin_tile_q4_0 {
+    half  d[16][8];           //  256 B (row-major [16][8] -> 1 x uint4 load per row!)
+    uint2 qs[8 * 32];         // 2048 B
+};
+static_assert(sizeof(marlin_tile_q4_0) == 16 * 8 * sizeof(block_q4_0), "marlin_tile_q4_0 size mismatch");
+
+__device__ __forceinline__ int marlin_lane_k(int sb, int lane, int idx) {
+    const int tid = lane & 3;
+    return sb * 32 + ((idx & 4) << 2) + ((idx & 2) << 2) + tid * 2 + (idx & 1);
+}
+
+// ============================================================================
+// Native Block Element Extractors
+// ============================================================================
+
+__device__ __forceinline__ uint8_t extract_q4_K_nibble(const block_q4_K & b, int k) {
+    const int chunk = k >> 6;
+    const int rem   = k & 63;
+    const uint8_t byte = b.qs[chunk * 32 + (rem & 31)];
+    return (rem < 32) ? (byte & 0x0F) : (byte >> 4);
+}
+
+__device__ __forceinline__ uint8_t extract_q5_K_low(const block_q5_K & b, int k) {
+    const int chunk = k >> 6;
+    const int rem   = k & 63;
+    const uint8_t byte = b.qs[chunk * 32 + (rem & 31)];
+    return (rem < 32) ? (byte & 0x0F) : (byte >> 4);
+}
+
+__device__ __forceinline__ uint8_t extract_q5_K_high(const block_q5_K & b, int k) {
+    return (b.qh[k & 31] >> (k >> 5)) & 1;
+}
+
+__device__ __forceinline__ uint8_t extract_iq4_xs_nibble(const block_iq4_xs & b, int k) {
+    const int sb  = k >> 5;
+    const int rem = k & 31;
+    const uint8_t byte = b.qs[sb * 16 + (rem & 15)];
+    return (rem < 16) ? (byte & 0x0F) : (byte >> 4);
+}
+
+__device__ __forceinline__ void extract_q6_K_parts(const block_q6_K & b, int k, uint8_t & lo4, uint8_t & hi2) {
+    const int half128 = k >> 7;
+    const int rem128  = k & 127;
+    const int q32     = rem128 >> 5;
+    const int l       = rem128 & 31;
+    const uint8_t * ql = b.ql + half128 * 64;
+    const uint8_t * qh = b.qh + half128 * 32;
+    const uint8_t ql_byte = (q32 == 0 || q32 == 2) ? ql[l] : ql[l + 32];
+    lo4 = (q32 < 2) ? (ql_byte & 0x0F) : (ql_byte >> 4);
+    hi2 = (qh[l] >> (q32 * 2)) & 0x03;
+}
+
+__device__ __forceinline__ uint8_t extract_q4_0_nibble(const block_q4_0 * row_blocks, int k) {
+    const int sb  = k >> 5;
+    const int rem = k & 31;
+    const uint8_t byte = row_blocks[sb].qs[rem & 15];
+    return (rem < 16) ? (byte & 0x0F) : (byte >> 4);
+}
+
+__device__ __forceinline__ uint8_t extract_q8_0_byte(const block_q8_0 * row_blocks, int k) {
+    return (uint8_t) row_blocks[k >> 5].qs[k & 31];
+}
+
+// ============================================================================
+// One-Time Load-Time GPU Repack Kernels
+// ============================================================================
+
+__global__ void repack_q4_K_kernel(const block_q4_K * __restrict__ src, marlin_tile_q4_K * __restrict__ dst, int64_t n_tiles_k, int64_t n_tiles_m) {
+    const int64_t tk = blockIdx.x;
+    const int64_t tm = blockIdx.y;
+    const int     lane = threadIdx.x;
+    if (tk >= n_tiles_k || tm >= n_tiles_m) return;
+
+    marlin_tile_q4_K & out = dst[tm * n_tiles_k + tk];
+    if (lane < 16) {
+        const block_q4_K & b = src[(tm * 16 + lane) * n_tiles_k + tk];
+        out.dm[lane] = b.dm;
+        uint8_t * dst_sc = reinterpret_cast<uint8_t *>(&out.scales[lane * 3]);
+        for (int i = 0; i < 12; ++i) dst_sc[i] = b.scales[i];
+    }
+
+    const int group = lane >> 2;
+    const block_q4_K & b0 = src[(tm * 16 + group) * n_tiles_k + tk];
+    const block_q4_K & b1 = src[(tm * 16 + group + 8) * n_tiles_k + tk];
+    for (int sb = 0; sb < 8; ++sb) {
+        uint32_t w0 = 0, w1 = 0;
+#pragma unroll
+        for (int idx = 0; idx < 8; ++idx) {
+            const int k = marlin_lane_k(sb, lane, idx);
+            w0 |= uint32_t(extract_q4_K_nibble(b0, k)) << (idx * 4);
+            w1 |= uint32_t(extract_q4_K_nibble(b1, k)) << (idx * 4);
+        }
+        out.qs[sb * 32 + lane] = make_uint2(w0, w1);
     }
 }
 
-template <ggml_type type>
-static __device__ __forceinline__ size_t marlin_tile_bytes() {
-    if constexpr (type == GGML_TYPE_Q4_K)   return MARLIN_TILE_M * sizeof(block_q4_K);
-    if constexpr (type == GGML_TYPE_Q5_K)   return MARLIN_TILE_M * sizeof(block_q5_K);
-    if constexpr (type == GGML_TYPE_Q6_K)   return MARLIN_TILE_M * sizeof(block_q6_K);
-    if constexpr (type == GGML_TYPE_IQ4_XS) return MARLIN_TILE_M * sizeof(block_iq4_xs);
-    if constexpr (type == GGML_TYPE_Q8_0)   return MARLIN_TILE_M * (MARLIN_TILE_K / QK8_0) * sizeof(block_q8_0);
-    if constexpr (type == GGML_TYPE_Q4_0)   return MARLIN_TILE_M * (MARLIN_TILE_K / QK4_0) * sizeof(block_q4_0);
-    if constexpr (type == GGML_TYPE_IQ4_NL) return MARLIN_TILE_M * (MARLIN_TILE_K / QK4_NL) * sizeof(block_iq4_nl);
-    return 0;
-}
+__global__ void repack_q5_K_kernel(const block_q5_K * __restrict__ src, marlin_tile_q5_K * __restrict__ dst, int64_t n_tiles_k, int64_t n_tiles_m) {
+    const int64_t tk = blockIdx.x;
+    const int64_t tm = blockIdx.y;
+    const int     lane = threadIdx.x;
+    if (tk >= n_tiles_k || tm >= n_tiles_m) return;
 
-template <ggml_type type>
-static __device__ __forceinline__ int fetch_quant_val(
-        const char * __restrict__ src_row, int k, int & extra_bits) {
-    extra_bits = 0;
-    if constexpr (type == GGML_TYPE_Q4_K) {
-        const block_q4_K * b = (const block_q4_K *) src_row;
-        const int il = k >> 6;
-        const int is = k >> 5;
-        const int q_idx = 32 * il + (k & 31);
-        const int shift = (is & 1) ? 4 : 0;
-        return (b->qs[q_idx] >> shift) & 0xF;
-    } else if constexpr (type == GGML_TYPE_Q5_K) {
-        const block_q5_K * b = (const block_q5_K *) src_row;
-        const int il = k >> 6;
-        const int is = k >> 5;
-        const int rem = k & 31;
-        const int q_idx = 32 * il + rem;
-        const int shift = (is & 1) ? 4 : 0;
-        extra_bits = (b->qh[rem] >> is) & 1;
-        return (b->qs[q_idx] >> shift) & 0xF;
-    } else if constexpr (type == GGML_TYPE_Q6_K) {
-        const block_q6_K * b = (const block_q6_K *) src_row;
-        const int ip = k >> 7;
-        const int rem = k & 127;
-        const int qtr = rem >> 5;
-        const int il = rem & 31;
-        const int ql_idx = 64 * ip + ((qtr & 1) ? 32 : 0) + il;
-        const int ql_shift = (qtr >= 2) ? 4 : 0;
-        const int qh_idx = 32 * ip + il;
-        const int qh_shift = 2 * qtr;
-        extra_bits = (b->qh[qh_idx] >> qh_shift) & 3;
-        return (b->ql[ql_idx] >> ql_shift) & 0xF;
-    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
-        const block_iq4_xs * b = (const block_iq4_xs *) src_row;
-        const int ib = k >> 5;
-        const int rem = k & 31;
-        const uint8_t byte_q = b->qs[16 * ib + (rem & 15)];
-        return (rem < 16) ? (byte_q & 0xF) : (byte_q >> 4);
-    } else if constexpr (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_IQ4_NL) {
-        const block_q4_0 * b = (const block_q4_0 *) src_row;
-        const int ib = k >> 5;
-        const int rem = k & 31;
-        const uint8_t byte_q = b[ib].qs[rem & 15];
-        return (rem < 16) ? (byte_q & 0xF) : (byte_q >> 4);
-    } else if constexpr (type == GGML_TYPE_Q8_0) {
-        const block_q8_0 * b = (const block_q8_0 *) src_row;
-        const int ib = k >> 5;
-        const int rem = k & 31;
-        return (int) (uint8_t) ((int) b[ib].qs[rem] + 128);
+    marlin_tile_q5_K & out = dst[tm * n_tiles_k + tk];
+    if (lane < 16) {
+        const block_q5_K & b = src[(tm * 16 + lane) * n_tiles_k + tk];
+        out.dm[lane] = b.dm;
+        uint8_t * dst_sc = reinterpret_cast<uint8_t *>(&out.scales[lane * 3]);
+        for (int i = 0; i < 12; ++i) dst_sc[i] = b.scales[i];
     }
-    return 0;
-}
 
-template <ggml_type type>
-static __global__ void marlin_repack_tile_kernel(
-        const char * __restrict__ src,
-        char * __restrict__ dst,
-        int n_tk,
-        int n_tm,
-        int64_t row_bytes) {
-    const int tk = blockIdx.x;
-    const int tm = blockIdx.y;
-    const int lane = threadIdx.x;
-
-    const int r0 = tm * MARLIN_TILE_M;
-    const size_t t_bytes = marlin_tile_bytes<type>();
-    const size_t tile_idx = (size_t) tm * (size_t) n_tk + (size_t) tk;
-    char * tile_dst = dst + tile_idx * t_bytes;
-
-    const size_t sb_bytes = t_bytes / MARLIN_TILE_M;
-    const char * src_tile = src + (size_t) r0 * (size_t) row_bytes + (size_t) tk * sb_bytes;
-
-    const int g = lane >> 2;
-    const int t = lane & 3;
-
-    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
-        if (lane < MARLIN_TILE_M) {
-            const char * srow = src_tile + (size_t) lane * (size_t) row_bytes;
-            uint4 meta;
-            memcpy(&meta, srow, sizeof(meta));
-            *((uint4 *) tile_dst + lane) = meta;
+    const int group = lane >> 2;
+    const block_q5_K & b0 = src[(tm * 16 + group) * n_tiles_k + tk];
+    const block_q5_K & b1 = src[(tm * 16 + group + 8) * n_tiles_k + tk];
+    for (int sb = 0; sb < 8; ++sb) {
+        uint32_t w0 = 0, w1 = 0;
+        uint16_t h0 = 0, h1 = 0;
+#pragma unroll
+        for (int idx = 0; idx < 8; ++idx) {
+            const int k = marlin_lane_k(sb, lane, idx);
+            w0 |= uint32_t(extract_q5_K_low(b0, k))  << (idx * 4);
+            w1 |= uint32_t(extract_q5_K_low(b1, k))  << (idx * 4);
+            h0 |= uint16_t(extract_q5_K_high(b0, k)) << idx;
+            h1 |= uint16_t(extract_q5_K_high(b1, k)) << idx;
         }
-        uint4 * q_dst = (uint4 *) (tile_dst + 256);
-
-        const char * r_a = src_tile + (size_t) g * (size_t) row_bytes;
-        const char * r_b = src_tile + (size_t) (g + 8) * (size_t) row_bytes;
-        uint32_t h_words[4] = {0, 0, 0, 0};
-
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            uint32_t w[4];
-            uint32_t h32 = 0;
-#pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int k0 = (4 * s + p) * 16 + 2 * t;
-                int e0, e1, e2, e3, e4, e5, e6, e7;
-                const int q0 = fetch_quant_val<type>(r_a, k0 + 0, e0);
-                const int q1 = fetch_quant_val<type>(r_a, k0 + 1, e1);
-                const int q2 = fetch_quant_val<type>(r_b, k0 + 0, e2);
-                const int q3 = fetch_quant_val<type>(r_b, k0 + 1, e3);
-                const int q4 = fetch_quant_val<type>(r_a, k0 + 8, e4);
-                const int q5 = fetch_quant_val<type>(r_a, k0 + 9, e5);
-                const int q6 = fetch_quant_val<type>(r_b, k0 + 8, e6);
-                const int q7 = fetch_quant_val<type>(r_b, k0 + 9, e7);
-                w[p] = (uint32_t) q0 | ((uint32_t) q2 << 4) | ((uint32_t) q4 << 8) | ((uint32_t) q6 << 12) |
-                       ((uint32_t) q1 << 16) | ((uint32_t) q3 << 20) | ((uint32_t) q5 << 24) | ((uint32_t) q7 << 28);
-                if constexpr (type == GGML_TYPE_Q5_K) {
-                    const uint32_t hb = (uint32_t) e0 | ((uint32_t) e2 << 1) | ((uint32_t) e4 << 2) | ((uint32_t) e6 << 3) |
-                                        ((uint32_t) e1 << 4) | ((uint32_t) e3 << 5) | ((uint32_t) e5 << 6) | ((uint32_t) e7 << 7);
-                    h32 |= (hb << (8 * p));
-                }
-            }
-            q_dst[s * 32 + lane] = make_uint4(w[0], w[1], w[2], w[3]);
-            if constexpr (type == GGML_TYPE_Q5_K) {
-                h_words[s] = h32;
-            }
-        }
-        if constexpr (type == GGML_TYPE_Q5_K) {
-            uint4 * qh_dst = (uint4 *) (tile_dst + 256 + 2048);
-            qh_dst[lane] = make_uint4(h_words[0], h_words[1], h_words[2], h_words[3]);
-        }
-    } else if constexpr (type == GGML_TYPE_IQ4_XS) {
-        if (lane < MARLIN_TILE_M) {
-            const char * srow = src_tile + (size_t) lane * (size_t) row_bytes;
-            uint2 meta;
-            memcpy(&meta, srow, sizeof(meta));
-            *((uint2 *) tile_dst + lane) = meta;
-        }
-        uint4 * q_dst = (uint4 *) (tile_dst + 128);
-        const char * r_a = src_tile + (size_t) g * (size_t) row_bytes;
-        const char * r_b = src_tile + (size_t) (g + 8) * (size_t) row_bytes;
-
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            uint32_t w[4];
-#pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int k0 = (4 * s + p) * 16 + 2 * t;
-                int dummy;
-                const int q0 = fetch_quant_val<type>(r_a, k0 + 0, dummy);
-                const int q1 = fetch_quant_val<type>(r_a, k0 + 1, dummy);
-                const int q2 = fetch_quant_val<type>(r_b, k0 + 0, dummy);
-                const int q3 = fetch_quant_val<type>(r_b, k0 + 1, dummy);
-                const int q4 = fetch_quant_val<type>(r_a, k0 + 8, dummy);
-                const int q5 = fetch_quant_val<type>(r_a, k0 + 9, dummy);
-                const int q6 = fetch_quant_val<type>(r_b, k0 + 8, dummy);
-                const int q7 = fetch_quant_val<type>(r_b, k0 + 9, dummy);
-                // Keep linear nibble order (q0,q2,q4,q6 | q1,q3,q5,q7) so extraction is uniform!
-                w[p] = (uint32_t) q0 | ((uint32_t) q2 << 4) | ((uint32_t) q4 << 8) | ((uint32_t) q6 << 12) |
-                       ((uint32_t) q1 << 16) | ((uint32_t) q3 << 20) | ((uint32_t) q5 << 24) | ((uint32_t) q7 << 28);
-            }
-            q_dst[s * 32 + lane] = make_uint4(w[0], w[1], w[2], w[3]);
-        }
-    } else if constexpr (type == GGML_TYPE_Q6_K) {
-        if (lane < MARLIN_TILE_M) {
-            const block_q6_K * srow = (const block_q6_K *) (src_tile + (size_t) lane * (size_t) row_bytes);
-            *((ggml_half *) tile_dst + lane) = srow->d;
-            uint4 sc;
-            memcpy(&sc, srow->scales, sizeof(sc));
-            *((uint4 *) (tile_dst + 32) + lane) = sc;
-        }
-        uint4 * q_dst  = (uint4 *) (tile_dst + 288);
-        uint2 * qh_dst = (uint2 *) (tile_dst + 288 + 2048);
-
-        const char * r_a = src_tile + (size_t) g * (size_t) row_bytes;
-        const char * r_b = src_tile + (size_t) (g + 8) * (size_t) row_bytes;
-
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            uint32_t w[4];
-            uint32_t h32[2] = {0, 0};
-#pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int k0 = (4 * s + p) * 16 + 2 * t;
-                int e0, e1, e2, e3, e4, e5, e6, e7;
-                const int q0 = fetch_quant_val<type>(r_a, k0 + 0, e0);
-                const int q1 = fetch_quant_val<type>(r_a, k0 + 1, e1);
-                const int q2 = fetch_quant_val<type>(r_b, k0 + 0, e2);
-                const int q3 = fetch_quant_val<type>(r_b, k0 + 1, e3);
-                const int q4 = fetch_quant_val<type>(r_a, k0 + 8, e4);
-                const int q5 = fetch_quant_val<type>(r_a, k0 + 9, e5);
-                const int q6 = fetch_quant_val<type>(r_b, k0 + 8, e6);
-                const int q7 = fetch_quant_val<type>(r_b, k0 + 9, e7);
-                w[p] = (uint32_t) q0 | ((uint32_t) q2 << 4) | ((uint32_t) q4 << 8) | ((uint32_t) q6 << 12) |
-                       ((uint32_t) q1 << 16) | ((uint32_t) q3 << 20) | ((uint32_t) q5 << 24) | ((uint32_t) q7 << 28);
-                const uint32_t h16 = (uint32_t) e0 | ((uint32_t) e2 << 2) | ((uint32_t) e4 << 4) | ((uint32_t) e6 << 6) |
-                                     ((uint32_t) e1 << 8) | ((uint32_t) e3 << 10) | ((uint32_t) e5 << 12) | ((uint32_t) e7 << 14);
-                h32[p >> 1] |= (h16 << (16 * (p & 1)));
-            }
-            q_dst[s * 32 + lane] = make_uint4(w[0], w[1], w[2], w[3]);
-            qh_dst[s * 32 + lane] = make_uint2(h32[0], h32[1]);
-        }
-    } else if constexpr (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_IQ4_NL) {
-        if (lane < MARLIN_TILE_M) {
-            const block_q4_0 * srow = (const block_q4_0 *) (src_tile + (size_t) lane * (size_t) row_bytes);
-            ggml_half ds[8];
-#pragma unroll
-            for (int ib = 0; ib < 8; ++ib) {
-                ds[ib] = srow[ib].d;
-            }
-            uint4 d4;
-            memcpy(&d4, ds, sizeof(d4));
-            *((uint4 *) tile_dst + lane) = d4;
-        }
-        uint4 * q_dst = (uint4 *) (tile_dst + 256);
-        const char * r_a = src_tile + (size_t) g * (size_t) row_bytes;
-        const char * r_b = src_tile + (size_t) (g + 8) * (size_t) row_bytes;
-
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            uint32_t w[4];
-#pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int k0 = (4 * s + p) * 16 + 2 * t;
-                int dummy;
-                const int q0 = fetch_quant_val<type>(r_a, k0 + 0, dummy);
-                const int q1 = fetch_quant_val<type>(r_a, k0 + 1, dummy);
-                const int q2 = fetch_quant_val<type>(r_b, k0 + 0, dummy);
-                const int q3 = fetch_quant_val<type>(r_b, k0 + 1, dummy);
-                const int q4 = fetch_quant_val<type>(r_a, k0 + 8, dummy);
-                const int q5 = fetch_quant_val<type>(r_a, k0 + 9, dummy);
-                const int q6 = fetch_quant_val<type>(r_b, k0 + 8, dummy);
-                const int q7 = fetch_quant_val<type>(r_b, k0 + 9, dummy);
-                w[p] = (uint32_t) q0 | ((uint32_t) q2 << 4) | ((uint32_t) q4 << 8) | ((uint32_t) q6 << 12) |
-                       ((uint32_t) q1 << 16) | ((uint32_t) q3 << 20) | ((uint32_t) q5 << 24) | ((uint32_t) q7 << 28);
-            }
-            q_dst[s * 32 + lane] = make_uint4(w[0], w[1], w[2], w[3]);
-        }
-    } else if constexpr (type == GGML_TYPE_Q8_0) {
-        if (lane < MARLIN_TILE_M) {
-            const block_q8_0 * srow = (const block_q8_0 *) (src_tile + (size_t) lane * (size_t) row_bytes);
-            ggml_half ds[8];
-#pragma unroll
-            for (int ib = 0; ib < 8; ++ib) {
-                ds[ib] = srow[ib].d;
-            }
-            uint4 d4;
-            memcpy(&d4, ds, sizeof(d4));
-            *((uint4 *) tile_dst + lane) = d4;
-        }
-        uint4 * q_dst = (uint4 *) (tile_dst + 256);
-        const char * r_a = src_tile + (size_t) g * (size_t) row_bytes;
-        const char * r_b = src_tile + (size_t) (g + 8) * (size_t) row_bytes;
-
-#pragma unroll
-        for (int sb = 0; sb < 8; ++sb) {
-            uint32_t words[4];
-#pragma unroll
-            for (int p = 0; p < 2; ++p) {
-                const int k0 = (2 * sb + p) * 16 + 2 * t;
-                int dummy;
-                const int q0 = fetch_quant_val<type>(r_a, k0 + 0, dummy);
-                const int q1 = fetch_quant_val<type>(r_a, k0 + 1, dummy);
-                const int q2 = fetch_quant_val<type>(r_b, k0 + 0, dummy);
-                const int q3 = fetch_quant_val<type>(r_b, k0 + 1, dummy);
-                const int q4 = fetch_quant_val<type>(r_a, k0 + 8, dummy);
-                const int q5 = fetch_quant_val<type>(r_a, k0 + 9, dummy);
-                const int q6 = fetch_quant_val<type>(r_b, k0 + 8, dummy);
-                const int q7 = fetch_quant_val<type>(r_b, k0 + 9, dummy);
-                words[2 * p + 0] = (uint32_t) q0 | ((uint32_t) q2 << 8) | ((uint32_t) q1 << 16) | ((uint32_t) q3 << 24);
-                words[2 * p + 1] = (uint32_t) q4 | ((uint32_t) q6 << 8) | ((uint32_t) q5 << 16) | ((uint32_t) q7 << 24);
-            }
-            q_dst[sb * 32 + lane] = make_uint4(words[0], words[1], words[2], words[3]);
-        }
+        out.qs[sb * 32 + lane] = make_uint2(w0, w1);
+        out.qh[sb * 32 + lane] = h0 | (h1 << 8);
     }
 }
 
-template <bool COMPUTE_SUMX>
-static __global__ void marlin_prep_act_kernel(
-        const float * __restrict__ src1,
-        uint32_t * __restrict__ act_h2,
-        float * __restrict__ sum_x,
-        int K,
-        int ne11,
-        int64_t s11) {
-    // Each thread converts 1 float2 pair; block handles 256 pairs = 512 K-elems (16 subblocks of 32)
-    const int c = blockIdx.y;
-    const int k_pair = blockIdx.x * blockDim.x + threadIdx.x;
-    const int k_pairs_total = K >> 1;
-    if (k_pair >= k_pairs_total) {
-        return;
+__global__ void repack_iq4_xs_kernel(const block_iq4_xs * __restrict__ src, marlin_tile_iq4_xs * __restrict__ dst, int64_t n_tiles_k, int64_t n_tiles_m) {
+    const int64_t tk = blockIdx.x;
+    const int64_t tm = blockIdx.y;
+    const int     lane = threadIdx.x;
+    if (tk >= n_tiles_k || tm >= n_tiles_m) return;
+
+    marlin_tile_iq4_xs & out = dst[tm * n_tiles_k + tk];
+    if (lane < 16) {
+        const block_iq4_xs & b = src[(tm * 16 + lane) * n_tiles_k + tk];
+        out.d[lane]        = b.d;
+        out.scales_h[lane] = b.scales_h;
+        uint32_t sl = 0;
+        memcpy(&sl, b.scales_l, 4);
+        out.scales_l[lane] = sl;
     }
 
-    const float * p = src1 + (size_t) c * (size_t) s11 + (size_t) k_pair * 2;
-    const float2 fv = make_float2(p[0], p[1]);
-    const half2 hv = __float22half2_rn(fv);
-    uint32_t bits;
-    memcpy(&bits, &hv, sizeof(bits));
-    act_h2[(size_t) c * (size_t) k_pairs_total + (size_t) k_pair] = bits;
-
-    if constexpr (COMPUTE_SUMX) {
-        float s = fv.x + fv.y;
-        s += __shfl_xor_sync(0xFFFFFFFFu, s, 1);
-        s += __shfl_xor_sync(0xFFFFFFFFu, s, 2);
-        s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
-        s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
-        if ((threadIdx.x & 15) == 0) {
-            sum_x[(size_t) c * (size_t) (K >> 5) + (size_t) (k_pair >> 4)] = s;
+    const int group = lane >> 2;
+    const block_iq4_xs & b0 = src[(tm * 16 + group) * n_tiles_k + tk];
+    const block_iq4_xs & b1 = src[(tm * 16 + group + 8) * n_tiles_k + tk];
+    for (int sb = 0; sb < 8; ++sb) {
+        uint32_t w0 = 0, w1 = 0;
+#pragma unroll
+        for (int idx = 0; idx < 8; ++idx) {
+            const int k = marlin_lane_k(sb, lane, idx);
+            w0 |= uint32_t(extract_iq4_xs_nibble(b0, k)) << (idx * 4);
+            w1 |= uint32_t(extract_iq4_xs_nibble(b1, k)) << (idx * 4);
         }
+        out.qs[sb * 32 + lane] = make_uint2(w0, w1);
     }
 }
 
-static __device__ __forceinline__ void mma_m16n8k16_f32(
-        float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], const float (&c)[4]) {
+__global__ void repack_q6_K_kernel(const block_q6_K * __restrict__ src, marlin_tile_q6_K * __restrict__ dst, int64_t n_tiles_k, int64_t n_tiles_m) {
+    const int64_t tk = blockIdx.x;
+    const int64_t tm = blockIdx.y;
+    const int     lane = threadIdx.x;
+    if (tk >= n_tiles_k || tm >= n_tiles_m) return;
+
+    marlin_tile_q6_K & out = dst[tm * n_tiles_k + tk];
+    if (lane < 16) {
+        const block_q6_K & b = src[(tm * 16 + lane) * n_tiles_k + tk];
+        out.d[lane] = b.d;
+        uint4 sc;
+        memcpy(&sc, b.scales, 16);
+        out.scales[lane] = sc;
+    }
+
+    const int group = lane >> 2;
+    const block_q6_K & b0 = src[(tm * 16 + group) * n_tiles_k + tk];
+    const block_q6_K & b1 = src[(tm * 16 + group + 8) * n_tiles_k + tk];
+    for (int sb = 0; sb < 8; ++sb) {
+        uint32_t l0 = 0, l1 = 0, h01 = 0;
+#pragma unroll
+        for (int idx = 0; idx < 8; ++idx) {
+            const int k = marlin_lane_k(sb, lane, idx);
+            uint8_t lo0, hi0, lo1, hi1;
+            extract_q6_K_parts(b0, k, lo0, hi0);
+            extract_q6_K_parts(b1, k, lo1, hi1);
+            l0  |= uint32_t(lo0) << (idx * 4);
+            l1  |= uint32_t(lo1) << (idx * 4);
+            h01 |= (uint32_t(hi0) << (idx * 2)) | (uint32_t(hi1) << (16 + idx * 2));
+        }
+        out.ql[sb * 32 + lane] = make_uint2(l0, l1);
+        out.qh[sb * 32 + lane] = h01;
+    }
+}
+
+__global__ void repack_q8_0_kernel(const block_q8_0 * __restrict__ src, marlin_tile_q8_0 * __restrict__ dst, int64_t n_tiles_k, int64_t n_tiles_m) {
+    const int64_t tk = blockIdx.x;
+    const int64_t tm = blockIdx.y;
+    const int     lane = threadIdx.x;
+    if (tk >= n_tiles_k || tm >= n_tiles_m) return;
+
+    const int64_t row_blocks_stride = n_tiles_k * 8;
+    marlin_tile_q8_0 & out = dst[tm * n_tiles_k + tk];
+    if (lane < 16) {
+        const block_q8_0 * rb = src + (tm * 16 + lane) * row_blocks_stride + tk * 8;
+        for (int sb = 0; sb < 8; ++sb) out.d[lane][sb] = rb[sb].d;
+    }
+
+    const int group = lane >> 2;
+    const block_q8_0 * rb0 = src + (tm * 16 + group) * row_blocks_stride + tk * 8;
+    const block_q8_0 * rb1 = src + (tm * 16 + group + 8) * row_blocks_stride + tk * 8;
+    for (int sb = 0; sb < 8; ++sb) {
+        uint32_t w0_lo = 0, w0_hi = 0, w1_lo = 0, w1_hi = 0;
+#pragma unroll
+        for (int idx = 0; idx < 4; ++idx) {
+            const int k_lo = marlin_lane_k(sb, lane, idx);
+            const int k_hi = marlin_lane_k(sb, lane, idx + 4);
+            w0_lo |= uint32_t(extract_q8_0_byte(rb0, k_lo)) << (idx * 8);
+            w0_hi |= uint32_t(extract_q8_0_byte(rb0, k_hi)) << (idx * 8);
+            w1_lo |= uint32_t(extract_q8_0_byte(rb1, k_lo)) << (idx * 8);
+            w1_hi |= uint32_t(extract_q8_0_byte(rb1, k_hi)) << (idx * 8);
+        }
+        out.qs[sb * 32 + lane] = make_uint4(w0_lo, w0_hi, w1_lo, w1_hi);
+    }
+}
+
+__global__ void repack_q4_0_kernel(const block_q4_0 * __restrict__ src, marlin_tile_q4_0 * __restrict__ dst, int64_t n_tiles_k, int64_t n_tiles_m) {
+    const int64_t tk = blockIdx.x;
+    const int64_t tm = blockIdx.y;
+    const int     lane = threadIdx.x;
+    if (tk >= n_tiles_k || tm >= n_tiles_m) return;
+
+    const int64_t row_blocks_stride = n_tiles_k * 8;
+    marlin_tile_q4_0 & out = dst[tm * n_tiles_k + tk];
+    if (lane < 16) {
+        const block_q4_0 * rb = src + (tm * 16 + lane) * row_blocks_stride + tk * 8;
+        for (int sb = 0; sb < 8; ++sb) out.d[lane][sb] = rb[sb].d;
+    }
+
+    const int group = lane >> 2;
+    const block_q4_0 * rb0 = src + (tm * 16 + group) * row_blocks_stride + tk * 8;
+    const block_q4_0 * rb1 = src + (tm * 16 + group + 8) * row_blocks_stride + tk * 8;
+    for (int sb = 0; sb < 8; ++sb) {
+        uint32_t w0 = 0, w1 = 0;
+#pragma unroll
+        for (int idx = 0; idx < 8; ++idx) {
+            const int k = marlin_lane_k(sb, lane, idx);
+            w0 |= uint32_t(extract_q4_0_nibble(rb0, k)) << (idx * 4);
+            w1 |= uint32_t(extract_q4_0_nibble(rb1, k)) << (idx * 4);
+        }
+        out.qs[sb * 32 + lane] = make_uint2(w0, w1);
+    }
+}
+
+// ============================================================================
+// Sync-Free K-Split Ampere+ Tensor Core mma.sync.m16n8k16 GEMM/GEMV Kernel
+// 4 warps/CTA cooperate on 16 output rows (splitting K by 4), zero __syncthreads
+// inside the K loop, hoisted tile headers, warp-shuffle LUT for IQ4_XS!
+// ============================================================================
+
+__device__ __forceinline__ void mma_m16n8k16_f16(
+        float & d0, float & d1, float & d2, float & d3,
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
-          "r"(b[0]), "r"(b[1]),
-          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    GGML_UNUSED(d0); GGML_UNUSED(d1); GGML_UNUSED(d2); GGML_UNUSED(d3);
+    GGML_UNUSED(a0); GGML_UNUSED(a1); GGML_UNUSED(a2); GGML_UNUSED(a3);
+    GGML_UNUSED(b0); GGML_UNUSED(b1);
+#endif
 }
 
-static __device__ __forceinline__ uint32_t sub_half2_offset(uint32_t h2_bits, uint32_t magic_h2_bits) {
-    half2 a, b, res;
-    memcpy(&a, &h2_bits, sizeof(a));
-    memcpy(&b, &magic_h2_bits, sizeof(b));
-    res = __hsub2(a, b);
-    uint32_t out;
-    memcpy(&out, &res, sizeof(out));
-    return out;
+__device__ __forceinline__ half2 u16x2_to_h2(uint32_t lo_hi, float bias_sub) {
+    const uint32_t bits = lo_hi | 0x64006400u;
+    const half2 h = *reinterpret_cast<const half2 *>(&bits);
+    return __hsub2(h, __float2half2_rn(bias_sub));
 }
 
-static __device__ __forceinline__ void iq4_decode_prmt(uint32_t w, uint32_t (&a)[4]) {
-    constexpr uint32_t K03 = 0x3F2D1801u; // {-127,-104,-83,-65} + 128
-    constexpr uint32_t K47 = 0x766A5D4Fu; // { -49, -35,-22,-10} + 128
-    constexpr uint32_t K8B = 0xA6998D81u; // {   1,  13, 25, 38} + 128
-    constexpr uint32_t KCF = 0xF1D9C5B5u; // {  53,  69, 89,113} + 128
-    constexpr uint32_t H2_1024 = 0x64006400u;
-    constexpr uint32_t H2_1152 = 0x64806480u;
-
-    const uint32_t s_ev = w & 0x7777u;
-    const uint32_t s_od = (w >> 16) & 0x7777u;
-    const uint32_t lo_ev = __byte_perm(K03, K47, s_ev);
-    const uint32_t hi_ev = __byte_perm(K8B, KCF, s_ev);
-    const uint32_t lo_od = __byte_perm(K03, K47, s_od);
-    const uint32_t hi_od = __byte_perm(K8B, KCF, s_od);
-
-    const uint32_t x_ev = ((w >> 3) & 0x0001u) | ((w << 1) & 0x0100u) |
-                          ((w << 5) & 0x00010000u) | ((w << 9) & 0x01000000u);
-    const uint32_t m_ev = x_ev * 0xFFu;
-    const uint32_t x_od = ((w >> 19) & 0x0001u) | ((w >> 15) & 0x0100u) |
-                          ((w >> 11) & 0x00010000u) | ((w >> 7) & 0x01000000u);
-    const uint32_t m_od = x_od * 0xFFu;
-
-    const uint32_t b_ev = (hi_ev & m_ev) | (lo_ev & ~m_ev);
-    const uint32_t b_od = (hi_od & m_od) | (lo_od & ~m_od);
-
-    const uint32_t p01 = __byte_perm(b_ev, b_od, 0x5410u);
-    const uint32_t p23 = __byte_perm(b_ev, b_od, 0x7632u);
-
-    a[0] = sub_half2_offset(((p01 >> 0) & 0x00FF00FFu) | H2_1024, H2_1152);
-    a[1] = sub_half2_offset(((p01 >> 8) & 0x00FF00FFu) | H2_1024, H2_1152);
-    a[2] = sub_half2_offset(((p23 >> 0) & 0x00FF00FFu) | H2_1024, H2_1152);
-    a[3] = sub_half2_offset(((p23 >> 8) & 0x00FF00FFu) | H2_1024, H2_1152);
+__device__ __forceinline__ uint32_t h2_to_u32(half2 h) {
+    return *reinterpret_cast<const uint32_t *>(&h);
 }
 
-template <ggml_type type, int NT_MAX, bool SPLIT_Z>
-static __global__ void __launch_bounds__(64, 8) marlin_gemm_kernel(
-        const char * __restrict__ src0_repacked,
-        const uint32_t * __restrict__ act_h2,
-        const float * __restrict__ sum_x,
-        float * __restrict__ dst,
-        int ne00,
-        int ne01,
-        int ne11,
-        int64_t s1,
-        int n_tk) {
-    // Zero SMEM (maximizes SM L1 data cache for act_h2!), 2 warps/block = 32 rows, zero barriers!
-    const int warp_id = threadIdx.y;
-    const int lane = threadIdx.x;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-
-    const int tm = blockIdx.x * 2 + warp_id;
-    if (tm * MARLIN_TILE_M >= ne01) {
-        return;
-    }
-
-    const int col0 = blockIdx.y * (NT_MAX * 8);
-    const int w_valid = min(NT_MAX * 8, ne11 - col0);
-    const int k_pairs_total = ne00 >> 1;
-    const int n_sb_total = ne00 >> 5;
-
-    float c_acc[NT_MAX][4];
-#pragma unroll
-    for (int nt = 0; nt < NT_MAX; ++nt) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            c_acc[nt][i] = 0.0f;
-        }
-    }
-
-    const size_t t_bytes = marlin_tile_bytes<type>();
-    const char * row_tile_base = src0_repacked + (size_t) tm * (size_t) n_tk * t_bytes;
-
-    constexpr uint32_t H2_1024 = 0x64006400u;
-    constexpr uint32_t H2_1032 = 0x64086408u;
-    constexpr uint32_t H2_1056 = 0x64206420u;
-    constexpr uint32_t H2_1152 = 0x64806480u;
-
-    for (int tk = blockIdx.z; tk < n_tk; tk += gridDim.z) {
-        const char * tile_ptr = row_tile_base + (size_t) tk * t_bytes;
-        const int act_k_pair_base = tk * (MARLIN_TILE_K >> 1);
-
-        if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
-            const uint4 m0_u4 = __ldg((const uint4 *) tile_ptr + g);
-            const uint4 m1_u4 = __ldg((const uint4 *) tile_ptr + g + 8);
-            const uint4 * q_ptr = (const uint4 *) (tile_ptr + 256);
-
-            // Issue all 4 coalesced uint4 loads upfront so DRAM latency overlaps cleanly!
-            const uint4 q0 = __ldg(&q_ptr[0 * 32 + lane]);
-            const uint4 q1 = __ldg(&q_ptr[1 * 32 + lane]);
-            const uint4 q2 = __ldg(&q_ptr[2 * 32 + lane]);
-            const uint4 q3 = __ldg(&q_ptr[3 * 32 + lane]);
-            const uint4 q_groups[4] = {q0, q1, q2, q3};
-
-            uint4 qh_my{};
-            if constexpr (type == GGML_TYPE_Q5_K) {
-                qh_my = __ldg((const uint4 *) (tile_ptr + 256 + 2048) + lane);
-            }
-
-            ggml_half2 dm0_h, dm1_h;
-            memcpy(&dm0_h, &m0_u4.x, sizeof(dm0_h));
-            memcpy(&dm1_h, &m1_u4.x, sizeof(dm1_h));
-            const float2 dm0 = __half22float2(dm0_h);
-            const float2 dm1 = __half22float2(dm1_h);
-
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const uint32_t w_arr[4] = {q_groups[s].x, q_groups[s].y, q_groups[s].z, q_groups[s].w};
-                uint32_t h32 = 0;
-                if constexpr (type == GGML_TYPE_Q5_K) {
-                    h32 = (s == 0) ? qh_my.x : (s == 1 ? qh_my.y : (s == 2 ? qh_my.z : qh_my.w));
-                }
-
-#pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const int sb = 2 * s + sub;
-                    float acc_sb[NT_MAX][4];
-#pragma unroll
-                    for (int nt = 0; nt < NT_MAX; ++nt) {
-                        acc_sb[nt][0] = acc_sb[nt][1] = acc_sb[nt][2] = acc_sb[nt][3] = 0.0f;
-                    }
-
-#pragma unroll
-                    for (int k_sub = 0; k_sub < 2; ++k_sub) {
-                        const int p = 2 * sub + k_sub;
-                        const uint32_t w = w_arr[p];
-                        uint32_t a[4];
-                        if constexpr (type == GGML_TYPE_Q4_K) {
-                            a[0] = sub_half2_offset(((w >>  0) & 0x000F000Fu) | H2_1024, H2_1024);
-                            a[1] = sub_half2_offset(((w >>  4) & 0x000F000Fu) | H2_1024, H2_1024);
-                            a[2] = sub_half2_offset(((w >>  8) & 0x000F000Fu) | H2_1024, H2_1024);
-                            a[3] = sub_half2_offset(((w >> 12) & 0x000F000Fu) | H2_1024, H2_1024);
-                        } else {
-                            const uint32_t h8 = (h32 >> (8 * p)) & 0xFFu;
-                            const uint32_t hi0 = (((h8 >> 0) & 0x11u) * 0x00010010u) & 0x00100010u;
-                            const uint32_t hi1 = (((h8 >> 1) & 0x11u) * 0x00010010u) & 0x00100010u;
-                            const uint32_t hi2 = (((h8 >> 2) & 0x11u) * 0x00010010u) & 0x00100010u;
-                            const uint32_t hi3 = (((h8 >> 3) & 0x11u) * 0x00010010u) & 0x00100010u;
-                            a[0] = sub_half2_offset(((w >>  0) & 0x000F000Fu) | hi0 | H2_1024, H2_1024);
-                            a[1] = sub_half2_offset(((w >>  4) & 0x000F000Fu) | hi1 | H2_1024, H2_1024);
-                            a[2] = sub_half2_offset(((w >>  8) & 0x000F000Fu) | hi2 | H2_1024, H2_1024);
-                            a[3] = sub_half2_offset(((w >> 12) & 0x000F000Fu) | hi3 | H2_1024, H2_1024);
-                        }
-
-                        const int kp = act_k_pair_base + (4 * s + p) * 8 + t;
-#pragma unroll
-                        for (int nt = 0; nt < NT_MAX; ++nt) {
-                            const int c = nt * 8 + g;
-                            uint32_t b[2] = {0, 0};
-                            if (c < w_valid) {
-                                const uint32_t * col_act = act_h2 + (size_t) (col0 + c) * (size_t) k_pairs_total;
-                                b[0] = __ldg(&col_act[kp + 0]);
-                                b[1] = __ldg(&col_act[kp + 4]);
-                            }
-                            mma_m16n8k16_f32(acc_sb[nt], a, b, acc_sb[nt]);
-                        }
-                    }
-
-                    uint8_t s0, m0, s1_sc, m1;
-                    get_scale_min_u32(sb, m0_u4.y, m0_u4.z, m0_u4.w, s0, m0);
-                    get_scale_min_u32(sb, m1_u4.y, m1_u4.z, m1_u4.w, s1_sc, m1);
-                    const float d0_f = dm0.x * (float) s0;
-                    const float n0_f = dm0.y * (float) m0;
-                    const float d1_f = dm1.x * (float) s1_sc;
-                    const float n1_f = dm1.y * (float) m1;
-                    const int sb_global = tk * 8 + sb;
-
-#pragma unroll
-                    for (int nt = 0; nt < NT_MAX; ++nt) {
-                        const int c_ev = nt * 8 + 2 * t;
-                        const float sx0 = (c_ev + 0 < w_valid) ? __ldg(&sum_x[(size_t) (col0 + c_ev + 0) * (size_t) n_sb_total + sb_global]) : 0.0f;
-                        const float sx1 = (c_ev + 1 < w_valid) ? __ldg(&sum_x[(size_t) (col0 + c_ev + 1) * (size_t) n_sb_total + sb_global]) : 0.0f;
-                        c_acc[nt][0] += d0_f * acc_sb[nt][0] - n0_f * sx0;
-                        c_acc[nt][1] += d0_f * acc_sb[nt][1] - n0_f * sx1;
-                        c_acc[nt][2] += d1_f * acc_sb[nt][2] - n1_f * sx0;
-                        c_acc[nt][3] += d1_f * acc_sb[nt][3] - n1_f * sx1;
-                    }
-                }
-            }
-        } else if constexpr (type == GGML_TYPE_IQ4_XS) {
-            const uint2 m0_u2 = __ldg((const uint2 *) tile_ptr + g);
-            const uint2 m1_u2 = __ldg((const uint2 *) tile_ptr + g + 8);
-            const uint4 * q_ptr = (const uint4 *) (tile_ptr + 128);
-            const uint4 q0 = __ldg(&q_ptr[0 * 32 + lane]);
-            const uint4 q1 = __ldg(&q_ptr[1 * 32 + lane]);
-            const uint4 q2 = __ldg(&q_ptr[2 * 32 + lane]);
-            const uint4 q3 = __ldg(&q_ptr[3 * 32 + lane]);
-            const uint4 q_groups[4] = {q0, q1, q2, q3};
-
-            block_iq4_xs b0_hdr, b1_hdr;
-            memcpy(&b0_hdr, &m0_u2, 8);
-            memcpy(&b1_hdr, &m1_u2, 8);
-            const float d0_base = __half2float(b0_hdr.d);
-            const float d1_base = __half2float(b1_hdr.d);
-
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const uint32_t w_arr[4] = {q_groups[s].x, q_groups[s].y, q_groups[s].z, q_groups[s].w};
-#pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const int sb = 2 * s + sub;
-                    float acc_sb[NT_MAX][4];
-#pragma unroll
-                    for (int nt = 0; nt < NT_MAX; ++nt) {
-                        acc_sb[nt][0] = acc_sb[nt][1] = acc_sb[nt][2] = acc_sb[nt][3] = 0.0f;
-                    }
-#pragma unroll
-                    for (int k_sub = 0; k_sub < 2; ++k_sub) {
-                        const int p = 2 * sub + k_sub;
-                        const uint32_t w = w_arr[p];
-                        uint32_t a[4];
-                        iq4_decode_prmt(w, a);
-
-                        const int kp = act_k_pair_base + (4 * s + p) * 8 + t;
-#pragma unroll
-                        for (int nt = 0; nt < NT_MAX; ++nt) {
-                            const int c = nt * 8 + g;
-                            uint32_t b[2] = {0, 0};
-                            if (c < w_valid) {
-                                const uint32_t * col_act = act_h2 + (size_t) (col0 + c) * (size_t) k_pairs_total;
-                                b[0] = __ldg(&col_act[kp + 0]);
-                                b[1] = __ldg(&col_act[kp + 4]);
-                            }
-                            mma_m16n8k16_f32(acc_sb[nt], a, b, acc_sb[nt]);
-                        }
-                    }
-                    const int sc0 = (((b0_hdr.scales_l[sb >> 1] >> (4 * (sb & 1))) & 0xF) |
-                                     (((b0_hdr.scales_h >> (2 * sb)) & 3) << 4)) - 32;
-                    const int sc1 = (((b1_hdr.scales_l[sb >> 1] >> (4 * (sb & 1))) & 0xF) |
-                                     (((b1_hdr.scales_h >> (2 * sb)) & 3) << 4)) - 32;
-                    const float ds0 = d0_base * (float) sc0;
-                    const float ds1 = d1_base * (float) sc1;
-#pragma unroll
-                    for (int nt = 0; nt < NT_MAX; ++nt) {
-                        c_acc[nt][0] += ds0 * acc_sb[nt][0];
-                        c_acc[nt][1] += ds0 * acc_sb[nt][1];
-                        c_acc[nt][2] += ds1 * acc_sb[nt][2];
-                        c_acc[nt][3] += ds1 * acc_sb[nt][3];
-                    }
-                }
-            }
-        } else if constexpr (type == GGML_TYPE_Q6_K) {
-            const float d0_base = __half2float(__ldg((const ggml_half *) tile_ptr + g));
-            const float d1_base = __half2float(__ldg((const ggml_half *) tile_ptr + g + 8));
-            const uint4 sc0_u4 = __ldg((const uint4 *) (tile_ptr + 32) + g);
-            const uint4 sc1_u4 = __ldg((const uint4 *) (tile_ptr + 32) + g + 8);
-            const uint32_t sc0_w[4] = {sc0_u4.x, sc0_u4.y, sc0_u4.z, sc0_u4.w};
-            const uint32_t sc1_w[4] = {sc1_u4.x, sc1_u4.y, sc1_u4.z, sc1_u4.w};
-
-            const uint4 * q_ptr  = (const uint4 *) (tile_ptr + 288);
-            const uint2 * qh_ptr = (const uint2 *) (tile_ptr + 288 + 2048);
-            const uint4 q0 = __ldg(&q_ptr[0 * 32 + lane]);
-            const uint4 q1 = __ldg(&q_ptr[1 * 32 + lane]);
-            const uint4 q2 = __ldg(&q_ptr[2 * 32 + lane]);
-            const uint4 q3 = __ldg(&q_ptr[3 * 32 + lane]);
-            const uint2 h0 = __ldg(&qh_ptr[0 * 32 + lane]);
-            const uint2 h1 = __ldg(&qh_ptr[1 * 32 + lane]);
-            const uint2 h2 = __ldg(&qh_ptr[2 * 32 + lane]);
-            const uint2 h3 = __ldg(&qh_ptr[3 * 32 + lane]);
-            const uint4 q_groups[4] = {q0, q1, q2, q3};
-            const uint2 h_groups[4] = {h0, h1, h2, h3};
-
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const uint32_t w_arr[4] = {q_groups[s].x, q_groups[s].y, q_groups[s].z, q_groups[s].w};
-                const uint32_t h_arr[2] = {h_groups[s].x, h_groups[s].y};
-                const uint32_t sc0_pack = sc0_w[s];
-                const uint32_t sc1_pack = sc1_w[s];
-
-#pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    const uint32_t w = w_arr[p];
-                    const uint32_t h16 = (h_arr[p >> 1] >> (16 * (p & 1))) & 0xFFFFu;
-                    uint32_t a[4];
-#pragma unroll
-                    for (int ii = 0; ii < 4; ++ii) {
-                        const uint32_t hi = (((h16 >> (2 * ii)) & 0x0303u) * 0x00001010u) & 0x00300030u;
-                        a[ii] = sub_half2_offset(((w >> (4 * ii)) & 0x000F000Fu) | hi | H2_1024, H2_1056);
-                    }
-
-                    float acc_sb[NT_MAX][4];
-                    const int kp = act_k_pair_base + (4 * s + p) * 8 + t;
-#pragma unroll
-                    for (int nt = 0; nt < NT_MAX; ++nt) {
-                        acc_sb[nt][0] = acc_sb[nt][1] = acc_sb[nt][2] = acc_sb[nt][3] = 0.0f;
-                        const int c = nt * 8 + g;
-                        uint32_t b[2] = {0, 0};
-                        if (c < w_valid) {
-                            const uint32_t * col_act = act_h2 + (size_t) (col0 + c) * (size_t) k_pairs_total;
-                            b[0] = __ldg(&col_act[kp + 0]);
-                            b[1] = __ldg(&col_act[kp + 4]);
-                        }
-                        mma_m16n8k16_f32(acc_sb[nt], a, b, acc_sb[nt]);
-                    }
-
-                    const int8_t sc0_b = (int8_t) ((sc0_pack >> (8 * p)) & 0xFFu);
-                    const int8_t sc1_b = (int8_t) ((sc1_pack >> (8 * p)) & 0xFFu);
-                    const float ds0 = d0_base * (float) sc0_b;
-                    const float ds1 = d1_base * (float) sc1_b;
-#pragma unroll
-                    for (int nt = 0; nt < NT_MAX; ++nt) {
-                        c_acc[nt][0] += ds0 * acc_sb[nt][0];
-                        c_acc[nt][1] += ds0 * acc_sb[nt][1];
-                        c_acc[nt][2] += ds1 * acc_sb[nt][2];
-                        c_acc[nt][3] += ds1 * acc_sb[nt][3];
-                    }
-                }
-            }
-        } else if constexpr (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_IQ4_NL) {
-            const uint4 d0_u4 = __ldg((const uint4 *) tile_ptr + g);
-            const uint4 d1_u4 = __ldg((const uint4 *) tile_ptr + g + 8);
-            const uint4 * q_ptr = (const uint4 *) (tile_ptr + 256);
-            const uint4 q0 = __ldg(&q_ptr[0 * 32 + lane]);
-            const uint4 q1 = __ldg(&q_ptr[1 * 32 + lane]);
-            const uint4 q2 = __ldg(&q_ptr[2 * 32 + lane]);
-            const uint4 q3 = __ldg(&q_ptr[3 * 32 + lane]);
-            const uint4 q_groups[4] = {q0, q1, q2, q3};
-            ggml_half d0[8], d1[8];
-            memcpy(d0, &d0_u4, 16);
-            memcpy(d1, &d1_u4, 16);
-
-#pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const uint32_t w_arr[4] = {q_groups[s].x, q_groups[s].y, q_groups[s].z, q_groups[s].w};
-#pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const int sb = 2 * s + sub;
-                    float acc_sb[NT_MAX][4];
-#pragma unroll
-                    for (int nt = 0; nt < NT_MAX; ++nt) {
-                        acc_sb[nt][0] = acc_sb[nt][1] = acc_sb[nt][2] = acc_sb[nt][3] = 0.0f;
-                    }
-#pragma unroll
-                    for (int k_sub = 0; k_sub < 2; ++k_sub) {
-                        const int p = 2 * sub + k_sub;
-                        const uint32_t w = w_arr[p];
-                        uint32_t a[4];
-                        if constexpr (type == GGML_TYPE_IQ4_NL) {
-                            iq4_decode_prmt(w, a);
-                        } else {
-                            a[0] = sub_half2_offset(((w >>  0) & 0x000F000Fu) | H2_1024, H2_1032);
-                            a[1] = sub_half2_offset(((w >>  4) & 0x000F000Fu) | H2_1024, H2_1032);
-                            a[2] = sub_half2_offset(((w >>  8) & 0x000F000Fu) | H2_1024, H2_1032);
-                            a[3] = sub_half2_offset(((w >> 12) & 0x000F000Fu) | H2_1024, H2_1032);
-                        }
-                        const int kp = act_k_pair_base + (4 * s + p) * 8 + t;
-#pragma unroll
-                        for (int nt = 0; nt < NT_MAX; ++nt) {
-                            const int c = nt * 8 + g;
-                            uint32_t b[2] = {0, 0};
-                            if (c < w_valid) {
-                                const uint32_t * col_act = act_h2 + (size_t) (col0 + c) * (size_t) k_pairs_total;
-                                b[0] = __ldg(&col_act[kp + 0]);
-                                b[1] = __ldg(&col_act[kp + 4]);
-                            }
-                            mma_m16n8k16_f32(acc_sb[nt], a, b, acc_sb[nt]);
-                        }
-                    }
-                    const float ds0 = __half2float(d0[sb]);
-                    const float ds1 = __half2float(d1[sb]);
-#pragma unroll
-                    for (int nt = 0; nt < NT_MAX; ++nt) {
-                        c_acc[nt][0] += ds0 * acc_sb[nt][0];
-                        c_acc[nt][1] += ds0 * acc_sb[nt][1];
-                        c_acc[nt][2] += ds1 * acc_sb[nt][2];
-                        c_acc[nt][3] += ds1 * acc_sb[nt][3];
-                    }
-                }
-            }
-        } else if constexpr (type == GGML_TYPE_Q8_0) {
-            const uint4 d0_u4 = __ldg((const uint4 *) tile_ptr + g);
-            const uint4 d1_u4 = __ldg((const uint4 *) tile_ptr + g + 8);
-            const uint4 * q_ptr = (const uint4 *) (tile_ptr + 256);
-            ggml_half d0[8], d1[8];
-            memcpy(d0, &d0_u4, 16);
-            memcpy(d1, &d1_u4, 16);
-
-#pragma unroll
-            for (int sb = 0; sb < 8; ++sb) {
-                const uint4 q_u4 = __ldg(&q_ptr[sb * 32 + lane]);
-                const uint32_t words[4] = {q_u4.x, q_u4.y, q_u4.z, q_u4.w};
-                float acc_sb[NT_MAX][4];
-#pragma unroll
-                for (int nt = 0; nt < NT_MAX; ++nt) {
-                    acc_sb[nt][0] = acc_sb[nt][1] = acc_sb[nt][2] = acc_sb[nt][3] = 0.0f;
-                }
-#pragma unroll
-                for (int k_sub = 0; k_sub < 2; ++k_sub) {
-                    const uint32_t lo = words[2 * k_sub + 0];
-                    const uint32_t hi = words[2 * k_sub + 1];
-                    uint32_t a[4];
-                    a[0] = sub_half2_offset(((lo >> 0) & 0x00FF00FFu) | H2_1024, H2_1152);
-                    a[1] = sub_half2_offset(((lo >> 8) & 0x00FF00FFu) | H2_1024, H2_1152);
-                    a[2] = sub_half2_offset(((hi >> 0) & 0x00FF00FFu) | H2_1024, H2_1152);
-                    a[3] = sub_half2_offset(((hi >> 8) & 0x00FF00FFu) | H2_1024, H2_1152);
-
-                    const int kp = act_k_pair_base + (2 * sb + k_sub) * 8 + t;
-#pragma unroll
-                    for (int nt = 0; nt < NT_MAX; ++nt) {
-                        const int c = nt * 8 + g;
-                        uint32_t b[2] = {0, 0};
-                        if (c < w_valid) {
-                            const uint32_t * col_act = act_h2 + (size_t) (col0 + c) * (size_t) k_pairs_total;
-                            b[0] = __ldg(&col_act[kp + 0]);
-                            b[1] = __ldg(&col_act[kp + 4]);
-                        }
-                        mma_m16n8k16_f32(acc_sb[nt], a, b, acc_sb[nt]);
-                    }
-                }
-                const float ds0 = __half2float(d0[sb]);
-                const float ds1 = __half2float(d1[sb]);
-#pragma unroll
-                for (int nt = 0; nt < NT_MAX; ++nt) {
-                    c_acc[nt][0] += ds0 * acc_sb[nt][0];
-                    c_acc[nt][1] += ds0 * acc_sb[nt][1];
-                    c_acc[nt][2] += ds1 * acc_sb[nt][2];
-                    c_acc[nt][3] += ds1 * acc_sb[nt][3];
-                }
-            }
-        }
-    }
-
-    (void) H2_1024;
-    (void) H2_1032;
-    (void) H2_1056;
-    (void) H2_1152;
-    (void) sum_x;
-    (void) n_sb_total;
-
-    const int r_a = tm * MARLIN_TILE_M + g;
-    const int r_b = tm * MARLIN_TILE_M + g + 8;
-#pragma unroll
-    for (int nt = 0; nt < NT_MAX; ++nt) {
-        const int c0 = col0 + nt * 8 + 2 * t + 0;
-        const int c1 = col0 + nt * 8 + 2 * t + 1;
-        if (c0 < ne11) {
-            if constexpr (SPLIT_Z) {
-                atomicAdd(&dst[(size_t) c0 * (size_t) s1 + r_a], c_acc[nt][0]);
-                atomicAdd(&dst[(size_t) c0 * (size_t) s1 + r_b], c_acc[nt][2]);
-            } else {
-                dst[(size_t) c0 * (size_t) s1 + r_a] = c_acc[nt][0];
-                dst[(size_t) c0 * (size_t) s1 + r_b] = c_acc[nt][2];
-            }
-        }
-        if (c1 < ne11) {
-            if constexpr (SPLIT_Z) {
-                atomicAdd(&dst[(size_t) c1 * (size_t) s1 + r_a], c_acc[nt][1]);
-                atomicAdd(&dst[(size_t) c1 * (size_t) s1 + r_b], c_acc[nt][3]);
-            } else {
-                dst[(size_t) c1 * (size_t) s1 + r_a] = c_acc[nt][1];
-                dst[(size_t) c1 * (size_t) s1 + r_b] = c_acc[nt][3];
-            }
-        }
-    }
-}
-
-template <ggml_type type>
-static void launch_repack_type(
-        const char * src, char * dst, int n_tk, int n_tm, int64_t row_bytes, cudaStream_t stream) {
-    dim3 grid(n_tk, n_tm, 1);
-    dim3 block(32, 1, 1);
-    marlin_repack_tile_kernel<type><<<grid, block, 0, stream>>>(src, dst, n_tk, n_tm, row_bytes);
-}
-
-static bool ensure_repacked(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, cudaStream_t stream) {
-    const int dev = ctx.device;
-    const uintptr_t key = (uintptr_t) src0->data;
-    {
-        std::lock_guard<std::mutex> lock(g_marlin_reg[dev].mtx);
-        if (g_marlin_reg[dev].ptrs.find(key) != g_marlin_reg[dev].ptrs.end()) {
-            return true;
-        }
-    }
-
-    const size_t nbytes = ggml_nbytes(src0);
-    const int n_tk = (int) (src0->ne[0] / MARLIN_TILE_K);
-    const int n_tm = (int) (src0->ne[1] / MARLIN_TILE_M);
-    const int64_t row_bytes = src0->nb[1];
-
-    char * scratch = nullptr;
-    bool owned_scratch = false;
-    ggml_cuda_pool_alloc<char> pool_buf(ctx.pool());
-    if (nbytes <= MARLIN_POOL_THRESHOLD) {
-        scratch = pool_buf.alloc(nbytes);
+// Decode K-quant 6-bit scale & min from 3 hoisted uint32 registers (0 global memory traffic!)
+__device__ __forceinline__ void unpack_k4_sc_mn_reg(int j, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t & sc, uint32_t & mn) {
+    if (j < 4) {
+        const int sh = j * 8;
+        sc = (r0 >> sh) & 63u;
+        mn = (r1 >> sh) & 63u;
     } else {
-        CUDA_CHECK(cudaMalloc((void **) &scratch, nbytes));
-        owned_scratch = true;
+        const int sh = (j - 4) * 8;
+        const uint32_t b = (r2 >> sh) & 0xFFu;
+        sc = (b & 0xFu) | ((((r0 >> sh) >> 6) & 3u) << 4);
+        mn = (b >> 4)   | ((((r1 >> sh) >> 6) & 3u) << 4);
     }
-
-    char * wptr = (char *) src0->data;
-    switch (src0->type) {
-        case GGML_TYPE_Q4_K:   launch_repack_type<GGML_TYPE_Q4_K>(wptr, scratch, n_tk, n_tm, row_bytes, stream); break;
-        case GGML_TYPE_Q5_K:   launch_repack_type<GGML_TYPE_Q5_K>(wptr, scratch, n_tk, n_tm, row_bytes, stream); break;
-        case GGML_TYPE_Q6_K:   launch_repack_type<GGML_TYPE_Q6_K>(wptr, scratch, n_tk, n_tm, row_bytes, stream); break;
-        case GGML_TYPE_IQ4_XS: launch_repack_type<GGML_TYPE_IQ4_XS>(wptr, scratch, n_tk, n_tm, row_bytes, stream); break;
-        case GGML_TYPE_Q8_0:   launch_repack_type<GGML_TYPE_Q8_0>(wptr, scratch, n_tk, n_tm, row_bytes, stream); break;
-        case GGML_TYPE_Q4_0:   launch_repack_type<GGML_TYPE_Q4_0>(wptr, scratch, n_tk, n_tm, row_bytes, stream); break;
-        case GGML_TYPE_IQ4_NL: launch_repack_type<GGML_TYPE_IQ4_NL>(wptr, scratch, n_tk, n_tm, row_bytes, stream); break;
-        default:
-            if (owned_scratch) CUDA_CHECK(cudaFree(scratch));
-            return false;
-    }
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaMemcpyAsync(wptr, scratch, nbytes, cudaMemcpyDeviceToDevice, stream));
-    if (owned_scratch) {
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaFree(scratch));
-    }
-
-    std::lock_guard<std::mutex> lock(g_marlin_reg[dev].mtx);
-    g_marlin_reg[dev].ptrs[key] = nbytes;
-    return true;
 }
 
-template <ggml_type type>
-static void dispatch_marlin_gemm(
-        ggml_backend_cuda_context & ctx,
-        const char * src0_d, const float * src1_d, float * dst_d,
-        int ne00, int ne01, int ne11, int64_t s11, int64_t s1, cudaStream_t stream) {
-    constexpr bool need_sumx = (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K);
-    const size_t n_h2 = (size_t) ne11 * (size_t) (ne00 >> 1);
-    const size_t n_sx = need_sumx ? (size_t) ne11 * (size_t) (ne00 >> 5) : 0;
-    const size_t prep_bytes = n_h2 * sizeof(uint32_t) + n_sx * sizeof(float);
+__device__ __forceinline__ float init_iq4nl_lane_val(int lane) {
+    constexpr int8_t tbl[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+    return (float) tbl[lane & 15];
+}
 
-    ggml_cuda_pool_alloc<char> prep_buf(ctx.pool(), prep_bytes);
-    uint32_t * act_h2 = (uint32_t *) prep_buf.get();
-    float * sum_x = need_sumx ? (float *) (act_h2 + n_h2) : nullptr;
+// Process one complete [16 x 256] tile for N_TILES_8 (1 or 2) n8-tiles, loading X directly via __ldg (L1/L2 hot!)
+template <ggml_type TYPE, int N_TILES_8>
+__device__ __forceinline__ void marlin_exec_tile(
+        const void  * __restrict__ tile_ptr,
+        const float * __restrict__ d_x,
+        int64_t K, int64_t N, int64_t n0, int64_t k_tile_base,
+        int lane, float iq4_lut_reg,
+        float c0[N_TILES_8], float c1[N_TILES_8], float c2[N_TILES_8], float c3[N_TILES_8]);
 
-    {
-        const dim3 prep_grid((ne00 / 2 + 255) / 256, ne11, 1);
-        const dim3 prep_block(256, 1, 1);
-        marlin_prep_act_kernel<need_sumx><<<prep_grid, prep_block, 0, stream>>>(
-            src1_d, act_h2, sum_x, ne00, ne11, s11);
+// Helper: load B fragment for one 32-element subblock directly from L1/L2 via __ldg
+template <int N_TILES_8>
+struct GlobalBLoader {
+    const float * __restrict__ d_x;
+    int64_t K, N, n0, k_tile_base;
+
+    __device__ __forceinline__ void load(
+            int sb, int group, int tid,
+            uint32_t b0[N_TILES_8], uint32_t b1[N_TILES_8], uint32_t b2[N_TILES_8], uint32_t b3[N_TILES_8]) const {
+        const int64_t k_sb_base = k_tile_base + sb * 32;
+#pragma unroll
+        for (int nt = 0; nt < N_TILES_8; ++nt) {
+            const int64_t n_glob = n0 + nt * 8 + group;
+            if (n_glob < N) {
+                const float * xp = d_x + n_glob * K + k_sb_base + tid * 2;
+                const float2 f0 = __ldg(reinterpret_cast<const float2 *>(xp));
+                const float2 f1 = __ldg(reinterpret_cast<const float2 *>(xp + 8));
+                const float2 f2 = __ldg(reinterpret_cast<const float2 *>(xp + 16));
+                const float2 f3 = __ldg(reinterpret_cast<const float2 *>(xp + 24));
+                b0[nt] = h2_to_u32(__float22half2_rn(f0));
+                b1[nt] = h2_to_u32(__float22half2_rn(f1));
+                b2[nt] = h2_to_u32(__float22half2_rn(f2));
+                b3[nt] = h2_to_u32(__float22half2_rn(f3));
+            } else {
+                b0[nt] = 0u; b1[nt] = 0u; b2[nt] = 0u; b3[nt] = 0u;
+            }
+        }
     }
+};
 
-    const int n_tk = ne00 / MARLIN_TILE_K;
-    const int n_m32 = (ne01 + 31) / 32;
-    const int nt_max = (ne11 <= 8) ? 1 : 2;
-    const int n_col_blocks = (ne11 + nt_max * 8 - 1) / (nt_max * 8);
+// Bank-conflict-free SMEM B loader: s_b[N_TILES_8 * 8][264] (stride 264 half = 132 u32 -> 0% bank conflicts!)
+static constexpr int MARLIN_SB_STRIDE = 264;
 
-    int split_z = 1;
-    if (s1 == ne01 && n_m32 * n_col_blocks < 56 && n_tk >= 4) {
-        split_z = (n_m32 * n_col_blocks <= 16 && n_tk >= 8) ? 4 : 2;
+template <int N_TILES_8>
+struct SmemBLoader {
+    const half (*s_b)[MARLIN_SB_STRIDE];
+
+    __device__ __forceinline__ void load(
+            int sb, int group, int tid,
+            uint32_t b0[N_TILES_8], uint32_t b1[N_TILES_8], uint32_t b2[N_TILES_8], uint32_t b3[N_TILES_8]) const {
+        const int k_off = sb * 32 + tid * 2;
+#pragma unroll
+        for (int nt = 0; nt < N_TILES_8; ++nt) {
+            const half * sp = &s_b[nt * 8 + group][k_off];
+            b0[nt] = *reinterpret_cast<const uint32_t *>(sp);
+            b1[nt] = *reinterpret_cast<const uint32_t *>(sp + 8);
+            b2[nt] = *reinterpret_cast<const uint32_t *>(sp + 16);
+            b3[nt] = *reinterpret_cast<const uint32_t *>(sp + 24);
+        }
     }
-    if (split_z > 1) {
-        CUDA_CHECK(cudaMemsetAsync(dst_d, 0, (size_t) ne11 * (size_t) s1 * sizeof(float), stream));
-    }
+};
 
-    const dim3 grid(n_m32, n_col_blocks, split_z);
-    const dim3 block(32, 2, 1);
-
-    if (nt_max == 1) {
-        if (split_z > 1) {
-            marlin_gemm_kernel<type, 1, true><<<grid, block, 0, stream>>>(
-                src0_d, act_h2, sum_x, dst_d, ne00, ne01, ne11, s1, n_tk);
+// Cooperatively load [N_TILES_8 * 8 x 256] FP32 -> FP16 tile from d_x using 100% coalesced float4 loads (128 threads)
+template <int N_TILES_8>
+__device__ __forceinline__ void load_x_tile_to_smem(
+        const float * __restrict__ d_x, int64_t K, int64_t N, int64_t n0, int64_t k_base,
+        half s_b[N_TILES_8 * 8][MARLIN_SB_STRIDE], int tid_linear, bool first_tile) {
+    const int col_k4   = tid_linear & 63; // 0..63 -> 64 float4s = 256 floats
+    const int row_base = tid_linear >> 6; // 0 or 1
+    const int k_off    = col_k4 * 4;
+    const int n_rem    = (int) (N - n0);
+    const int n_active = n_rem < (N_TILES_8 * 8) ? (n_rem > 0 ? n_rem : 0) : (N_TILES_8 * 8);
+    const int r_limit  = first_tile ? (N_TILES_8 * 8) : n_active;
+#pragma unroll
+    for (int r = row_base; r < N_TILES_8 * 8; r += 2) {
+        if (r >= r_limit) break;
+        uint2 packed;
+        if (r < n_active) {
+            const float4 v = __ldg(reinterpret_cast<const float4 *>(d_x + (n0 + r) * K + k_base + k_off));
+            packed.x = h2_to_u32(__float22half2_rn(make_float2(v.x, v.y)));
+            packed.y = h2_to_u32(__float22half2_rn(make_float2(v.z, v.w)));
         } else {
-            marlin_gemm_kernel<type, 1, false><<<grid, block, 0, stream>>>(
-                src0_d, act_h2, sum_x, dst_d, ne00, ne01, ne11, s1, n_tk);
+            packed = make_uint2(0u, 0u);
+        }
+        *reinterpret_cast<uint2 *>(&s_b[r][k_off]) = packed;
+    }
+}
+
+template <int N_TILES_8>
+__device__ __forceinline__ void fire_mma_pair(
+        uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+        uint32_t a4, uint32_t a5, uint32_t a6, uint32_t a7,
+        const uint32_t b0[N_TILES_8], const uint32_t b1[N_TILES_8],
+        const uint32_t b2[N_TILES_8], const uint32_t b3[N_TILES_8],
+        float c0[N_TILES_8], float c1[N_TILES_8], float c2[N_TILES_8], float c3[N_TILES_8]) {
+#pragma unroll
+    for (int nt = 0; nt < N_TILES_8; ++nt) {
+        mma_m16n8k16_f16(c0[nt], c1[nt], c2[nt], c3[nt], a0, a1, a2, a3, b0[nt], b1[nt]);
+        mma_m16n8k16_f16(c0[nt], c1[nt], c2[nt], c3[nt], a4, a5, a6, a7, b2[nt], b3[nt]);
+    }
+}
+
+template <int N_TILES_8, typename BLoader>
+__device__ __forceinline__ void exec_tile_q4_K(
+        const marlin_tile_q4_K * __restrict__ tile, const BLoader & b_loader,
+        int lane, float c0[N_TILES_8], float c1[N_TILES_8], float c2[N_TILES_8], float c3[N_TILES_8]) {
+    const int m0 = lane >> 2;
+    const int m1 = m0 + 8;
+    const int tid = lane & 3;
+
+    // Hoist ALL header loads ONCE per 256-elem tile!
+    const float2 dm0 = __half22float2(__ldg(&tile->dm[m0]));
+    const float2 dm1 = __half22float2(__ldg(&tile->dm[m1]));
+    const uint32_t r0_0 = __ldg(&tile->scales[m0 * 3 + 0]);
+    const uint32_t r0_1 = __ldg(&tile->scales[m0 * 3 + 1]);
+    const uint32_t r0_2 = __ldg(&tile->scales[m0 * 3 + 2]);
+    const uint32_t r1_0 = __ldg(&tile->scales[m1 * 3 + 0]);
+    const uint32_t r1_1 = __ldg(&tile->scales[m1 * 3 + 1]);
+    const uint32_t r1_2 = __ldg(&tile->scales[m1 * 3 + 2]);
+
+#pragma unroll
+    for (int sb = 0; sb < 8; ++sb) {
+        uint32_t sc0, mn0, sc1, mn1;
+        unpack_k4_sc_mn_reg(sb, r0_0, r0_1, r0_2, sc0, mn0);
+        unpack_k4_sc_mn_reg(sb, r1_0, r1_1, r1_2, sc1, mn1);
+        const half2 s0 = __float2half2_rn(dm0.x * (float) sc0);
+        const half2 z0 = __float2half2_rn(-dm0.y * (float) mn0);
+        const half2 s1 = __float2half2_rn(dm1.x * (float) sc1);
+        const half2 z1 = __float2half2_rn(-dm1.y * (float) mn1);
+
+        const uint2 qw = __ldcs(&tile->qs[sb * 32 + lane]);
+        uint32_t a0, a1, a2, a3, a4, a5, a6, a7;
+        auto unpack4 = [](uint32_t w, half2 s, half2 z, uint32_t & u0, uint32_t & u1, uint32_t & u2, uint32_t & u3) {
+            u0 = h2_to_u32(__hfma2(u16x2_to_h2((w & 0xFu) | ((w & 0xF0u) << 12), 1024.0f), s, z));
+            u1 = h2_to_u32(__hfma2(u16x2_to_h2(((w >> 8) & 0xFu) | (((w >> 12) & 0xFu) << 16), 1024.0f), s, z));
+            u2 = h2_to_u32(__hfma2(u16x2_to_h2(((w >> 16) & 0xFu) | (((w >> 20) & 0xFu) << 16), 1024.0f), s, z));
+            u3 = h2_to_u32(__hfma2(u16x2_to_h2(((w >> 24) & 0xFu) | (((w >> 28) & 0xFu) << 16), 1024.0f), s, z));
+        };
+        unpack4(qw.x, s0, z0, a0, a2, a4, a6);
+        unpack4(qw.y, s1, z1, a1, a3, a5, a7);
+
+        uint32_t b0[N_TILES_8], b1[N_TILES_8], b2[N_TILES_8], b3[N_TILES_8];
+        b_loader.load(sb, m0, tid, b0, b1, b2, b3);
+        fire_mma_pair<N_TILES_8>(a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, c0, c1, c2, c3);
+    }
+}
+
+template <int N_TILES_8, typename BLoader>
+__device__ __forceinline__ void exec_tile_q5_K(
+        const marlin_tile_q5_K * __restrict__ tile, const BLoader & b_loader,
+        int lane, float c0[N_TILES_8], float c1[N_TILES_8], float c2[N_TILES_8], float c3[N_TILES_8]) {
+    const int m0 = lane >> 2;
+    const int m1 = m0 + 8;
+    const int tid = lane & 3;
+
+    const float2 dm0 = __half22float2(__ldg(&tile->dm[m0]));
+    const float2 dm1 = __half22float2(__ldg(&tile->dm[m1]));
+    const uint32_t r0_0 = __ldg(&tile->scales[m0 * 3 + 0]);
+    const uint32_t r0_1 = __ldg(&tile->scales[m0 * 3 + 1]);
+    const uint32_t r0_2 = __ldg(&tile->scales[m0 * 3 + 2]);
+    const uint32_t r1_0 = __ldg(&tile->scales[m1 * 3 + 0]);
+    const uint32_t r1_1 = __ldg(&tile->scales[m1 * 3 + 1]);
+    const uint32_t r1_2 = __ldg(&tile->scales[m1 * 3 + 2]);
+
+#pragma unroll
+    for (int sb = 0; sb < 8; ++sb) {
+        uint32_t sc0, mn0, sc1, mn1;
+        unpack_k4_sc_mn_reg(sb, r0_0, r0_1, r0_2, sc0, mn0);
+        unpack_k4_sc_mn_reg(sb, r1_0, r1_1, r1_2, sc1, mn1);
+        const half2 s0 = __float2half2_rn(dm0.x * (float) sc0);
+        const half2 z0 = __float2half2_rn(-dm0.y * (float) mn0);
+        const half2 s1 = __float2half2_rn(dm1.x * (float) sc1);
+        const half2 z1 = __float2half2_rn(-dm1.y * (float) mn1);
+
+        const uint2    qw  = __ldcs(&tile->qs[sb * 32 + lane]);
+        const uint16_t qhb = __ldcs(&tile->qh[sb * 32 + lane]);
+        uint32_t a0, a1, a2, a3, a4, a5, a6, a7;
+        auto unpack5 = [](uint32_t w, uint32_t hb, half2 s, half2 z, uint32_t & u0, uint32_t & u1, uint32_t & u2, uint32_t & u3) {
+            auto pair5 = [&](int idx_lo) -> uint32_t {
+                const uint32_t v0 = ((w >> (idx_lo * 4)) & 0xFu) | (((hb >> idx_lo) & 1u) << 4);
+                const uint32_t v1 = ((w >> ((idx_lo + 1) * 4)) & 0xFu) | (((hb >> (idx_lo + 1)) & 1u) << 4);
+                return h2_to_u32(__hfma2(u16x2_to_h2(v0 | (v1 << 16), 1024.0f), s, z));
+            };
+            u0 = pair5(0); u1 = pair5(2); u2 = pair5(4); u3 = pair5(6);
+        };
+        unpack5(qw.x, qhb & 0xFFu, s0, z0, a0, a2, a4, a6);
+        unpack5(qw.y, qhb >> 8,    s1, z1, a1, a3, a5, a7);
+
+        uint32_t b0[N_TILES_8], b1[N_TILES_8], b2[N_TILES_8], b3[N_TILES_8];
+        b_loader.load(sb, m0, tid, b0, b1, b2, b3);
+        fire_mma_pair<N_TILES_8>(a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, c0, c1, c2, c3);
+    }
+}
+
+template <int N_TILES_8, typename BLoader>
+__device__ __forceinline__ void exec_tile_iq4_xs(
+        const marlin_tile_iq4_xs * __restrict__ tile, const BLoader & b_loader,
+        int lane, float iq4_lut_reg,
+        float c0[N_TILES_8], float c1[N_TILES_8], float c2[N_TILES_8], float c3[N_TILES_8]) {
+    const int m0 = lane >> 2;
+    const int m1 = m0 + 8;
+    const int tid = lane & 3;
+
+    const float    d0  = __half2float(__ldg(&tile->d[m0]));
+    const float    d1  = __half2float(__ldg(&tile->d[m1]));
+    const uint32_t sh0 = __ldg(&tile->scales_h[m0]);
+    const uint32_t sh1 = __ldg(&tile->scales_h[m1]);
+    const uint32_t sl0 = __ldg(&tile->scales_l[m0]);
+    const uint32_t sl1 = __ldg(&tile->scales_l[m1]);
+
+#pragma unroll
+    for (int sb = 0; sb < 8; ++sb) {
+        const int ls0 = (int) (((sl0 >> (sb * 4)) & 0xFu) | (((sh0 >> (sb * 2)) & 3u) << 4)) - 32;
+        const int ls1 = (int) (((sl1 >> (sb * 4)) & 0xFu) | (((sh1 >> (sb * 2)) & 3u) << 4)) - 32;
+        const half2 s0 = __float2half2_rn(d0 * (float) ls0);
+        const half2 s1 = __float2half2_rn(d1 * (float) ls1);
+
+        const uint2 qw = __ldcs(&tile->qs[sb * 32 + lane]);
+        uint32_t a0, a1, a2, a3, a4, a5, a6, a7;
+        // Warp-shuffle LUT: ZERO constant-cache serialization!
+        auto unpack_iq4 = [&](uint32_t w, half2 s, uint32_t & u0, uint32_t & u1, uint32_t & u2, uint32_t & u3) {
+            auto pair_iq = [&](int shift) -> uint32_t {
+                const float v0 = __shfl_sync(0xffffffff, iq4_lut_reg, (w >> shift) & 0xFu, 16);
+                const float v1 = __shfl_sync(0xffffffff, iq4_lut_reg, (w >> (shift + 4)) & 0xFu, 16);
+                return h2_to_u32(__hmul2(__floats2half2_rn(v0, v1), s));
+            };
+            u0 = pair_iq(0); u1 = pair_iq(8); u2 = pair_iq(16); u3 = pair_iq(24);
+        };
+        unpack_iq4(qw.x, s0, a0, a2, a4, a6);
+        unpack_iq4(qw.y, s1, a1, a3, a5, a7);
+
+        uint32_t b0[N_TILES_8], b1[N_TILES_8], b2[N_TILES_8], b3[N_TILES_8];
+        b_loader.load(sb, m0, tid, b0, b1, b2, b3);
+        fire_mma_pair<N_TILES_8>(a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, c0, c1, c2, c3);
+    }
+}
+
+template <int N_TILES_8, typename BLoader>
+__device__ __forceinline__ void exec_tile_q6_K(
+        const marlin_tile_q6_K * __restrict__ tile, const BLoader & b_loader,
+        int lane, float c0[N_TILES_8], float c1[N_TILES_8], float c2[N_TILES_8], float c3[N_TILES_8]) {
+    const int m0 = lane >> 2;
+    const int m1 = m0 + 8;
+    const int tid = lane & 3;
+
+    const float d0 = __half2float(__ldg(&tile->d[m0]));
+    const float d1 = __half2float(__ldg(&tile->d[m1]));
+    const uint4 sc0_u4 = __ldg(&tile->scales[m0]);
+    const uint4 sc1_u4 = __ldg(&tile->scales[m1]);
+    const int8_t * sc0_b = reinterpret_cast<const int8_t *>(&sc0_u4);
+    const int8_t * sc1_b = reinterpret_cast<const int8_t *>(&sc1_u4);
+
+#pragma unroll
+    for (int sb = 0; sb < 8; ++sb) {
+        const half2 s0_lo = __float2half2_rn(d0 * (float) sc0_b[sb * 2]);
+        const half2 s0_hi = __float2half2_rn(d0 * (float) sc0_b[sb * 2 + 1]);
+        const half2 s1_lo = __float2half2_rn(d1 * (float) sc1_b[sb * 2]);
+        const half2 s1_hi = __float2half2_rn(d1 * (float) sc1_b[sb * 2 + 1]);
+
+        const uint2    ql = __ldcs(&tile->ql[sb * 32 + lane]);
+        const uint32_t qh = __ldcs(&tile->qh[sb * 32 + lane]);
+        uint32_t a0, a1, a2, a3, a4, a5, a6, a7;
+        auto unpack6 = [](uint32_t w, uint32_t h16, half2 s_lo, half2 s_hi, uint32_t & u0, uint32_t & u1, uint32_t & u2, uint32_t & u3) {
+            auto pair6 = [&](int idx_lo, half2 s) -> uint32_t {
+                const uint32_t v0 = ((w >> (idx_lo * 4)) & 0xFu) | (((h16 >> (idx_lo * 2)) & 3u) << 4);
+                const uint32_t v1 = ((w >> ((idx_lo + 1) * 4)) & 0xFu) | (((h16 >> ((idx_lo + 1) * 2)) & 3u) << 4);
+                return h2_to_u32(__hmul2(u16x2_to_h2(v0 | (v1 << 16), 1056.0f), s));
+            };
+            u0 = pair6(0, s_lo); u1 = pair6(2, s_lo); u2 = pair6(4, s_hi); u3 = pair6(6, s_hi);
+        };
+        unpack6(ql.x, qh & 0xFFFFu, s0_lo, s0_hi, a0, a2, a4, a6);
+        unpack6(ql.y, qh >> 16,     s1_lo, s1_hi, a1, a3, a5, a7);
+
+        uint32_t b0[N_TILES_8], b1[N_TILES_8], b2[N_TILES_8], b3[N_TILES_8];
+        b_loader.load(sb, m0, tid, b0, b1, b2, b3);
+        fire_mma_pair<N_TILES_8>(a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, c0, c1, c2, c3);
+    }
+}
+
+template <int N_TILES_8, typename BLoader>
+__device__ __forceinline__ void exec_tile_q8_0(
+        const marlin_tile_q8_0 * __restrict__ tile, const BLoader & b_loader,
+        int lane, float c0[N_TILES_8], float c1[N_TILES_8], float c2[N_TILES_8], float c3[N_TILES_8]) {
+    const int m0 = lane >> 2;
+    const int m1 = m0 + 8;
+    const int tid = lane & 3;
+
+    const uint4 d0_u4 = __ldg(reinterpret_cast<const uint4 *>(&tile->d[m0][0]));
+    const uint4 d1_u4 = __ldg(reinterpret_cast<const uint4 *>(&tile->d[m1][0]));
+    const half * d0_h = reinterpret_cast<const half *>(&d0_u4);
+    const half * d1_h = reinterpret_cast<const half *>(&d1_u4);
+
+#pragma unroll
+    for (int sb = 0; sb < 8; ++sb) {
+        const half2 s0 = __half2half2(d0_h[sb]);
+        const half2 s1 = __half2half2(d1_h[sb]);
+        const uint4 qw = __ldcs(&tile->qs[sb * 32 + lane]);
+        uint32_t a0, a1, a2, a3, a4, a5, a6, a7;
+        auto unpack8 = [](uint32_t lo4, uint32_t hi4, half2 s, uint32_t & u0, uint32_t & u1, uint32_t & u2, uint32_t & u3) {
+            auto pair8 = [&](uint32_t w, int shift) -> uint32_t {
+                const uint32_t b0 = ((w >> shift) & 0xFFu) ^ 0x80u;
+                const uint32_t b1 = ((w >> (shift + 8)) & 0xFFu) ^ 0x80u;
+                return h2_to_u32(__hmul2(u16x2_to_h2(b0 | (b1 << 16), 1152.0f), s));
+            };
+            u0 = pair8(lo4, 0); u1 = pair8(lo4, 16); u2 = pair8(hi4, 0); u3 = pair8(hi4, 16);
+        };
+        unpack8(qw.x, qw.y, s0, a0, a2, a4, a6);
+        unpack8(qw.z, qw.w, s1, a1, a3, a5, a7);
+
+        uint32_t b0[N_TILES_8], b1[N_TILES_8], b2[N_TILES_8], b3[N_TILES_8];
+        b_loader.load(sb, m0, tid, b0, b1, b2, b3);
+        fire_mma_pair<N_TILES_8>(a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, c0, c1, c2, c3);
+    }
+}
+
+template <int N_TILES_8, typename BLoader>
+__device__ __forceinline__ void exec_tile_q4_0(
+        const marlin_tile_q4_0 * __restrict__ tile, const BLoader & b_loader,
+        int lane, float c0[N_TILES_8], float c1[N_TILES_8], float c2[N_TILES_8], float c3[N_TILES_8]) {
+    const int m0 = lane >> 2;
+    const int m1 = m0 + 8;
+    const int tid = lane & 3;
+
+    const uint4 d0_u4 = __ldg(reinterpret_cast<const uint4 *>(&tile->d[m0][0]));
+    const uint4 d1_u4 = __ldg(reinterpret_cast<const uint4 *>(&tile->d[m1][0]));
+    const half * d0_h = reinterpret_cast<const half *>(&d0_u4);
+    const half * d1_h = reinterpret_cast<const half *>(&d1_u4);
+
+#pragma unroll
+    for (int sb = 0; sb < 8; ++sb) {
+        const half2 s0 = __half2half2(d0_h[sb]);
+        const half2 s1 = __half2half2(d1_h[sb]);
+        const uint2 qw = __ldcs(&tile->qs[sb * 32 + lane]);
+        uint32_t a0, a1, a2, a3, a4, a5, a6, a7;
+        auto unpack4 = [](uint32_t w, half2 s, uint32_t & u0, uint32_t & u1, uint32_t & u2, uint32_t & u3) {
+            u0 = h2_to_u32(__hmul2(u16x2_to_h2((w & 0xFu) | ((w & 0xF0u) << 12), 1032.0f), s));
+            u1 = h2_to_u32(__hmul2(u16x2_to_h2(((w >> 8) & 0xFu) | (((w >> 12) & 0xFu) << 16), 1032.0f), s));
+            u2 = h2_to_u32(__hmul2(u16x2_to_h2(((w >> 16) & 0xFu) | (((w >> 20) & 0xFu) << 16), 1032.0f), s));
+            u3 = h2_to_u32(__hmul2(u16x2_to_h2(((w >> 24) & 0xFu) | (((w >> 28) & 0xFu) << 16), 1032.0f), s));
+        };
+        unpack4(qw.x, s0, a0, a2, a4, a6);
+        unpack4(qw.y, s1, a1, a3, a5, a7);
+
+        uint32_t b0[N_TILES_8], b1[N_TILES_8], b2[N_TILES_8], b3[N_TILES_8];
+        b_loader.load(sb, m0, tid, b0, b1, b2, b3);
+        fire_mma_pair<N_TILES_8>(a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, c0, c1, c2, c3);
+    }
+}
+
+template <ggml_type TYPE> struct marlin_tile_traits;
+template <> struct marlin_tile_traits<GGML_TYPE_Q4_K>   { using tile_t = marlin_tile_q4_K; };
+template <> struct marlin_tile_traits<GGML_TYPE_Q5_K>   { using tile_t = marlin_tile_q5_K; };
+template <> struct marlin_tile_traits<GGML_TYPE_IQ4_XS> { using tile_t = marlin_tile_iq4_xs; };
+template <> struct marlin_tile_traits<GGML_TYPE_Q6_K>   { using tile_t = marlin_tile_q6_K; };
+template <> struct marlin_tile_traits<GGML_TYPE_Q8_0>   { using tile_t = marlin_tile_q8_0; };
+template <> struct marlin_tile_traits<GGML_TYPE_Q4_0>   { using tile_t = marlin_tile_q4_0; };
+
+template <ggml_type TYPE, int N_TILES_8, typename BLoader>
+__device__ __forceinline__ void exec_tile_typed(
+        const typename marlin_tile_traits<TYPE>::tile_t * __restrict__ tile,
+        const BLoader & b_loader, int lane, float iq4_lut_reg,
+        float c0[N_TILES_8], float c1[N_TILES_8], float c2[N_TILES_8], float c3[N_TILES_8]) {
+    if constexpr (TYPE == GGML_TYPE_Q4_K) {
+        exec_tile_q4_K<N_TILES_8>(tile, b_loader, lane, c0, c1, c2, c3);
+    } else if constexpr (TYPE == GGML_TYPE_Q5_K) {
+        exec_tile_q5_K<N_TILES_8>(tile, b_loader, lane, c0, c1, c2, c3);
+    } else if constexpr (TYPE == GGML_TYPE_IQ4_XS) {
+        exec_tile_iq4_xs<N_TILES_8>(tile, b_loader, lane, iq4_lut_reg, c0, c1, c2, c3);
+    } else if constexpr (TYPE == GGML_TYPE_Q6_K) {
+        exec_tile_q6_K<N_TILES_8>(tile, b_loader, lane, c0, c1, c2, c3);
+    } else if constexpr (TYPE == GGML_TYPE_Q8_0) {
+        exec_tile_q8_0<N_TILES_8>(tile, b_loader, lane, c0, c1, c2, c3);
+    } else if constexpr (TYPE == GGML_TYPE_Q4_0) {
+        exec_tile_q4_0<N_TILES_8>(tile, b_loader, lane, c0, c1, c2, c3);
+    }
+}
+
+// 4 warps/CTA -> ALL 4 warps split K for the SAME 16 output rows (used for N==1 or small M < 3584)
+template <ggml_type TYPE, int N_TILES_8>
+__global__ void __launch_bounds__(128, 6)
+marlin_gemm_ksplit_kernel(
+        const void  * __restrict__ d_w,
+        const float * __restrict__ d_x,
+        float       * __restrict__ d_y,
+        const float * __restrict__ d_res_add,
+        int64_t K,
+        int64_t M,
+        int64_t N) {
+    using tile_t = typename marlin_tile_traits<TYPE>::tile_t;
+
+    const int warp_id = threadIdx.y; // 0..3 (K-split rank)
+    const int lane    = threadIdx.x; // 0..31
+    const int group   = lane >> 2;   // 0..7
+    const int tid     = lane & 3;    // 0..3
+
+    const int64_t tm        = blockIdx.x;
+    const int64_t n0        = (int64_t) blockIdx.y * (N_TILES_8 * 8);
+    const int64_t n_tiles_k = K / 256;
+
+    float c0[N_TILES_8] = {0.0f}, c1[N_TILES_8] = {0.0f}, c2[N_TILES_8] = {0.0f}, c3[N_TILES_8] = {0.0f};
+    float iq4_lut_reg = 0.0f;
+    if constexpr (TYPE == GGML_TYPE_IQ4_XS) iq4_lut_reg = init_iq4nl_lane_val(lane);
+    const tile_t * w_row = ((const tile_t *) d_w) + tm * n_tiles_k;
+
+    for (int64_t tk = warp_id; tk < n_tiles_k; tk += 4) {
+        GlobalBLoader<N_TILES_8> bl{d_x, K, N, n0, tk * 256};
+        exec_tile_typed<TYPE, N_TILES_8>(w_row + tk, bl, lane, iq4_lut_reg, c0, c1, c2, c3);
+    }
+
+    __shared__ float s_red[4][N_TILES_8 * 4][32];
+#pragma unroll
+    for (int nt = 0; nt < N_TILES_8; ++nt) {
+        s_red[warp_id][nt * 4 + 0][lane] = c0[nt];
+        s_red[warp_id][nt * 4 + 1][lane] = c1[nt];
+        s_red[warp_id][nt * 4 + 2][lane] = c2[nt];
+        s_red[warp_id][nt * 4 + 3][lane] = c3[nt];
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        const int64_t row0 = tm * 16 + group;
+        const int64_t row1 = row0 + 8;
+#pragma unroll
+        for (int nt = 0; nt < N_TILES_8; ++nt) {
+            const float sum0 = s_red[0][nt * 4 + 0][lane] + s_red[1][nt * 4 + 0][lane] + s_red[2][nt * 4 + 0][lane] + s_red[3][nt * 4 + 0][lane];
+            const float sum1 = s_red[0][nt * 4 + 1][lane] + s_red[1][nt * 4 + 1][lane] + s_red[2][nt * 4 + 1][lane] + s_red[3][nt * 4 + 1][lane];
+            const float sum2 = s_red[0][nt * 4 + 2][lane] + s_red[1][nt * 4 + 2][lane] + s_red[2][nt * 4 + 2][lane] + s_red[3][nt * 4 + 2][lane];
+            const float sum3 = s_red[0][nt * 4 + 3][lane] + s_red[1][nt * 4 + 3][lane] + s_red[2][nt * 4 + 3][lane] + s_red[3][nt * 4 + 3][lane];
+
+            const int64_t col0 = n0 + nt * 8 + tid * 2;
+            const int64_t col1 = col0 + 1;
+            if (col0 < N) {
+                const int64_t off0 = col0 * M + row0;
+                const int64_t off1 = col0 * M + row1;
+                d_y[off0] = d_res_add ? (sum0 + d_res_add[off0]) : sum0;
+                d_y[off1] = d_res_add ? (sum2 + d_res_add[off1]) : sum2;
+            }
+            if (col1 < N) {
+                const int64_t off0 = col1 * M + row0;
+                const int64_t off1 = col1 * M + row1;
+                d_y[off0] = d_res_add ? (sum1 + d_res_add[off0]) : sum1;
+                d_y[off1] = d_res_add ? (sum3 + d_res_add[off1]) : sum3;
+            }
+        }
+    }
+}
+
+// 64-row CTA with 100% coalesced float4 cooperative SMEM B tile (4x less X traffic, 0% bank conflicts!)
+template <ggml_type TYPE, int N_TILES_8>
+__global__ void __launch_bounds__(128, 6)
+marlin_gemm_smem_b_kernel(
+        const void  * __restrict__ d_w,
+        const float * __restrict__ d_x,
+        float       * __restrict__ d_y,
+        const float * __restrict__ d_res_add,
+        int64_t K,
+        int64_t M,
+        int64_t N) {
+    using tile_t = typename marlin_tile_traits<TYPE>::tile_t;
+
+    const int warp_id    = threadIdx.y; // 0..3 -> each warp owns 16 distinct output rows
+    const int lane       = threadIdx.x; // 0..31
+    const int tid_linear = warp_id * 32 + lane;
+    const int group      = lane >> 2;
+    const int tid        = lane & 3;
+
+    const int64_t n_tiles_m = M / 16;
+    const int64_t tm        = (int64_t) blockIdx.x * 4 + warp_id;
+    const int64_t n0        = (int64_t) blockIdx.y * (N_TILES_8 * 8);
+    const int64_t n_tiles_k = K / 256;
+
+    __shared__ half s_b[2][N_TILES_8 * 8][MARLIN_SB_STRIDE];
+
+    float c0[N_TILES_8] = {0.0f}, c1[N_TILES_8] = {0.0f}, c2[N_TILES_8] = {0.0f}, c3[N_TILES_8] = {0.0f};
+    float iq4_lut_reg = 0.0f;
+    if constexpr (TYPE == GGML_TYPE_IQ4_XS) iq4_lut_reg = init_iq4nl_lane_val(lane);
+
+    const bool active_row = (tm < n_tiles_m);
+    const tile_t * w_row = active_row ? (((const tile_t *) d_w) + tm * n_tiles_k) : nullptr;
+
+    load_x_tile_to_smem<N_TILES_8>(d_x, K, N, n0, 0, s_b[0], tid_linear, true);
+    __syncthreads();
+    for (int64_t tk = 0; tk < n_tiles_k; ++tk) {
+        const int cur_buf = (int) (tk & 1);
+        const int nxt_buf = cur_buf ^ 1;
+        if (tk + 1 < n_tiles_k) {
+            load_x_tile_to_smem<N_TILES_8>(d_x, K, N, n0, (tk + 1) * 256, s_b[nxt_buf], tid_linear, tk == 0);
+        }
+        if (active_row) {
+            SmemBLoader<N_TILES_8> smem_bl{s_b[cur_buf]};
+            exec_tile_typed<TYPE, N_TILES_8>(w_row + tk, smem_bl, lane, iq4_lut_reg, c0, c1, c2, c3);
+        }
+        __syncthreads();
+    }
+
+    if (active_row) {
+        const int64_t row0 = tm * 16 + group;
+        const int64_t row1 = row0 + 8;
+#pragma unroll
+        for (int nt = 0; nt < N_TILES_8; ++nt) {
+            const int64_t col0 = n0 + nt * 8 + tid * 2;
+            const int64_t col1 = col0 + 1;
+            if (col0 < N) {
+                const int64_t off0 = col0 * M + row0;
+                const int64_t off1 = col0 * M + row1;
+                d_y[off0] = d_res_add ? (c0[nt] + d_res_add[off0]) : c0[nt];
+                d_y[off1] = d_res_add ? (c2[nt] + d_res_add[off1]) : c2[nt];
+            }
+            if (col1 < N) {
+                const int64_t off0 = col1 * M + row0;
+                const int64_t off1 = col1 * M + row1;
+                d_y[off0] = d_res_add ? (c1[nt] + d_res_add[off0]) : c1[nt];
+                d_y[off1] = d_res_add ? (c3[nt] + d_res_add[off1]) : c3[nt];
+            }
+        }
+    }
+}
+
+template <ggml_type TYPE>
+static void launch_marlin_gemm_typed(
+        const void * d_w, const float * d_x, float * d_y, const float * d_res_add,
+        int64_t K, int64_t M, int64_t N, cudaStream_t stream) {
+    dim3 block(32, 4, 1);
+    const bool use_smem_b = (N >= 2 && M >= 1792);
+    if (use_smem_b) {
+        const uint32_t grid_m = (uint32_t) ((M / 16 + 3) / 4);
+        if (N <= 8) {
+            dim3 grid(grid_m, 1, 1);
+            marlin_gemm_smem_b_kernel<TYPE, 1><<<grid, block, 0, stream>>>(d_w, d_x, d_y, d_res_add, K, M, N);
+        } else {
+            dim3 grid(grid_m, (uint32_t) ((N + 15) / 16), 1);
+            marlin_gemm_smem_b_kernel<TYPE, 2><<<grid, block, 0, stream>>>(d_w, d_x, d_y, d_res_add, K, M, N);
         }
     } else {
-        if (split_z > 1) {
-            marlin_gemm_kernel<type, 2, true><<<grid, block, 0, stream>>>(
-                src0_d, act_h2, sum_x, dst_d, ne00, ne01, ne11, s1, n_tk);
+        const uint32_t grid_m = (uint32_t) (M / 16);
+        if (N <= 8) {
+            dim3 grid(grid_m, 1, 1);
+            marlin_gemm_ksplit_kernel<TYPE, 1><<<grid, block, 0, stream>>>(d_w, d_x, d_y, d_res_add, K, M, N);
         } else {
-            marlin_gemm_kernel<type, 2, false><<<grid, block, 0, stream>>>(
-                src0_d, act_h2, sum_x, dst_d, ne00, ne01, ne11, s1, n_tk);
+            dim3 grid(grid_m, (uint32_t) ((N + 15) / 16), 1);
+            marlin_gemm_ksplit_kernel<TYPE, 2><<<grid, block, 0, stream>>>(d_w, d_x, d_y, d_res_add, K, M, N);
         }
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace
 
-bool ggml_cuda_marlin_supported_type(ggml_type type) {
+bool ggml_cuda_marlin_type_supported(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K:
         case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
-        case GGML_TYPE_IQ4_NL:
             return true;
         default:
             return false;
     }
 }
 
-bool ggml_cuda_marlin_is_repacked(int device, const void * data) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || !data) {
+bool ggml_cuda_marlin_repack_tensor(
+        int32_t   device_id,
+        void    * d_weight,
+        ggml_type type,
+        int64_t   ne0,
+        int64_t   ne1,
+        void   ** d_scratch_inout,
+        size_t  * scratch_cap_inout) {
+    if (!d_weight || device_id < 0 || !ggml_cuda_marlin_type_supported(type)) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(g_marlin_reg[device].mtx);
-    return g_marlin_reg[device].ptrs.find((uintptr_t) data) != g_marlin_reg[device].ptrs.end();
+    if (ne0 <= 0 || ne1 <= 0 || (ne0 % 256) != 0 || (ne1 % 16) != 0) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device_id].cc;
+    if (cc < GGML_CUDA_CC_AMPERE) {
+        return false;
+    }
+
+    const size_t nbytes = (size_t) ne1 * ggml_row_size(type, ne0);
+    ggml_cuda_set_device(device_id);
+
+    if (*scratch_cap_inout < nbytes) {
+        if (*d_scratch_inout) {
+            cudaFree(*d_scratch_inout);
+            *d_scratch_inout = nullptr;
+            *scratch_cap_inout = 0;
+        }
+        if (cudaMalloc(d_scratch_inout, nbytes) != cudaSuccess) {
+            return false;
+        }
+        *scratch_cap_inout = nbytes;
+    }
+
+    const int64_t n_tiles_k = ne0 / 256;
+    const int64_t n_tiles_m = ne1 / 16;
+    dim3 grid((uint32_t) n_tiles_k, (uint32_t) n_tiles_m, 1);
+    dim3 block(32, 1, 1);
+
+    switch (type) {
+        case GGML_TYPE_Q4_K:
+            repack_q4_K_kernel<<<grid, block>>>((const block_q4_K *) d_weight, (marlin_tile_q4_K *) *d_scratch_inout, n_tiles_k, n_tiles_m);
+            break;
+        case GGML_TYPE_Q5_K:
+            repack_q5_K_kernel<<<grid, block>>>((const block_q5_K *) d_weight, (marlin_tile_q5_K *) *d_scratch_inout, n_tiles_k, n_tiles_m);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            repack_iq4_xs_kernel<<<grid, block>>>((const block_iq4_xs *) d_weight, (marlin_tile_iq4_xs *) *d_scratch_inout, n_tiles_k, n_tiles_m);
+            break;
+        case GGML_TYPE_Q6_K:
+            repack_q6_K_kernel<<<grid, block>>>((const block_q6_K *) d_weight, (marlin_tile_q6_K *) *d_scratch_inout, n_tiles_k, n_tiles_m);
+            break;
+        case GGML_TYPE_Q8_0:
+            repack_q8_0_kernel<<<grid, block>>>((const block_q8_0 *) d_weight, (marlin_tile_q8_0 *) *d_scratch_inout, n_tiles_k, n_tiles_m);
+            break;
+        case GGML_TYPE_Q4_0:
+            repack_q4_0_kernel<<<grid, block>>>((const block_q4_0 *) d_weight, (marlin_tile_q4_0 *) *d_scratch_inout, n_tiles_k, n_tiles_m);
+            break;
+        default:
+            return false;
+    }
+
+    if (cudaMemcpy(d_weight, *d_scratch_inout, nbytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        return false;
+    }
+
+    auto & reg = marlin_reg();
+    std::lock_guard<std::mutex> lk(reg.mutex);
+    reg.map[MarlinKey{device_id, d_weight}] = ggml_cuda_marlin_meta{type, device_id, ne0, ne1};
+    return true;
 }
 
-void ggml_cuda_marlin_invalidate_range(int device, const void * base, size_t size) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || !base || size == 0) {
-        return;
-    }
+void ggml_cuda_marlin_free_scratch(int32_t device_id, void * d_scratch) {
+    if (!d_scratch || device_id < 0) return;
+    ggml_cuda_set_device(device_id);
+    cudaFree(d_scratch);
+}
+
+void ggml_cuda_marlin_unregister_range(int32_t device_id, const void * base, size_t size) {
+    if (!base || size == 0) return;
     const uintptr_t lo = (uintptr_t) base;
     const uintptr_t hi = lo + size;
-    std::lock_guard<std::mutex> lock(g_marlin_reg[device].mtx);
-    auto & map = g_marlin_reg[device].ptrs;
-    for (auto it = map.begin(); it != map.end(); ) {
-        if (it->first >= lo && it->first < hi) {
-            it = map.erase(it);
+    auto & reg = marlin_reg();
+    std::lock_guard<std::mutex> lk(reg.mutex);
+    for (auto it = reg.map.begin(); it != reg.map.end(); ) {
+        const uintptr_t p = (uintptr_t) it->first.ptr;
+        if (it->first.dev == device_id && p >= lo && p < hi) {
+            it = reg.map.erase(it);
         } else {
             ++it;
         }
     }
 }
 
-bool ggml_cuda_marlin_can_use(
-        int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
-    static const bool disabled = getenv("GGML_CUDA_DISABLE_MARLIN") != nullptr &&
-                                 std::atoi(getenv("GGML_CUDA_DISABLE_MARLIN")) != 0;
-    if (disabled) {
-        return false;
+void ggml_cuda_marlin_clear() {
+    auto & reg = marlin_reg();
+    std::lock_guard<std::mutex> lk(reg.mutex);
+    reg.map.clear();
+}
+
+bool ggml_cuda_marlin_lookup(int32_t device_id, const void * data, ggml_cuda_marlin_meta * out) {
+    if (!data) return false;
+    auto & reg = marlin_reg();
+    if (reg.map.empty()) return false;
+    std::lock_guard<std::mutex> lk(reg.mutex);
+    auto it = reg.map.find(MarlinKey{device_id, data});
+    if (it == reg.map.end()) return false;
+    if (out) *out = it->second;
+    return true;
+}
+
+bool ggml_cuda_marlin_mul_mat_raw(
+        int32_t       device_id,
+        const void  * d_weight,
+        ggml_type     type,
+        const float * d_x,
+        float       * d_y,
+        int64_t       K,
+        int64_t       M,
+        int64_t       N,
+        const float * d_residual_add,
+        cudaStream_t  stream) {
+    GGML_UNUSED(device_id);
+    if (!d_weight || !d_x || !d_y || K <= 0 || M <= 0 || N <= 0) return false;
+    if ((K % 256) != 0 || (M % 16) != 0) return false;
+
+    switch (type) {
+        case GGML_TYPE_Q4_K:   launch_marlin_gemm_typed<GGML_TYPE_Q4_K>(d_weight, d_x, d_y, d_residual_add, K, M, N, stream);   return true;
+        case GGML_TYPE_Q5_K:   launch_marlin_gemm_typed<GGML_TYPE_Q5_K>(d_weight, d_x, d_y, d_residual_add, K, M, N, stream);   return true;
+        case GGML_TYPE_IQ4_XS: launch_marlin_gemm_typed<GGML_TYPE_IQ4_XS>(d_weight, d_x, d_y, d_residual_add, K, M, N, stream); return true;
+        case GGML_TYPE_Q6_K:   launch_marlin_gemm_typed<GGML_TYPE_Q6_K>(d_weight, d_x, d_y, d_residual_add, K, M, N, stream);   return true;
+        case GGML_TYPE_Q8_0:   launch_marlin_gemm_typed<GGML_TYPE_Q8_0>(d_weight, d_x, d_y, d_residual_add, K, M, N, stream);   return true;
+        case GGML_TYPE_Q4_0:   launch_marlin_gemm_typed<GGML_TYPE_Q4_0>(d_weight, d_x, d_y, d_residual_add, K, M, N, stream);   return true;
+        default: return false;
     }
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
-        return false;
+}
+
+void ggml_cuda_marlin_mul_mat(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * src0,
+        const ggml_tensor         * src1,
+        ggml_tensor               * dst) {
+    const int64_t K = src0->ne[0];
+    const int64_t M = src0->ne[1];
+    const int64_t N = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    GGML_ASSERT(src0->ne[2] == 1 && src0->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(src1) && ggml_is_contiguous(dst));
+    ggml_cuda_marlin_mul_mat_raw(
+        ctx.device, src0->data, src0->type,
+        (const float *) src1->data, (float *) dst->data,
+        K, M, N, nullptr, ctx.stream());
+}
+
+namespace {
+
+__device__ __forceinline__ float apply_glu_act(float g, float u, int glu_op_id) {
+    if (glu_op_id == (int) GGML_GLU_OP_SWIGLU) {
+        return (g / (1.0f + __expf(-g))) * u;
     }
-    if (!ggml_cuda_marlin_supported_type(src0->type)) {
-        return false;
+    if (glu_op_id == (int) GGML_GLU_OP_REGLU) {
+        return (g > 0.0f ? g : 0.0f) * u;
     }
-    if (src0->op != GGML_OP_NONE || src0->view_src != nullptr || !ggml_is_contiguous(src0)) {
-        return false;
+    // GEGLU (tanh approx)
+    const float c = 0.7978845608f * g * (1.0f + 0.044715f * g * g);
+    return 0.5f * g * (1.0f + tanhf(c)) * u;
+}
+
+// Compile-time specialized 64-row Fused Gate+Up+GLU kernel sharing ONE coalesced SMEM B tile
+// across all 4 warps AND both gate+up projections (8x less X traffic, zero runtime switch!)
+template <ggml_type TYPE_G, ggml_type TYPE_U, int N_TILES_8>
+__global__ void __launch_bounds__(128, 4)
+marlin_fused_glu_smem_b_kernel(
+        const void  * __restrict__ d_w_gate,
+        const void  * __restrict__ d_w_up,
+        const float * __restrict__ d_x,
+        float       * __restrict__ d_y,
+        int64_t K,
+        int64_t M,
+        int64_t N,
+        int     glu_op_id) {
+    using tile_g_t = typename marlin_tile_traits<TYPE_G>::tile_t;
+    using tile_u_t = typename marlin_tile_traits<TYPE_U>::tile_t;
+
+    const int warp_id    = threadIdx.y; // 0..3 -> each warp owns 16 distinct output rows
+    const int lane       = threadIdx.x; // 0..31
+    const int tid_linear = warp_id * 32 + lane;
+    const int group      = lane >> 2;
+    const int tid        = lane & 3;
+
+    const int64_t n_tiles_m = M / 16;
+    const int64_t tm        = (int64_t) blockIdx.x * 4 + warp_id;
+    const int64_t n0        = (int64_t) blockIdx.y * (N_TILES_8 * 8);
+    const int64_t n_tiles_k = K / 256;
+
+    __shared__ half s_b[2][N_TILES_8 * 8][MARLIN_SB_STRIDE];
+
+    float g0[N_TILES_8] = {0.0f}, g1[N_TILES_8] = {0.0f}, g2[N_TILES_8] = {0.0f}, g3[N_TILES_8] = {0.0f};
+    float u0[N_TILES_8] = {0.0f}, u1[N_TILES_8] = {0.0f}, u2[N_TILES_8] = {0.0f}, u3[N_TILES_8] = {0.0f};
+
+    float iq4_lut_reg = 0.0f;
+    if constexpr (TYPE_G == GGML_TYPE_IQ4_XS || TYPE_U == GGML_TYPE_IQ4_XS) {
+        iq4_lut_reg = init_iq4nl_lane_val(lane);
     }
-    if (src0->buffer == nullptr ||
-        ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-        return false;
+
+    const bool active_row = (tm < n_tiles_m);
+    const tile_g_t * wg_row = active_row ? (((const tile_g_t *) d_w_gate) + tm * n_tiles_k) : nullptr;
+    const tile_u_t * wu_row = active_row ? (((const tile_u_t *) d_w_up)   + tm * n_tiles_k) : nullptr;
+
+    load_x_tile_to_smem<N_TILES_8>(d_x, K, N, n0, 0, s_b[0], tid_linear, true);
+    __syncthreads();
+    for (int64_t tk = 0; tk < n_tiles_k; ++tk) {
+        const int cur_buf = (int) (tk & 1);
+        const int nxt_buf = cur_buf ^ 1;
+        if (tk + 1 < n_tiles_k) {
+            load_x_tile_to_smem<N_TILES_8>(d_x, K, N, n0, (tk + 1) * 256, s_b[nxt_buf], tid_linear, tk == 0);
+        }
+        if (active_row) {
+            SmemBLoader<N_TILES_8> smem_bl{s_b[cur_buf]};
+            exec_tile_typed<TYPE_G, N_TILES_8>(wg_row + tk, smem_bl, lane, iq4_lut_reg, g0, g1, g2, g3);
+            exec_tile_typed<TYPE_U, N_TILES_8>(wu_row + tk, smem_bl, lane, iq4_lut_reg, u0, u1, u2, u3);
+        }
+        __syncthreads();
     }
-    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
-        return false;
+
+    if (active_row) {
+        const int64_t row0 = tm * 16 + group;
+        const int64_t row1 = row0 + 8;
+#pragma unroll
+        for (int nt = 0; nt < N_TILES_8; ++nt) {
+            const int64_t col0 = n0 + nt * 8 + tid * 2;
+            const int64_t col1 = col0 + 1;
+            if (col0 < N) {
+                d_y[col0 * M + row0] = apply_glu_act(g0[nt], u0[nt], glu_op_id);
+                d_y[col0 * M + row1] = apply_glu_act(g2[nt], u2[nt], glu_op_id);
+            }
+            if (col1 < N) {
+                d_y[col1 * M + row0] = apply_glu_act(g1[nt], u1[nt], glu_op_id);
+                d_y[col1 * M + row1] = apply_glu_act(g3[nt], u3[nt], glu_op_id);
+            }
+        }
     }
-    if (!ggml_is_contiguous(src1)) {
-        return false;
-    }
-    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
-        return false;
-    }
-    if (src0->ne[0] % MARLIN_TILE_K != 0 || src0->ne[1] % MARLIN_TILE_M != 0) {
-        return false;
-    }
-    if (std::strstr(src0->name, "embd") != nullptr) {
-        return false;
+}
+
+template <ggml_type TYPE_G, ggml_type TYPE_U>
+static bool launch_marlin_fused_glu_pair(
+        const void * d_wg, const void * d_wu, const float * d_x, float * d_y,
+        int64_t K, int64_t M, int64_t N, int glu_op_id, cudaStream_t stream) {
+    dim3 block(32, 4, 1);
+    const uint32_t grid_m = (uint32_t) ((M / 16 + 3) / 4);
+    if (N <= 8) {
+        dim3 grid(grid_m, 1, 1);
+        marlin_fused_glu_smem_b_kernel<TYPE_G, TYPE_U, 1><<<grid, block, 0, stream>>>(
+            d_wg, d_wu, d_x, d_y, K, M, N, glu_op_id);
+    } else {
+        dim3 grid(grid_m, (uint32_t) ((N + 15) / 16), 1);
+        marlin_fused_glu_smem_b_kernel<TYPE_G, TYPE_U, 2><<<grid, block, 0, stream>>>(
+            d_wg, d_wu, d_x, d_y, K, M, N, glu_op_id);
     }
     return true;
 }
 
-bool ggml_cuda_marlin_mul_mat(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!ggml_cuda_marlin_can_use(cc, src0, src1, dst)) {
+} // namespace
+
+bool ggml_cuda_marlin_fused_glu(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * w_gate,
+        const ggml_tensor         * w_up,
+        const ggml_tensor         * src1,
+        ggml_tensor               * dst_glu,
+        ggml_glu_op                 glu_op) {
+    if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU && glu_op != GGML_GLU_OP_REGLU) {
+        return false;
+    }
+    if (!w_gate || !w_up || !src1 || !dst_glu) return false;
+    if (src1->type != GGML_TYPE_F32 || dst_glu->type != GGML_TYPE_F32) return false;
+    if (!ggml_is_contiguous(src1) || !ggml_is_contiguous(dst_glu)) return false;
+    if (w_gate->ne[0] != w_up->ne[0] || w_gate->ne[1] != w_up->ne[1]) return false;
+    if (w_gate->ne[2] != 1 || w_gate->ne[3] != 1 || w_up->ne[2] != 1 || w_up->ne[3] != 1) return false;
+    if (!ggml_cuda_marlin_lookup(ctx.device, w_gate->data) || !ggml_cuda_marlin_lookup(ctx.device, w_up->data)) {
         return false;
     }
 
-    cudaStream_t stream = ctx.stream();
-    if (!ensure_repacked(ctx, src0, stream)) {
-        return false;
-    }
+    const int64_t K = w_gate->ne[0];
+    const int64_t M = w_gate->ne[1];
+    const int64_t N = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if ((K % 256) != 0 || (M % 16) != 0 || N <= 0) return false;
 
-    const int64_t s11 = src1->nb[1] / sizeof(float);
-    const int64_t s1  = dst->nb[1]  / sizeof(float);
-    const char * src0_d = (const char *) src0->data;
-    const float * src1_d = (const float *) src1->data;
-    float * dst_d = (float *) dst->data;
+    const void  * d_wg = w_gate->data;
+    const void  * d_wu = w_up->data;
+    const float * d_x  = (const float *) src1->data;
+    float       * d_y  = (float *) dst_glu->data;
+    cudaStream_t  st   = ctx.stream();
+    const int     op   = (int) glu_op;
 
-    switch (src0->type) {
-        case GGML_TYPE_Q4_K:   dispatch_marlin_gemm<GGML_TYPE_Q4_K>(ctx, src0_d, src1_d, dst_d, src0->ne[0], src0->ne[1], src1->ne[1], s11, s1, stream); break;
-        case GGML_TYPE_Q5_K:   dispatch_marlin_gemm<GGML_TYPE_Q5_K>(ctx, src0_d, src1_d, dst_d, src0->ne[0], src0->ne[1], src1->ne[1], s11, s1, stream); break;
-        case GGML_TYPE_Q6_K:   dispatch_marlin_gemm<GGML_TYPE_Q6_K>(ctx, src0_d, src1_d, dst_d, src0->ne[0], src0->ne[1], src1->ne[1], s11, s1, stream); break;
-        case GGML_TYPE_IQ4_XS: dispatch_marlin_gemm<GGML_TYPE_IQ4_XS>(ctx, src0_d, src1_d, dst_d, src0->ne[0], src0->ne[1], src1->ne[1], s11, s1, stream); break;
-        case GGML_TYPE_Q8_0:   dispatch_marlin_gemm<GGML_TYPE_Q8_0>(ctx, src0_d, src1_d, dst_d, src0->ne[0], src0->ne[1], src1->ne[1], s11, s1, stream); break;
-        case GGML_TYPE_Q4_0:   dispatch_marlin_gemm<GGML_TYPE_Q4_0>(ctx, src0_d, src1_d, dst_d, src0->ne[0], src0->ne[1], src1->ne[1], s11, s1, stream); break;
-        case GGML_TYPE_IQ4_NL: dispatch_marlin_gemm<GGML_TYPE_IQ4_NL>(ctx, src0_d, src1_d, dst_d, src0->ne[0], src0->ne[1], src1->ne[1], s11, s1, stream); break;
-        default: return false;
+    const ggml_type tg = w_gate->type;
+    const ggml_type tu = w_up->type;
+
+    if (tg == tu) {
+        switch (tg) {
+            case GGML_TYPE_Q4_K:   return launch_marlin_fused_glu_pair<GGML_TYPE_Q4_K,   GGML_TYPE_Q4_K>  (d_wg, d_wu, d_x, d_y, K, M, N, op, st);
+            case GGML_TYPE_Q5_K:   return launch_marlin_fused_glu_pair<GGML_TYPE_Q5_K,   GGML_TYPE_Q5_K>  (d_wg, d_wu, d_x, d_y, K, M, N, op, st);
+            case GGML_TYPE_IQ4_XS: return launch_marlin_fused_glu_pair<GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS>(d_wg, d_wu, d_x, d_y, K, M, N, op, st);
+            case GGML_TYPE_Q6_K:   return launch_marlin_fused_glu_pair<GGML_TYPE_Q6_K,   GGML_TYPE_Q6_K>  (d_wg, d_wu, d_x, d_y, K, M, N, op, st);
+            case GGML_TYPE_Q8_0:   return launch_marlin_fused_glu_pair<GGML_TYPE_Q8_0,   GGML_TYPE_Q8_0>  (d_wg, d_wu, d_x, d_y, K, M, N, op, st);
+            case GGML_TYPE_Q4_0:   return launch_marlin_fused_glu_pair<GGML_TYPE_Q4_0,   GGML_TYPE_Q4_0>  (d_wg, d_wu, d_x, d_y, K, M, N, op, st);
+            default: return false;
+        }
     }
-    return true;
+    // Common mixed-quant Unsloth UD Gate+Up pairs
+    if (tg == GGML_TYPE_Q5_K   && tu == GGML_TYPE_Q4_K)   return launch_marlin_fused_glu_pair<GGML_TYPE_Q5_K,   GGML_TYPE_Q4_K>  (d_wg, d_wu, d_x, d_y, K, M, N, op, st);
+    if (tg == GGML_TYPE_Q4_K   && tu == GGML_TYPE_Q5_K)   return launch_marlin_fused_glu_pair<GGML_TYPE_Q4_K,   GGML_TYPE_Q5_K>  (d_wg, d_wu, d_x, d_y, K, M, N, op, st);
+    if (tg == GGML_TYPE_IQ4_XS && tu == GGML_TYPE_Q4_K)   return launch_marlin_fused_glu_pair<GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K>  (d_wg, d_wu, d_x, d_y, K, M, N, op, st);
+    if (tg == GGML_TYPE_Q4_K   && tu == GGML_TYPE_IQ4_XS) return launch_marlin_fused_glu_pair<GGML_TYPE_Q4_K,   GGML_TYPE_IQ4_XS>(d_wg, d_wu, d_x, d_y, K, M, N, op, st);
+    if (tg == GGML_TYPE_IQ4_XS && tu == GGML_TYPE_Q5_K)   return launch_marlin_fused_glu_pair<GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_K>  (d_wg, d_wu, d_x, d_y, K, M, N, op, st);
+    if (tg == GGML_TYPE_Q5_K   && tu == GGML_TYPE_IQ4_XS) return launch_marlin_fused_glu_pair<GGML_TYPE_Q5_K,   GGML_TYPE_IQ4_XS>(d_wg, d_wu, d_x, d_y, K, M, N, op, st);
+    return false;
 }

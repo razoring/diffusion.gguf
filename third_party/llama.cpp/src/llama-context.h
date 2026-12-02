@@ -91,7 +91,17 @@ struct llama_context {
         }
         return -1;
     }
+    void * get_logits_cuda_stream() const;
+    int32_t get_logits_shards(llama_logits_shard_view * out_shards, int32_t max_shards) const;
     void set_skip_host_logits_copy(bool skip) { skip_host_logits_copy = skip; }
+
+    bool deltalog_configure(int32_t max_canvas_len, int32_t n_checkpoints);
+    void deltalog_capture_prompt();
+    void deltalog_prepare_blocks(const int32_t * block_starts, int32_t n_blocks, int32_t block_len);
+    void deltalog_end_blocks();
+    void deltalog_invalidate_from(int32_t canvas_pos);
+    void kv_set_min_n_kv(uint32_t min_n_kv);
+    int32_t repack_marlin_weights(double * out_ms);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -387,6 +397,7 @@ private:
     uint64_t active_bucket_key = 0;
     ggml_gallocr_t shared_galloc = nullptr;
     bool skip_host_logits_copy = false;
+    std::vector<void *> deltalog_streams_by_dev;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

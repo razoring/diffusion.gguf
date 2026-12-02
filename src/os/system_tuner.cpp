@@ -1,5 +1,6 @@
 #include "system_tuner.h"
 #include "gguf.h"
+#include "llama.h"
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
@@ -83,6 +84,7 @@ void auto_tune_system(
     int key_length = 0;
     int full_attention_interval = 1;
     uint32_t train_ctx_len = 0;
+    std::string model_arch;
 
     if (!backend.model_path.empty()) {
         try {
@@ -102,7 +104,10 @@ void auto_tune_system(
                         if (!k) continue;
                         std::string key(k);
 
-                        if (str_ends_with(key, ".block_count") && n_layer_all == 0) {
+                        if (key == "general.architecture") {
+                            const char* arch_val = gguf_get_val_str(gctx, i);
+                            if (arch_val) model_arch = arch_val;
+                        } else if (str_ends_with(key, ".block_count") && n_layer_all == 0) {
                             n_layer_all = static_cast<int>(gguf_get_val_u32(gctx, i));
                         } else if (str_ends_with(key, ".attention.head_count_kv") && n_head_kv == 0) {
                             n_head_kv = static_cast<int>(gguf_get_val_u32(gctx, i));
@@ -261,18 +266,28 @@ void auto_tune_system(
     // 7. Multi-GPU Split Mode & Proportion Balancing
     if (!flags.split_mode) {
         if (sys.gpu_count > 1 && backend.n_gpu_layers > 0) {
-            backend.split_mode = 1; // layer split across GPUs (safe default)
-            // Measured on 2x RTX 3060 / Qwen3.8-27B: tensor split cuts per-pass latency 18-35%
-            // (weights stream from both GPUs in parallel). Needs a balanced, fully GPU-resident pair;
-            // BackendLlama falls back to layer split if the architecture does not support it.
-            if (sys.gpu_count == 2 && backend.n_gpu_layers >= 999 &&
-                sys.gpu_free_vram_bytes.size() == 2 && sys.gpu_free_vram_bytes[0] > 0 && sys.gpu_free_vram_bytes[1] > 0) {
-                const double lo = static_cast<double>(std::min(sys.gpu_free_vram_bytes[0], sys.gpu_free_vram_bytes[1]));
-                const double hi = static_cast<double>(std::max(sys.gpu_free_vram_bytes[0], sys.gpu_free_vram_bytes[1]));
-                if (lo / hi >= 0.80) {
-                    backend.split_mode = 3;
-                    backend.split_auto = true;
+            bool can_tensor_split = (backend.n_gpu_layers >= 999) &&
+                                    !model_arch.empty() &&
+                                    llama_arch_name_supports_sm_tensor(model_arch.c_str());
+            if (can_tensor_split && sys.gpu_free_vram_bytes.size() >= static_cast<size_t>(sys.gpu_count)) {
+                size_t min_free = sys.gpu_free_vram_bytes[0];
+                size_t max_free = sys.gpu_free_vram_bytes[0];
+                for (int g = 1; g < sys.gpu_count; ++g) {
+                    min_free = std::min(min_free, sys.gpu_free_vram_bytes[g]);
+                    max_free = std::max(max_free, sys.gpu_free_vram_bytes[g]);
                 }
+                const double balance = (max_free > 0) ? (static_cast<double>(min_free) / static_cast<double>(max_free)) : 0.0;
+                const size_t tp_budget = static_cast<size_t>(0.92 * static_cast<double>(min_free) * sys.gpu_count);
+                if (balance < 0.80 || total_vram_needed > tp_budget) {
+                    can_tensor_split = false;
+                }
+            }
+            if (can_tensor_split) {
+                backend.split_mode = 3; // LLAMA_SPLIT_MODE_TENSOR (parallel aggregate VRAM BW)
+                backend.split_auto = true;
+            } else {
+                backend.split_mode = 1; // layer split across GPUs
+                backend.split_auto = true;
             }
         } else {
             backend.split_mode = 0;
@@ -330,7 +345,11 @@ void auto_tune_system(
                   << "  - est_kv_size:  " << (selected_kv_bytes / (1024 * 1024)) << " MB\n"
                   << " Configuration Applied:\n"
                   << "  - n_gpu_layers: " << backend.n_gpu_layers << (layers_clamped ? " [clamped]" : (flags.n_gpu_layers ? " [user]" : " [auto]")) << "\n"
-                  << "  - split_mode:   " << (backend.split_mode == 3 ? "tensor (multi-GPU TP)" : backend.split_mode == 2 ? "row" : backend.split_mode == 1 ? "layer (multi-GPU)" : "none") << (flags.split_mode ? " [user]" : " [auto]");
+                  << "  - split_mode:   "
+                  << (backend.split_mode == 3 ? "tensor (multi-GPU TP)"
+                    : backend.split_mode == 2 ? "row (multi-GPU)"
+                    : backend.split_mode == 1 ? "layer (multi-GPU)" : "none")
+                  << (flags.split_mode ? " [user]" : " [auto]");
         if (!backend.tensor_split_str.empty()) {
             std::cerr << " (split: " << backend.tensor_split_str << ")";
         }
