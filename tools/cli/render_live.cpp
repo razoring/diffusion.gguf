@@ -121,51 +121,67 @@ void RenderLive::render_canvas_and_status(const StepEvent& ev, int cols, int row
         diff_set.insert(d.pos);
     }
 
-    int line_count = 0;
+    const int max_tail_lines = std::max(2, rows - 3);
+    const int wrap_cols = std::max(20, cols);
+
+    // Build wrapped display lines so we can show the trailing viewport window (always showing newest text)
+    std::vector<std::string> lines(1);
     int col = last_start_col_;
-    int max_tail_lines = (args_.params.mode == DecodeMode::WHOLE) ? std::max(1, rows - 3) : 999;
 
     for (size_t i = 0; i < ev.canvas.size(); ++i) {
-        if (line_count >= max_tail_lines) {
-            std::cout << (color_enabled_ ? "\x1b[2m …\x1b[0m" : " …");
-            break;
-        }
-
         int32_t tok = ev.canvas[i];
+        if (tok < 0) continue;
+        if (tokenizer_.is_eog(tok)) break;
         std::string piece = tokenizer_.piece(tok);
-        bool is_diff = diff_set.count(static_cast<int>(i)) > 0;
+        if (piece.empty()) continue;
 
+        const bool is_diff = diff_set.count(static_cast<int>(i)) > 0;
         if (color_enabled_) {
-            if (is_diff) {
-                std::cout << "\x1b[1;36m"; // Bold cyan
-            } else {
-                std::cout << "\x1b[2m";    // Dim unconverged
-            }
-        }
-
-        std::cout << piece;
-
-        if (color_enabled_) {
-            std::cout << "\x1b[0m";
+            lines.back() += is_diff ? "\x1b[1;36m" : "\x1b[2m";
         }
 
         for (size_t j = 0; j < piece.size(); ++j) {
-            if (piece[j] == '\n') {
-                line_count++;
+            const unsigned char ch = static_cast<unsigned char>(piece[j]);
+            if (ch == '\r') continue;
+            if (ch == '\n') {
+                if (color_enabled_) lines.back() += "\x1b[0m";
+                lines.emplace_back();
+                if (color_enabled_) lines.back() += (is_diff ? "\x1b[1;36m" : "\x1b[2m");
                 col = 0;
-            } else {
+                continue;
+            }
+            lines.back().push_back(static_cast<char>(ch));
+            // Count only UTF-8 lead bytes toward terminal column width
+            if ((ch & 0xC0) != 0x80) {
                 col++;
-                if (cols > 0 && col >= cols) {
-                    line_count++;
+                if (col >= wrap_cols) {
+                    if (color_enabled_) lines.back() += "\x1b[0m";
+                    lines.emplace_back();
+                    if (color_enabled_) lines.back() += (is_diff ? "\x1b[1;36m" : "\x1b[2m");
                     col = 0;
                 }
             }
         }
+
+        if (color_enabled_) {
+            lines.back() += "\x1b[0m";
+        }
     }
 
-    // Status line on next row
-    std::cout << "\n";
-    line_count++;
+    const int start_line = (static_cast<int>(lines.size()) > max_tail_lines)
+        ? (static_cast<int>(lines.size()) - max_tail_lines)
+        : 0;
+    int line_count = 0;
+
+    std::cout << "\x1b[?25l"; // Hide cursor during redraw to eliminate flicker/jumps
+    if (start_line > 0) {
+        std::cout << (color_enabled_ ? "\x1b[2m… (scrolling)\x1b[0m\n" : "... (scrolling)\n");
+        line_count++;
+    }
+    for (int l = start_line; l < static_cast<int>(lines.size()); ++l) {
+        std::cout << lines[l] << "\n";
+        line_count++;
+    }
 
     if (color_enabled_) {
         std::cout << "\x1b[90m"; // Dim gray
@@ -183,7 +199,7 @@ void RenderLive::render_canvas_and_status(const StepEvent& ev, int cols, int row
     if (color_enabled_) {
         std::cout << "\x1b[0m";
     }
-
+    std::cout << "\x1b[?25h"; // Restore cursor
     std::cout.flush();
     last_lines_down_ = line_count;
 }

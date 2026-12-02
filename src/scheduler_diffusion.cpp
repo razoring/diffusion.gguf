@@ -941,17 +941,17 @@ GenResult SchedulerDiffusion::run(
         }
 
         // 3e. Dynamic Soft EOG Horizon Management (100% Overwritable!)
+        int confirmed_eog_blk = -1;
         if (params.canvas_eog_trim) {
-            int earliest_eog_blk = -1;
             for (int m = 0; m < M_active; ++m) {
                 if (blocks[m].has_eog && blocks[m].visits >= 1 && blocks[m].fp_resid <= 0.05f) {
-                    earliest_eog_blk = m;
+                    confirmed_eog_blk = m;
                     break;
                 }
             }
-            if (earliest_eog_blk >= 0) {
-                // Keep 1-2 mutable trailing blocks after EOG so EOG itself can still be overwritten away
-                M_active = std::min(M, std::max(k_req, earliest_eog_blk + 2));
+            if (confirmed_eog_blk >= 0) {
+                // Trim active horizon right at the EOG block (still 100% mutable/overwritable!)
+                M_active = std::min(M, std::max(k_req, confirmed_eog_blk + 1));
             } else if (M_active < M) {
                 // Expand active span smoothly once prefix up to M_active - k_req is settled
                 int unsettled_prefix = 0;
@@ -979,15 +979,16 @@ GenResult SchedulerDiffusion::run(
         for (float f : recent_flip_rates) rolling_flip += f;
         rolling_flip /= static_cast<float>(std::max<size_t>(1, recent_flip_rates.size()));
 
-        // 3f. Global Approximate Fast-Exit Equilibrium Check across [0, M_active)
+        // 3f. Global Approximate Fast-Exit Equilibrium Check across [0, check_blocks)
         // Measures true fixed-point convergence (fp_resid + staleness + flip stability) WITHOUT token locking!
+        const int check_blocks = (confirmed_eog_blk >= 0) ? (confirmed_eog_blk + 1) : M_active;
         bool all_visited = true;
         float sum_fp_resid = 0.0f;
         float max_fp_resid = 0.0f;
         float max_stale = 0.0f;
-        bool has_confirmed_eog = false;
+        bool has_confirmed_eog = (confirmed_eog_blk >= 0);
 
-        for (int m = 0; m < M_active; ++m) {
+        for (int m = 0; m < check_blocks; ++m) {
             if (blocks[m].visits == 0) all_visited = false;
             sum_fp_resid += blocks[m].fp_resid;
             max_fp_resid = std::max(max_fp_resid, blocks[m].fp_resid);
@@ -996,14 +997,14 @@ GenResult SchedulerDiffusion::run(
                 has_confirmed_eog = true;
             }
         }
-        const float mean_fp_resid = sum_fp_resid / static_cast<float>(std::max(1, M_active));
+        const float mean_fp_resid = sum_fp_resid / static_cast<float>(std::max(1, check_blocks));
 
         const bool span_complete = (!params.canvas_eog_trim) || (M_active == M) || has_confirmed_eog;
         const bool equilibrium = all_visited && span_complete &&
                                  (mean_fp_resid <= params.eq_err_thresh) &&
                                  (max_fp_resid <= 0.25f) &&
                                  (max_stale <= 0.15f) &&
-                                 (pass_flips == 0 || rolling_flip <= 0.02f);
+                                 (pass_flips == 0 || rolling_flip <= 0.02f || has_confirmed_eog);
 
         // Emit live progress event (whole canvas, non-final)
         if (callback && !equilibrium) {
