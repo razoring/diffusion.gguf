@@ -309,7 +309,7 @@ void auto_tune_system(
         backend.tensor_split_str = std::to_string(r0) + "," + std::to_string(r1);
     }
 
-    // 8. Threads
+    // 8. Threads & Internal Diffusion Engine Parameters
     if (!flags.n_threads) {
         if (backend.n_gpu_layers >= 999) {
             backend.n_threads = 4;
@@ -319,6 +319,24 @@ void auto_tune_system(
     }
     if (!flags.n_threads_batch) {
         backend.n_threads_batch = backend.n_threads;
+    }
+
+    if (params.deltalog_checkpoints <= 0) {
+        if (sys.gpu_count > 0 && backend.n_gpu_layers > 0 && usable_vram > total_vram_needed) {
+            const size_t headroom_total = usable_vram - total_vram_needed;
+            const size_t headroom_per_gpu = headroom_total / static_cast<size_t>(std::max(1, sys.gpu_count));
+            if (headroom_per_gpu >= 4ULL * 1024 * 1024 * 1024) {
+                params.deltalog_checkpoints = 12;
+            } else if (headroom_per_gpu >= 2ULL * 1024 * 1024 * 1024) {
+                params.deltalog_checkpoints = 8;
+            } else if (headroom_per_gpu >= 1ULL * 1024 * 1024 * 1024) {
+                params.deltalog_checkpoints = 6;
+            } else {
+                params.deltalog_checkpoints = 4;
+            }
+        } else {
+            params.deltalog_checkpoints = 2;
+        }
     }
 
     if (verbose) {
@@ -358,7 +376,8 @@ void auto_tune_system(
                   << "  - n_batch:      " << backend.n_batch << (flags.n_batch ? " [user]" : " [auto]") << "\n"
                   << "  - n_ubatch:     " << backend.n_ubatch << (flags.n_ubatch ? " [user]" : " [auto]") << "\n"
                   << "  - threads:      " << backend.n_threads << (flags.n_threads ? " [user]" : " [auto]") << "\n"
-                  << "  - diff_steps:   " << params.diffusion_steps << (flags.diffusion_steps ? " [user]" : " [auto]") << "\n";
+                  << "  - diff_steps:   " << params.diffusion_steps << (flags.diffusion_steps ? " [user]" : " [auto]") << "\n"
+                  << "  - deltalog_chk: " << params.deltalog_checkpoints << " [auto]\n";
         if (backend.enable_mtp) {
             std::cerr << "  - enable_mtp:   on [user]\n";
         }

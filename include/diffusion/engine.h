@@ -103,6 +103,7 @@ struct GenParams {
     // Lock-Free Whole-Output Asynchronous Sparse Random-Block Diffusion
     int32_t block_size = 4;               // Micro-block size b (2, 4, 6, or 8)
     int32_t sparse_blocks = 1;            // Distinct blocks k sampled per pass (W_sparse = k * b)
+    int32_t deltalog_checkpoints = 0;     // 0 = auto-tuned by SystemTuner based on VRAM headroom
     bool canvas_eog_trim = true;          // Soft EOG-bounded dynamic active span (100% overwritable)
     float boltzmann_beta = 3.0f;          // Inverse temperature for Boltzmann/Gibbs block sampling
     float boltzmann_floor = 0.02f;        // Non-zero revisit floor so EVERY block remains overwritable

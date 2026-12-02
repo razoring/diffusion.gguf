@@ -434,7 +434,8 @@ GenResult SchedulerDiffusion::run(
     // Configure Async Sparse DeltaLog for recurrent/hybrid models (zero n_rs_seq snapshots!)
     bool deltalog_ok = false;
     if (backend_.is_recurrent_or_hybrid()) {
-        deltalog_ok = backend_.deltalog_configure(L_padded + b, /*n_checkpoints=*/16);
+        const int n_chk = (params.deltalog_checkpoints > 0) ? params.deltalog_checkpoints : 6;
+        deltalog_ok = backend_.deltalog_configure(L_padded + b, n_chk);
         if (deltalog_ok) {
             backend_.deltalog_capture_prompt();
         }

@@ -162,7 +162,8 @@ __global__ void deltalog_replay_batched_kernel(
     const int32_t  col_blk = col >> 5;
     const int32_t  col_in  = col & 31;
 
-    for (int32_t p = plan.from_pos; p < plan.to_pos; ++p) {
+    const int32_t to_pos_safe = min(plan.to_pos, ctrl->pass.max_tokens);
+    for (int32_t p = plan.from_pos; p < to_pos_safe; ++p) {
         if (!L.d_log_valid[p]) continue;
 
         const block_q8_0_dl & d_blk = L.d_log_delta[((int64_t) p * L.H_v + h_idx) * n_blk_per_head + col_blk];
@@ -344,7 +345,7 @@ bool ggml_cuda_deltalog_configure(
     auto & g = dl_global();
     std::lock_guard<std::mutex> lk(g.mutex);
 
-    n_checkpoints = std::max<int32_t>(2, std::min<int32_t>(n_checkpoints, 16));
+    n_checkpoints = std::max<int32_t>(2, std::min<int32_t>(n_checkpoints, 12));
 
     int max_dev = 0;
     for (int i = 0; i < n_layers; ++i) max_dev = std::max(max_dev, layers[i].device_id);
@@ -376,7 +377,7 @@ bool ggml_cuda_deltalog_configure(
         ggml_cuda_set_device(dev);
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            const size_t budget = (size_t) ((double) free_b * 0.78);
+            const size_t budget = (size_t) ((double) free_b * 0.62);
             while (n_checkpoints > 2 &&
                    bytes_fixed_dev[dev] + (size_t) n_checkpoints * bytes_per_chk_dev[dev] + (size_t) max_tokens * bytes_per_tok_dev[dev] > budget) {
                 n_checkpoints--;
