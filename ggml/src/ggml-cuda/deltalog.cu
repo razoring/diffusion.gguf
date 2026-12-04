@@ -1,4 +1,5 @@
 #include "deltalog.cuh"
+#include "cuda_tuning.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -33,6 +34,14 @@ struct DeltaLogLayerDevDesc {
     int32_t         d_conv_m1;
     int32_t         conv_dim;
     int32_t         is_kda;
+};
+
+struct DeltaLogDevChkState {
+    int32_t  n_chk;
+    uint64_t lru_clock;
+    int32_t  chk_pos[16];
+    uint64_t chk_lru[16];
+    uint8_t  chk_dirty[16];
 };
 
 // Pinned host + device control block per GPU (256 bytes total -> 1 async H2D memcpy per GPU per pass!)
@@ -80,15 +89,25 @@ struct DeltaLogDeviceGroup {
     int32_t max_conv_dim = 0;
     int32_t is_kda       = 0;
 
-    DeltaLogDevCtrl      * h_ctrl_pinned = nullptr;
-    DeltaLogDevCtrl      * d_ctrl        = nullptr;
-    DeltaLogLayerDevDesc * d_layer_descs = nullptr;
+    DeltaLogDevCtrl              * h_ctrl_pinned = nullptr;
+    ggml_cuda_host_alloc_handle    h_ctrl_handle{};
+    DeltaLogDevCtrl              * d_ctrl        = nullptr;
+    DeltaLogDevChkState          * d_chk_state   = nullptr;
+    DeltaLogLayerDevDesc         * d_layer_descs = nullptr;
 
     void free_gpu() {
-        if (h_ctrl_pinned) { cudaFreeHost(h_ctrl_pinned); h_ctrl_pinned = nullptr; }
+        if (h_ctrl_handle.ptr) {
+            ggml_cuda_host_free_async_or_pinned(device_id, nullptr, h_ctrl_handle);
+            h_ctrl_handle = {};
+            h_ctrl_pinned = nullptr;
+        } else if (h_ctrl_pinned) {
+            cudaFreeHost(h_ctrl_pinned);
+            h_ctrl_pinned = nullptr;
+        }
         if (device_id >= 0) {
             ggml_cuda_set_device(device_id);
             if (d_ctrl)        { cudaFree(d_ctrl);        d_ctrl = nullptr; }
+            if (d_chk_state)   { cudaFree(d_chk_state);   d_chk_state = nullptr; }
             if (d_layer_descs) { cudaFree(d_layer_descs); d_layer_descs = nullptr; }
         }
         device_id = -1;
@@ -377,7 +396,8 @@ bool ggml_cuda_deltalog_configure(
         ggml_cuda_set_device(dev);
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            const size_t budget = (size_t) ((double) free_b * 0.62);
+            const float frac = std::clamp(ggml_cuda_get_tuning_config().deltalog_vram_fraction, 0.25f, 0.85f);
+            const size_t budget = (size_t) ((double) free_b * (double) frac);
             while (n_checkpoints > 2 &&
                    bytes_fixed_dev[dev] + (size_t) n_checkpoints * bytes_per_chk_dev[dev] + (size_t) max_tokens * bytes_per_tok_dev[dev] > budget) {
                 n_checkpoints--;
@@ -461,14 +481,20 @@ bool ggml_cuda_deltalog_configure(
             ggml_cuda_set_device(dev);
             grp.device_id = dev;
             grp.n_layers  = (int32_t) host_descs.size();
-            if (cudaHostAlloc((void **) &grp.h_ctrl_pinned, sizeof(DeltaLogDevCtrl), cudaHostAllocPortable) != cudaSuccess ||
+            if (ggml_cuda_host_alloc_async_or_pinned(dev, sizeof(DeltaLogDevCtrl), nullptr, &grp.h_ctrl_handle) != cudaSuccess ||
                 cudaMalloc((void **) &grp.d_ctrl, sizeof(DeltaLogDevCtrl)) != cudaSuccess ||
+                cudaMalloc((void **) &grp.d_chk_state, sizeof(DeltaLogDevChkState)) != cudaSuccess ||
                 cudaMalloc((void **) &grp.d_layer_descs, host_descs.size() * sizeof(DeltaLogLayerDevDesc)) != cudaSuccess) {
                 ok = false;
                 break;
             }
+            grp.h_ctrl_pinned = static_cast<DeltaLogDevCtrl *>(grp.h_ctrl_handle.ptr);
+            if (grp.h_ctrl_handle.from_pool) {
+                cudaStreamSynchronize(nullptr);
+            }
             memset(grp.h_ctrl_pinned, 0, sizeof(DeltaLogDevCtrl));
             cudaMemset(grp.d_ctrl, 0, sizeof(DeltaLogDevCtrl));
+            cudaMemset(grp.d_chk_state, 0, sizeof(DeltaLogDevChkState));
             cudaMemcpy(grp.d_layer_descs, host_descs.data(), host_descs.size() * sizeof(DeltaLogLayerDevDesc), cudaMemcpyHostToDevice);
         }
     }
@@ -714,4 +740,185 @@ void ggml_cuda_deltalog_save_conv_input(
     deltalog_save_conv_q8_0_kernel<<<grid, 32, 0, stream>>>(
         conv_input_d, nb1_bytes / (int64_t) sizeof(float), nb2_bytes / (int64_t) sizeof(float),
         view.d_log_conv, view.d_pass, view.d_conv_m1, view.conv_dim);
+}
+
+namespace {
+
+__global__ void deltalog_gpu_plan_kernel(
+        DeltaLogDevCtrl       * ctrl,
+        DeltaLogDevChkState   * chk,
+        const int32_t         * block_starts,
+        int32_t                 n_blocks,
+        int32_t                 block_len,
+        int32_t                 max_tokens) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    ctrl->pass.n_blocks   = n_blocks;
+    ctrl->pass.block_len  = block_len;
+    ctrl->pass.max_tokens = max_tokens;
+
+    const int32_t n_chk = chk->n_chk < 16 ? chk->n_chk : 16;
+    bool pinned[16] = {};
+
+    for (int j = 0; j < n_blocks; ++j) {
+        const int32_t p_start = block_starts[j];
+        ctrl->pass.block_starts[j] = p_start;
+
+        int32_t best_c   = -1;
+        int32_t best_pos = 0;
+        for (int c = 0; c < n_chk; ++c) {
+            if (!chk->chk_dirty[c] && chk->chk_pos[c] >= 0 && chk->chk_pos[c] <= p_start && chk->chk_pos[c] >= best_pos) {
+                best_pos = chk->chk_pos[c];
+                best_c   = c;
+            }
+        }
+        if (best_c >= 0) {
+            pinned[best_c] = true;
+            chk->chk_lru[best_c] = ++chk->lru_clock;
+        }
+        ctrl->plans[j].start_chk  = best_c;
+        ctrl->plans[j].from_pos   = best_pos;
+        ctrl->plans[j].to_pos     = p_start;
+        ctrl->plans[j].cache_slot = -1;
+
+        if (p_start - best_pos >= 8) {
+            int32_t cslot = -1;
+            for (int c = 0; c < n_chk; ++c) {
+                if (!pinned[c] && (chk->chk_pos[c] < 0 || chk->chk_dirty[c])) { cslot = c; break; }
+            }
+            if (cslot < 0) {
+                uint64_t oldest = UINT64_MAX;
+                for (int c = 0; c < n_chk; ++c) {
+                    if (!pinned[c] && chk->chk_lru[c] < oldest) { oldest = chk->chk_lru[c]; cslot = c; }
+                }
+            }
+            if (cslot >= 0) {
+                pinned[cslot]         = true;
+                chk->chk_pos[cslot]   = p_start;
+                chk->chk_dirty[cslot] = 0;
+                chk->chk_lru[cslot]   = ++chk->lru_clock;
+                ctrl->plans[j].cache_slot = cslot;
+            }
+        }
+    }
+
+    for (int j = 0; j < n_blocks; ++j) {
+        const int32_t p_start = block_starts[j];
+        const int32_t p_end   = p_start + block_len;
+        int32_t end_slot = -1;
+        for (int c = 0; c < n_chk; ++c) {
+            if (!chk->chk_dirty[c] && chk->chk_pos[c] == p_end) { end_slot = c; break; }
+        }
+        if (end_slot < 0) {
+            for (int c = 0; c < n_chk; ++c) {
+                if (!pinned[c] && (chk->chk_pos[c] < 0 || chk->chk_dirty[c])) { end_slot = c; break; }
+            }
+        }
+        if (end_slot < 0) {
+            uint64_t oldest = UINT64_MAX;
+            for (int c = 0; c < n_chk; ++c) {
+                if (!pinned[c] && chk->chk_lru[c] < oldest) { oldest = chk->chk_lru[c]; end_slot = c; }
+            }
+        }
+        if (end_slot >= 0) {
+            pinned[end_slot]         = true;
+            chk->chk_pos[end_slot]   = p_end;
+            chk->chk_dirty[end_slot] = 0;
+            chk->chk_lru[end_slot]   = ++chk->lru_clock;
+        }
+        ctrl->pass.out_chk_slot[j] = end_slot;
+    }
+}
+
+__global__ void deltalog_gpu_invalidate_kernel(DeltaLogDevChkState * chk, const int32_t * d_min_dirty_pos) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const int32_t pos = *d_min_dirty_pos;
+    if (pos == 0x7fffffff) return;
+    const int32_t n_chk = chk->n_chk < 16 ? chk->n_chk : 16;
+    for (int c = 0; c < n_chk; ++c) {
+        if (chk->chk_pos[c] > pos) {
+            chk->chk_dirty[c] = 1;
+        }
+    }
+}
+
+} // namespace
+
+bool ggml_cuda_deltalog_sync_host_to_device(int32_t device_id, void * cuda_stream) {
+    auto & g = dl_global();
+    std::lock_guard<std::mutex> lk(g.mutex);
+    if (!g.configured || device_id < 0 || device_id >= GGML_CUDA_MAX_DEVICES) return false;
+    auto & grp = g.dev_groups[device_id];
+    if (grp.device_id < 0 || !grp.d_chk_state) return false;
+
+    DeltaLogDevChkState hs{};
+    hs.n_chk = std::min<int32_t>(g.n_chk, 16);
+    hs.lru_clock = g.lru_clock;
+    for (int c = 0; c < hs.n_chk; ++c) {
+        hs.chk_pos[c]   = g.chk_pos[c];
+        hs.chk_dirty[c] = g.chk_dirty[c];
+        hs.chk_lru[c]   = g.chk_lru[c];
+    }
+    ggml_cuda_set_device(device_id);
+    return cudaMemcpyAsync(grp.d_chk_state, &hs, sizeof(hs), cudaMemcpyHostToDevice, (cudaStream_t) cuda_stream) == cudaSuccess;
+}
+
+bool ggml_cuda_deltalog_sync_device_to_host(int32_t device_id, void * cuda_stream) {
+    auto & g = dl_global();
+    std::lock_guard<std::mutex> lk(g.mutex);
+    if (!g.configured || device_id < 0 || device_id >= GGML_CUDA_MAX_DEVICES) return false;
+    auto & grp = g.dev_groups[device_id];
+    if (grp.device_id < 0 || !grp.d_chk_state) return false;
+
+    DeltaLogDevChkState hs{};
+    ggml_cuda_set_device(device_id);
+    if (cudaMemcpyAsync(&hs, grp.d_chk_state, sizeof(hs), cudaMemcpyDeviceToHost, (cudaStream_t) cuda_stream) != cudaSuccess) {
+        return false;
+    }
+    cudaStreamSynchronize((cudaStream_t) cuda_stream);
+    g.lru_clock = hs.lru_clock;
+    for (int c = 0; c < std::min<int32_t>(g.n_chk, 16); ++c) {
+        g.chk_pos[c]   = hs.chk_pos[c];
+        g.chk_dirty[c] = hs.chk_dirty[c];
+        g.chk_lru[c]   = hs.chk_lru[c];
+    }
+    return true;
+}
+
+bool ggml_cuda_deltalog_emit_graph_step(
+        int32_t         device_id,
+        const int32_t * d_block_starts,
+        int32_t         n_blocks,
+        int32_t         block_len,
+        void          * cuda_stream) {
+    auto & g = dl_global();
+    if (!g.configured || device_id < 0 || device_id >= GGML_CUDA_MAX_DEVICES) return false;
+    auto & grp = g.dev_groups[device_id];
+    if (grp.device_id < 0 || grp.n_layers <= 0 || !d_block_starts || n_blocks <= 0 || n_blocks > GGML_CUDA_DELTALOG_MAX_BLOCKS) {
+        return false;
+    }
+    cudaStream_t stream = (cudaStream_t) cuda_stream;
+    deltalog_gpu_plan_kernel<<<1, 1, 0, stream>>>(
+        grp.d_ctrl, grp.d_chk_state, d_block_starts, n_blocks, block_len, g.max_tokens);
+
+    switch (grp.max_S_v) {
+        case 32:  launch_batched_replay_sv<32>(grp, n_blocks, stream);  break;
+        case 64:  launch_batched_replay_sv<64>(grp, n_blocks, stream);  break;
+        case 128: launch_batched_replay_sv<128>(grp, n_blocks, stream); break;
+        default:  return false;
+    }
+
+    dim3 cgrid((uint32_t) n_blocks, (uint32_t) ((grp.max_conv_dim + 255) / 256), (uint32_t) grp.n_layers);
+    deltalog_gather_conv_batched_kernel<<<cgrid, 256, 0, stream>>>(grp.d_layer_descs, grp.n_layers, grp.d_ctrl);
+    return true;
+}
+
+void ggml_cuda_deltalog_emit_graph_invalidate(
+        int32_t         device_id,
+        const int32_t * d_min_dirty_pos,
+        void          * cuda_stream) {
+    auto & g = dl_global();
+    if (!g.configured || device_id < 0 || device_id >= GGML_CUDA_MAX_DEVICES || !d_min_dirty_pos) return;
+    auto & grp = g.dev_groups[device_id];
+    if (grp.device_id < 0 || !grp.d_chk_state) return;
+    deltalog_gpu_invalidate_kernel<<<1, 1, 0, (cudaStream_t) cuda_stream>>>(grp.d_chk_state, d_min_dirty_pos);
 }

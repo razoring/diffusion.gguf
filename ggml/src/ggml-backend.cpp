@@ -2003,6 +2003,40 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
     return sched->backends[backend_index];
 }
 
+struct ggml_tensor * ggml_backend_sched_get_tensor_copy(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {
+    if (!sched || !node || !backend) {
+        return NULL;
+    }
+    int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    if (backend_index < 0 || backend_index >= sched->n_backends) {
+        return NULL;
+    }
+    size_t id = ggml_hash_find(&sched->hash_set, node);
+    if (id == GGML_HASHSET_FULL || !ggml_bitset_get(sched->hash_set.used, id)) {
+        return NULL;
+    }
+    struct ggml_tensor * cpy = tensor_id_copy(id, backend_index, sched->cur_copy);
+    if (cpy) {
+        return cpy;
+    }
+    if (sched->hv_tensor_backend_ids[id] == backend_index) {
+        return node;
+    }
+    return NULL;
+}
+
+struct ggml_cgraph * ggml_backend_sched_get_split_graph(ggml_backend_sched_t sched, int split_index) {
+    if (!sched || split_index < 0 || split_index >= sched->n_splits) {
+        return NULL;
+    }
+    return &sched->splits[split_index].graph;
+}
+
+void * ggml_backend_sched_get_tensor_copy_data(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {
+    struct ggml_tensor * t = ggml_backend_sched_get_tensor_copy(sched, node, backend);
+    return t ? t->data : NULL;
+}
+
 // utils
 
 enum ggml_status ggml_backend_view_init(struct ggml_tensor * tensor) {

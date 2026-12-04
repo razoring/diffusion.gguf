@@ -123,7 +123,7 @@ std::vector<int32_t> InitGuesser::make_guesses(int count, const std::vector<int3
                 hash_stem_piece(tokenizer_.piece(cur_ctx[k]), slen);
                 if (slen > 0) alnum_cnt++;
             }
-            int min_trie_len = (alnum_cnt >= 2) ? 1 : 2;
+            int min_trie_len = (alnum_cnt >= 2) ? 3 : 4;
             auto phrase = context_trie_.match_continuation(cur_ctx, rem, min_trie_len);
             if (!phrase.empty()) {
                 bool added = false;

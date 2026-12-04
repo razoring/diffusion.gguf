@@ -42,6 +42,14 @@ if (GGML_CUDA)
     set_source_files_properties(unit/test_sparse_graph_transitions.cu PROPERTIES LANGUAGE CUDA)
     target_include_directories(test_sparse_graph_transitions PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
     target_link_libraries(test_sparse_graph_transitions PRIVATE diffusion_core)
+
+    add_executable(test_cuda13_graph_loop
+        unit/test_cuda13_graph_loop.cu
+    )
+    set_source_files_properties(unit/test_cuda13_graph_loop.cu PROPERTIES LANGUAGE CUDA)
+    target_include_directories(test_cuda13_graph_loop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+    target_link_libraries(test_cuda13_graph_loop PRIVATE diffusion_core)
+    add_test(NAME test_cuda13_graph_loop COMMAND test_cuda13_graph_loop)
 endif()
 
 add_executable(test_diffusion_mock
@@ -57,3 +65,10 @@ add_executable(test_pos_remapping
 target_include_directories(test_pos_remapping PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(test_pos_remapping PRIVATE diffusion_core)
 add_test(NAME test_pos_remapping COMMAND test_pos_remapping)
+
+add_executable(test_system_tuner
+    unit/test_system_tuner.cpp
+)
+target_include_directories(test_system_tuner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(test_system_tuner PRIVATE diffusion_core)
+add_test(NAME test_system_tuner COMMAND test_system_tuner)

@@ -17,7 +17,34 @@ extern "C" {
 #define GGML_CUDA_NAME "CUDA"
 #define GGML_CUBLAS_NAME "cuBLAS"
 #endif
+#include <stddef.h>
+#include <stdint.h>
+
 #define GGML_CUDA_MAX_DEVICES       16
+
+struct ggml_cuda_tuning_config {
+    uint32_t struct_size;
+
+    // DeltaLog VRAM budget fraction (replaces static 0.62)
+    float    deltalog_vram_fraction;
+
+    // AllReduce tuning (replaces static thresholds / block counts)
+    int32_t  ar_kernel_blocks;
+    size_t   ar_copy_threshold_bytes;
+    size_t   ar_copy_chunk_min_bytes;
+    size_t   ar_copy_chunk_max_bytes;
+    size_t   ar_bf16_threshold_bytes;
+    int32_t  ar_prefer_p2p;
+
+    // Per-device L2 persistence target in bytes (0 = auto from device properties)
+    size_t   l2_persist_target_bytes[GGML_CUDA_MAX_DEVICES];
+
+    // CUDA 13+ kernel & conditional graph execution settings
+    int32_t  enable_smem_spilling;
+    int32_t  enable_cond_graph_loop; // 0=off, 1=single-GPU, 2=multi-GPU TP
+    int32_t  graph_burst_iters;
+    int32_t  use_async_host_pool;
+};
 
 // backend API
 GGML_BACKEND_API ggml_backend_t ggml_backend_cuda_init(int device);

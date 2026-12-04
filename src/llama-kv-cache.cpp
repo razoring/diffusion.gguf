@@ -2635,3 +2635,97 @@ void llama_kv_cache_context::set_input_k_rot(ggml_tensor * dst) const {
 void llama_kv_cache_context::set_input_v_rot(ggml_tensor * dst) const {
     kv->set_input_v_rot(dst);
 }
+
+bool llama_kv_cache::map_diffusion_slots(
+        llama_seq_id    seq_id,
+        int32_t         pos0,
+        int32_t         count,
+        const uint8_t * slot_valid_in,
+        int32_t       * pos_to_cell_out,
+        int32_t       * cell_pos_out,
+        uint8_t       * cell_valid_out,
+        int32_t         cell_cap) const {
+    if (seq_id < 0 || seq_id >= (llama_seq_id) seq_to_stream.size() || count <= 0 || cell_cap <= 0) {
+        return false;
+    }
+    const uint32_t strm = seq_to_stream[seq_id];
+    const auto & cells = v_cells[strm];
+    const int32_t lim = std::min<int32_t>(cell_cap, (int32_t) cells.size());
+
+    for (int32_t c = 0; c < cell_cap; ++c) {
+        cell_pos_out[c] = -1;
+        cell_valid_out[c] = 0;
+    }
+    for (int32_t p = 0; p < count; ++p) {
+        pos_to_cell_out[p] = -1;
+    }
+
+    for (int32_t c = 0; c < lim; ++c) {
+        if (!cells.is_empty((uint32_t) c) && cells.seq_has((uint32_t) c, seq_id)) {
+            const int32_t p = cells.pos_get((uint32_t) c);
+            cell_pos_out[c] = p;
+            if (p < pos0) {
+                cell_valid_out[c] = 1;
+            } else if (p < pos0 + count) {
+                const int32_t cp = p - pos0;
+                pos_to_cell_out[cp] = c;
+                cell_valid_out[c] = slot_valid_in ? slot_valid_in[cp] : 1;
+            } else {
+                cell_valid_out[c] = 0;
+            }
+        }
+    }
+
+    // Assign unused free cells deterministically for unmapped diffusion canvas slots
+    int32_t cursor = std::min<int32_t>(pos0, lim);
+    auto find_empty = [&](int32_t start) -> int32_t {
+        for (int32_t c = start; c < lim; ++c) {
+            if (cells.is_empty((uint32_t) c) && cell_pos_out[c] < 0) {
+                return c;
+            }
+        }
+        for (int32_t c = 0; c < start; ++c) {
+            if (cells.is_empty((uint32_t) c) && cell_pos_out[c] < 0) {
+                return c;
+            }
+        }
+        return -1;
+    };
+
+    for (int32_t cp = 0; cp < count; ++cp) {
+        if (pos_to_cell_out[cp] >= 0) continue;
+        int32_t c = find_empty(cursor);
+        if (c < 0) {
+            return false;
+        }
+        pos_to_cell_out[cp] = c;
+        cell_pos_out[c]     = pos0 + cp;
+        cell_valid_out[c]   = 0;
+        cursor = (c + 1 < lim) ? (c + 1) : 0;
+    }
+    return true;
+}
+
+void llama_kv_cache::commit_diffusion_slots(
+        llama_seq_id    seq_id,
+        int32_t         pos0,
+        int32_t         count,
+        const int32_t * pos_to_cell,
+        const uint8_t * cell_valid) {
+    if (seq_id < 0 || seq_id >= (llama_seq_id) seq_to_stream.size() || !pos_to_cell || !cell_valid) {
+        return;
+    }
+    const uint32_t strm = seq_to_stream[seq_id];
+    auto & cells = v_cells[strm];
+    const int32_t sz = (int32_t) cells.size();
+    for (int32_t cp = 0; cp < count; ++cp) {
+        const int32_t c = pos_to_cell[cp];
+        if (c < 0 || c >= sz) continue;
+        if (cell_valid[c]) {
+            if (cells.is_empty((uint32_t) c)) {
+                cells.pos_set((uint32_t) c, pos0 + cp);
+                cells.seq_add((uint32_t) c, seq_id);
+            }
+        }
+    }
+}

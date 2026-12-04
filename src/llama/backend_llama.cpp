@@ -37,6 +37,18 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
     llama_backend_init();
     llama_log_set(backend_log_callback, nullptr);
 
+    if (config.cuda_tuning.struct_size == sizeof(ggml_cuda_tuning_config)) {
+        ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA");
+        if (cuda_reg) {
+            using set_tuning_fn_t = void (*)(const ggml_cuda_tuning_config*);
+            auto fn = reinterpret_cast<set_tuning_fn_t>(
+                ggml_backend_reg_get_proc_address(cuda_reg, "ggml_cuda_set_tuning_config"));
+            if (fn) {
+                fn(&config.cuda_tuning);
+            }
+        }
+    }
+
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = config.n_gpu_layers;
     mparams.main_gpu = config.main_gpu;
@@ -170,6 +182,12 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
     batch_ = llama_batch_init(batch_capacity_, 0, cparams.n_seq_max);
     batch_initialized_ = true;
 
+    cond_graph_loop_mode_ = (config.cuda_tuning.struct_size > 0)
+        ? config.cuda_tuning.enable_cond_graph_loop
+        : (config.cond_graph_loop ? 1 : 0);
+    graph_burst_iters_ = (config.cuda_tuning.struct_size > 0 && config.cuda_tuning.graph_burst_iters > 0)
+        ? config.cuda_tuning.graph_burst_iters
+        : 8;
 }
 
 BackendLlama::~BackendLlama() {

@@ -63,6 +63,12 @@
 #define GGML_CUDA_CC_OFFSET_MTHREADS 0x0100000
 #define GGML_CUDA_CC_IS_NVIDIA(cc)   (cc < GGML_CUDA_CC_OFFSET_MTHREADS)
 
+#if defined(__CUDA_ARCH__) && defined(GGML_CUDA_SMEM_SPILLING) && CUDART_VERSION >= 13000 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#define GGML_CUDA_ENABLE_SMEM_SPILLING() asm volatile(".pragma \"enable_smem_spilling\";")
+#else
+#define GGML_CUDA_ENABLE_SMEM_SPILLING() do {} while (0)
+#endif
+
 // AMD
 // GCN/CDNA, wave size is 64
 #define GGML_CUDA_CC_GCN4       (GGML_CUDA_CC_OFFSET_AMD + 0x803)  // Tonga, Fiji, Polaris, minimum for fast fp16
@@ -381,6 +387,48 @@ static constexpr __device__ int ggml_cuda_get_max_cpy_bytes() {
     return 8;
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
 #endif // GGML_USE_HIP
+}
+
+// 256-bit aligned vector load/store primitives (Blackwell sm_100+ native 256b LDG.256/STG.256)
+struct alignas(32) u32x8_t {
+    uint32_t v[8];
+};
+
+static constexpr __device__ int ggml_cuda_get_vec_load_bytes() {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    return 32;
+#else
+    return ggml_cuda_get_max_cpy_bytes();
+#endif
+}
+
+static __device__ __forceinline__ u32x8_t ggml_cuda_ldg_256(const void * __restrict__ ptr) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    u32x8_t out;
+    asm volatile(
+        "ld.global.nc.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+        : "=r"(out.v[0]), "=r"(out.v[1]), "=r"(out.v[2]), "=r"(out.v[3]),
+          "=r"(out.v[4]), "=r"(out.v[5]), "=r"(out.v[6]), "=r"(out.v[7])
+        : "l"(ptr));
+    return out;
+#else
+    const uint4 lo = __ldg(static_cast<const uint4 *>(ptr));
+    const uint4 hi = __ldg(static_cast<const uint4 *>(ptr) + 1);
+    return u32x8_t{ { lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w } };
+#endif
+}
+
+static __device__ __forceinline__ void ggml_cuda_stg_256(void * __restrict__ ptr, const u32x8_t & val) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "st.global.v8.u32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};\n"
+        :: "l"(ptr),
+           "r"(val.v[0]), "r"(val.v[1]), "r"(val.v[2]), "r"(val.v[3]),
+           "r"(val.v[4]), "r"(val.v[5]), "r"(val.v[6]), "r"(val.v[7]));
+#else
+    reinterpret_cast<uint4 *>(ptr)[0] = make_uint4(val.v[0], val.v[1], val.v[2], val.v[3]);
+    reinterpret_cast<uint4 *>(ptr)[1] = make_uint4(val.v[4], val.v[5], val.v[6], val.v[7]);
+#endif
 }
 
 
@@ -1395,6 +1443,9 @@ struct ggml_backend_cuda_context {
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES] = {nullptr};
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    cublasLtHandle_t cublaslt_handles[GGML_CUDA_MAX_DEVICES] = {nullptr};
+#endif
 
     int curr_stream_no = 0;
 
@@ -1402,6 +1453,7 @@ struct ggml_backend_cuda_context {
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
     std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    cudaGraph_t last_captured_graph = nullptr;
 
     int64_t last_graph_eviction_sweep = 0;
 
@@ -1483,6 +1535,20 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handle() {
         return cublas_handle(device);
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    cublasLtHandle_t cublaslt_handle(int dev) {
+        if (cublaslt_handles[dev] == nullptr) {
+            ggml_cuda_set_device(dev);
+            CUBLAS_CHECK(cublasLtCreate(&cublaslt_handles[dev]));
+        }
+        return cublaslt_handles[dev];
+    }
+
+    cublasLtHandle_t cublaslt_handle() {
+        return cublaslt_handle(device);
+    }
+#endif
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];

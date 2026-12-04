@@ -1,6 +1,7 @@
 #include "scheduler_diffusion.h"
 #include "init_guess.h"
 #include "fast_math.h"
+#include "kernels/diff_graph_loop.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -291,12 +292,12 @@ GenResult SchedulerDiffusion::run(
         return out;
     };
 
-    auto sample_row = [&](const LogitsView& L, int row, const kernels::LogitsReduction4& red) -> int32_t {
+    auto sample_row = [&](const LogitsView& L, int row, int abs_pos, const kernels::LogitsReduction4& red) -> int32_t {
         if (pure_greedy || L.data == nullptr || backend_.get_logits_device_ptr() == L.data) {
             return red.tok[0];
         }
         float p_out = 0.0f;
-        return sampler_.sample(L.data + static_cast<size_t>(row) * static_cast<size_t>(n_vocab), n_vocab, &p_out);
+        return sampler_.sample(L.data + static_cast<size_t>(row) * static_cast<size_t>(n_vocab), abs_pos, &p_out);
     };
 
     SkipLogitsGuard skip_guard(backend_, pure_greedy && kernels::has_gpu_reduction());
@@ -373,7 +374,7 @@ GenResult SchedulerDiffusion::run(
         }
     }
     if (!pure_greedy && prefill_logits.data != nullptr && backend_.get_logits_device_ptr() != prefill_logits.data) {
-        first_red.tok[0] = sample_row(prefill_logits, prefill_logits.n_rows - 1, first_red);
+        first_red.tok[0] = sample_row(prefill_logits, prefill_logits.n_rows - 1, P_0, first_red);
     }
 
     // Optional unit-test-only AR oracle (--debug-ar-oracle; strictly OFF by default)
@@ -393,7 +394,7 @@ GenResult SchedulerDiffusion::run(
             if (step + 1 >= n_predict) break;
             LogitsView lv = backend_.eval(&cur_tok, 1, P_0 + step, false, params.seq_id);
             auto r = reduce_rows_top4(lv, 1);
-            cur_tok = sample_row(lv, 0, r[0]);
+            cur_tok = sample_row(lv, 0, P_0 + step + 1, r[0]);
         }
         const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
         result.tokens = toks;
@@ -493,7 +494,7 @@ GenResult SchedulerDiffusion::run(
             }
         }
 
-        // 2. Fallback to live neural transition table (3-gram -> 2-gram -> 1-gram)
+        // 2. Fallback to live neural transition table (3-gram -> confirmed 2-gram only; no 1-gram collisions!)
         const ModelTransition* hit = nullptr;
         if (p3 >= 0 && p2 >= 0 && p1 >= 0) {
             auto it = trigram_table.find(hash_triple(p3, p2, p1));
@@ -501,11 +502,7 @@ GenResult SchedulerDiffusion::run(
         }
         if (!hit && p2 >= 0 && p1 >= 0) {
             auto it = bigram_table.find(hash_pair(p2, p1));
-            if (it != bigram_table.end()) hit = &it->second;
-        }
-        if (!hit && p1 >= 0) {
-            auto it = unigram_table.find(p1);
-            if (it != unigram_table.end()) hit = &it->second;
+            if (it != bigram_table.end() && it->second.count >= 2) hit = &it->second;
         }
         if (hit && hit->tok[0] >= 0) {
             if (out_hit) *out_hit = *hit;
@@ -527,8 +524,7 @@ GenResult SchedulerDiffusion::run(
                 continue;
             }
             if (guess < 0) {
-                const int32_t p1 = (p - 1 >= 0) ? canvas[p - 1].tok[0] : fallback_tok;
-                guess = (p1 >= 0 && !tokenizer_.is_eog(p1)) ? p1 : fallback_tok;
+                guess = fallback_tok;
             }
             canvas[p].tok[0] = guess;
             canvas[p].prob[0] = 0.25f;
@@ -600,13 +596,189 @@ GenResult SchedulerDiffusion::run(
     block_starts.reserve(4);
     gumbel_keys.reserve(static_cast<size_t>(M));
 
+    // CUDA 13 Conditional WHILE Graph Loop State (Phase 4A Single-GPU)
+    llama_context* raw_ctx = static_cast<llama_context*>(backend_.raw_llama_context());
+    const int cg_mode = backend_.cond_graph_loop_mode();
+    const bool graph_loop_eligible =
+        (raw_ctx != nullptr) &&
+        (cg_mode > 0) &&
+        !params.debug_ar_oracle &&
+        !params.logprobs &&
+        params.sampling.grammar.empty() &&
+        params.sampling.json_schema.empty() &&
+        params.sampling.logit_bias.empty() &&
+        params.sampling.mirostat == 0 &&
+        params.sampling.repeat_penalty == 1.0f &&
+        params.sampling.frequency_penalty == 0.0f &&
+        params.sampling.presence_penalty == 0.0f &&
+        !profile_pass &&
+        (k_req * b <= 32) &&
+        (M >= k_req);
+
+    bool graph_loop_failed = false;
+    bool need_graph_reinspect = true;
+    int  warmup_passes_since_kv_change = 0;
+    int  last_graph_W_sparse = -1;
+    uint64_t cg_rng_state = static_cast<uint64_t>(params.sampling.seed) ^ 0x9e3779b97f4a7c15ULL;
+    kernels::Cuda13GraphLoopRunner cg_runner;
+    kernels::CudaGraphLoopParams cg_params;
+    std::vector<kernels::GraphSlotData>  cg_canvas;
+    std::vector<kernels::GraphBlockData> cg_blocks;
+    if (graph_loop_eligible) {
+        cg_params.prompt_len        = P_0;
+        cg_params.n_predict         = n_predict;
+        cg_params.block_size        = b;
+        cg_params.k_req             = k_req;
+        cg_params.L_padded          = L_padded;
+        cg_params.M_total           = M;
+        cg_params.max_iters         = max_iters;
+        cg_params.burst_limit       = std::max(1, backend_.graph_burst_iters());
+        cg_params.fallback_tok      = fallback_tok;
+        cg_params.seq_id            = params.seq_id;
+        cg_params.deltalog_ok       = deltalog_ok ? 1 : 0;
+        cg_params.canvas_eog_trim   = params.canvas_eog_trim ? 1 : 0;
+        cg_params.boltzmann_beta    = beta;
+        cg_params.boltzmann_floor   = eps_floor;
+        cg_params.eq_err_thresh     = params.eq_err_thresh;
+        cg_params.eq_entropy_thresh = params.eq_entropy_thresh;
+        cg_params.temp              = params.sampling.temp;
+        cg_params.min_p             = params.sampling.min_p;
+        cg_params.rng_seed          = params.sampling.seed;
+        for (int32_t t = 0; t < backend_.n_vocab(); ++t) {
+            if (tokenizer_.is_eog(t) && cg_params.eog_tokens.size() < 16) {
+                cg_params.eog_tokens.push_back(t);
+            }
+        }
+        cg_canvas.resize(canvas.size());
+        cg_blocks.resize(blocks.size());
+    }
+
     // 3. Main Lock-Free Asynchronous Sparse Random-Block Diffusion Loop
     for (int iter = 1; iter <= max_iters; ++iter) {
         // Grow static padded KV window in 256-token increments only when active canvas crosses boundary
         const uint32_t needed_kv = static_cast<uint32_t>(std::min(backend_.n_ctx(), ((P_0 + M_active * b + 255) / 256) * 256));
-        if (needed_kv > cur_min_n_kv) {
-            cur_min_n_kv = needed_kv;
-            backend_.kv_set_min_n_kv(cur_min_n_kv);
+        const int cur_W_sparse = std::min(M_active, k_req) * b;
+        if (needed_kv > cur_min_n_kv || (last_graph_W_sparse > 0 && cur_W_sparse != last_graph_W_sparse)) {
+            if (needed_kv > cur_min_n_kv) {
+                cur_min_n_kv = needed_kv;
+                backend_.kv_set_min_n_kv(cur_min_n_kv);
+            }
+            warmup_passes_since_kv_change = 0;
+            need_graph_reinspect = true;
+        }
+        last_graph_W_sparse = cur_W_sparse;
+
+        // Phase 4A/4B: Launch GPU-resident Conditional WHILE Graph Burst (Single-GPU or Multi-GPU TP)
+        if (graph_loop_eligible && !graph_loop_failed && warmup_passes_since_kv_change >= 2) {
+            if (cg_runner.prepare_any(raw_ctx, cg_mode, cg_params, need_graph_reinspect)) {
+                need_graph_reinspect = false;
+                for (size_t i = 0; i < canvas.size(); ++i) {
+                    auto& dst = cg_canvas[i];
+                    const auto& src = canvas[i];
+                    for (int c = 0; c < 4; ++c) {
+                        dst.tok[c]  = src.tok[c];
+                        dst.prob[c] = src.prob[c];
+                    }
+                    dst.entropy       = src.entropy;
+                    dst.stable_streak = src.stable_streak;
+                    dst.visits        = src.visits;
+                }
+                for (size_t m = 0; m < blocks.size(); ++m) {
+                    auto& dst = cg_blocks[m];
+                    const auto& src = blocks[m];
+                    dst.start_pos    = src.start_pos;
+                    dst.len          = src.len;
+                    dst.mean_entropy = src.mean_entropy;
+                    dst.mean_err     = src.mean_err;
+                    dst.fp_resid     = src.fp_resid;
+                    dst.staleness    = src.staleness;
+                    dst.visits       = src.visits;
+                    dst.last_pass    = src.last_pass;
+                    dst.has_eog      = src.has_eog ? 1 : 0;
+                }
+
+                const int prev_M_active = M_active;
+                bool eq_reached = false;
+                int32_t confirmed_eog_blk = -1;
+                int32_t burst_flips = 0;
+                double burst_ms = 0.0;
+                if (cg_runner.run_burst(
+                        raw_ctx, cg_params, cg_canvas, cg_blocks, slot_agreed, slot_in_kv,
+                        M_active, total_passes, total_block_evals, cumulative_active_work,
+                        cg_rng_state, eq_reached, confirmed_eog_blk, burst_flips, burst_ms)) {
+                    for (size_t i = 0; i < canvas.size(); ++i) {
+                        auto& dst = canvas[i];
+                        const auto& src = cg_canvas[i];
+                        for (int c = 0; c < 4; ++c) {
+                            dst.tok[c]  = src.tok[c];
+                            dst.prob[c] = src.prob[c];
+                        }
+                        dst.entropy       = src.entropy;
+                        dst.stable_streak = src.stable_streak;
+                        dst.visits        = src.visits;
+                    }
+                    for (size_t m = 0; m < blocks.size(); ++m) {
+                        auto& dst = blocks[m];
+                        const auto& src = cg_blocks[m];
+                        dst.mean_entropy = src.mean_entropy;
+                        dst.mean_err     = src.mean_err;
+                        dst.fp_resid     = src.fp_resid;
+                        dst.staleness    = src.staleness;
+                        dst.visits       = static_cast<uint16_t>(std::min<uint32_t>(65535u, src.visits));
+                        dst.last_pass    = src.last_pass;
+                        dst.has_eog      = (src.has_eog != 0);
+                        dst.in_kv        = (src.visits > 0);
+                    }
+                    if (guesser_) {
+                        int agreed_toks = 0;
+                        const int span_lim = M_active * b;
+                        while (agreed_toks < span_lim && slot_agreed[agreed_toks]) agreed_toks++;
+                        if (agreed_toks > ngram_indexed_upto) {
+                            std::vector<int32_t> chunk;
+                            chunk.reserve(static_cast<size_t>(agreed_toks - ngram_indexed_upto));
+                            for (int p = ngram_indexed_upto; p < agreed_toks && p < L_padded; ++p) {
+                                if (canvas[p].tok[0] >= 0) chunk.push_back(canvas[p].tok[0]);
+                            }
+                            if (!chunk.empty()) guesser_->update_ngram(chunk);
+                            ngram_indexed_upto = agreed_toks;
+                        }
+                    }
+                    if (M_active > prev_M_active) {
+                        seed_virgin_range(1, M_active * b);
+                        for (int m = prev_M_active; m < M_active; ++m) {
+                            if (blocks[m].visits == 0) recompute_block_stats(m);
+                        }
+                    }
+
+                    iter = total_passes;
+                    if (callback && !eq_reached) {
+                        const double el_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+                        StepEvent ev;
+                        ev.step = iter;
+                        ev.active_len = std::min(n_predict, M_active * b);
+                        ev.committed_upto = 0;
+                        ev.canvas.resize(static_cast<size_t>(ev.active_len));
+                        for (int p = 0; p < ev.active_len; ++p) ev.canvas[p] = canvas[p].tok[0];
+                        ev.done = false;
+                        ev.tok_per_iter = total_passes > 0 ? (static_cast<double>(ev.active_len) / static_cast<double>(total_passes)) : 0.0;
+                        ev.tok_per_s = el_ms > 0.0 ? (ev.active_len * 1000.0 / el_ms) : 0.0;
+                        if (!callback(ev)) {
+                            stop_reason = StopReason::CANCELLED;
+                            break;
+                        }
+                    }
+                    if (eq_reached) {
+                        stop_reason = (confirmed_eog_blk >= 0) ? StopReason::EOG : StopReason::MAX_TOKENS;
+                        break;
+                    }
+                    continue;
+                } else {
+                    graph_loop_failed = true;
+                }
+            } else {
+                // Single-GPU graph inspect / prepare unavailable (e.g. non-CUDA or multi-GPU pending 4B)
+                graph_loop_failed = true;
+            }
         }
 
         const int k = std::min(M_active, k_req);
@@ -736,13 +908,16 @@ GenResult SchedulerDiffusion::run(
         const auto tp2 = std::chrono::steady_clock::now();
 
         // 3c. Single Parallel Forward Pass across all k selected sparse blocks (W_sparse = k * b tokens)
-        // Fast discrete path avoids 14 redundant superpos cudaMemcpy stalls when all active tokens are sharp.
-        LogitsView lv = all_discrete
+        // Fast discrete path avoids 14 redundant superpos cudaMemcpy stalls when all active tokens are sharp,
+        // EXCEPT during warmup passes for conditional graph capture where top-4 leaf tensors must exist.
+        const bool force_superpos_capture = (graph_loop_eligible && !graph_loop_failed && warmup_passes_since_kv_change < 2);
+        LogitsView lv = (all_discrete && !force_superpos_capture)
             ? backend_.eval_custom_pos(tok1.data(), W_sparse, custom_pos.data(), /*want_all=*/true, params.seq_id)
             : backend_.eval_superpos_top4(
                 tok1.data(), tok2.data(), tok3.data(), tok4.data(),
                 w1.data(), w2.data(), w3.data(), w4.data(),
                 W_sparse, custom_pos.data(), /*want_all=*/true, params.seq_id);
+        warmup_passes_since_kv_change++;
         const auto tp3 = std::chrono::steady_clock::now();
 
         auto preds = reduce_rows_top4(lv, W_sparse);
@@ -798,7 +973,7 @@ GenResult SchedulerDiffusion::run(
 
                 kernels::LogitsReduction4 red = preds[static_cast<size_t>(row)];
                 if (!pure_greedy) {
-                    const int32_t sampled = sample_row(lv, row, red);
+                    const int32_t sampled = sample_row(lv, row, P_0 + target_p, red);
                     if (sampled >= 0 && sampled != red.tok[0]) {
                         red.tok[0] = sampled;
                     }
@@ -814,9 +989,9 @@ GenResult SchedulerDiffusion::run(
                     record_transition(p2, p1, c_tok, red);
                 }
 
-                // If an earlier slot inside THIS block already flipped, this row's neural output
-                // was conditioned on the OLD wrong token -> prefer ContextTrie/ModelTransition match on NEW prefix!
-                if (upstream_flipped_in_blk) {
+                // If an earlier slot inside THIS block already flipped and target_p is still virgin (visits == 0),
+                // seed it from a strong multi-token ContextTrie/ModelTransition match; never hijack visited neural slots!
+                if (upstream_flipped_in_blk && canvas[target_p].visits == 0) {
                     ModelTransition prior_hit;
                     const int32_t prior_tok = predict_prior_tok(target_p, &prior_hit);
                     if (prior_tok >= 0 && !tokenizer_.is_eog(prior_tok)) {

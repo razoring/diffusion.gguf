@@ -915,6 +915,21 @@ static ServerConfig parse_server_args(int argc, char **argv,
       cfg.backend.no_warmup = true;
     else if (arg == "--perf")
       cfg.backend.no_perf = false;
+    else if (arg == "--reprobe-hw")
+      cfg.backend.reprobe_hw = true;
+    else if (arg == "--no-cuda-graph-loop") {
+      cfg.backend.cond_graph_loop = false;
+      flags.cond_graph = true;
+    } else if (arg == "--deltalog-checkpoints") {
+      cfg.default_params.deltalog_checkpoints = std::max(2, next_int("--deltalog-checkpoints"));
+      flags.deltalog_checkpoints = true;
+    } else if (arg == "--block-size") {
+      cfg.default_params.block_size = std::max(1, std::min(8, next_int("--block-size")));
+      flags.block_size = true;
+    } else if (arg == "--sparse-blocks") {
+      cfg.default_params.sparse_blocks = std::max(1, std::min(4, next_int("--sparse-blocks")));
+      flags.sparse_blocks = true;
+    }
     else if (arg == "--mode") {
       std::string m = next_str("--mode");
       if (m == "ar")
@@ -1675,7 +1690,7 @@ int main(int argc, char **argv) {
             {"avg_active_tokens_per_pass", result.avg_active_tokens_per_pass},
             {"total_blocks", result.total_blocks},
             {"avg_passes_per_block", result.avg_passes_per_block}}}};
-      res.set_content(resp.dump(), "application/json");
+      res.set_content(resp.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
     } else {
       // Streaming mode via SSE
       res.set_chunked_content_provider(
@@ -1727,7 +1742,7 @@ int main(int argc, char **argv) {
                                                 {"index", 0},
                                                 {"logprobs", nullptr},
                                                 {"finish_reason", nullptr}}})}};
-                  std::string sse = "data: " + chunk.dump() + "\n\n";
+                  std::string sse = "data: " + chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                   sink.write(sse.data(), sse.size());
                 }
               }
@@ -1973,7 +1988,7 @@ int main(int argc, char **argv) {
             {"avg_active_tokens_per_pass", result.avg_active_tokens_per_pass},
             {"total_blocks", result.total_blocks},
             {"avg_passes_per_block", result.avg_passes_per_block}}}};
-      res.set_content(resp.dump(), "application/json");
+      res.set_content(resp.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
     } else {
       // Streaming mode via SSE
       res.set_chunked_content_provider(
@@ -2037,7 +2052,7 @@ int main(int argc, char **argv) {
                     {"choices", json::array({{{"index", 0},
                                               {"delta", delta_obj},
                                               {"finish_reason", nullptr}}})}};
-                std::string sse = "data: " + chunk.dump() + "\n\n";
+                std::string sse = "data: " + chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n";
                 sink.write(sse.data(), sse.size());
               }
               return sink.is_writable();
@@ -2141,7 +2156,7 @@ int main(int argc, char **argv) {
                     {"total_tokens",
                      prompt_tokens.size() + result.tokens.size()}}}};
               std::string sse =
-                  "data: " + final_chunk.dump() + "\n\ndata: [DONE]\n\n";
+                  "data: " + final_chunk.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\ndata: [DONE]\n\n";
               sink.write(sse.data(), sse.size());
               sink.done();
             } catch (const std::exception &e) {
@@ -2152,6 +2167,16 @@ int main(int argc, char **argv) {
                 engine->backend().kv_clear(slot->id);
               }
 
+              json err_finish = {
+                  {"id", id},
+                  {"object", "chat.completion.chunk"},
+                  {"created", created},
+                  {"model", "diffusion-model"},
+                  {"choices", json::array({{{"index", 0},
+                                            {"delta", json::object()},
+                                            {"finish_reason", "stop"}}})}};
+              std::string err_sse = "data: " + err_finish.dump() + "\n\ndata: [DONE]\n\n";
+              sink.write(err_sse.data(), err_sse.size());
               slot_manager.release_slot(slot);
               sink.done();
             } catch (...) {

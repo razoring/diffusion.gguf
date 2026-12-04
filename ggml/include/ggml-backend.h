@@ -336,6 +336,9 @@ extern "C" {
 
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
+    GGML_API struct ggml_tensor * ggml_backend_sched_get_tensor_copy(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
+    GGML_API struct ggml_cgraph * ggml_backend_sched_get_split_graph(ggml_backend_sched_t sched, int split_index);
+    GGML_API void *               ggml_backend_sched_get_tensor_copy_data(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
 
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
@@ -417,6 +420,25 @@ extern "C" {
         const struct ggml_tensor * tensor,
         struct ggml_backend_meta_tensor_shard * out_shards,
         int32_t max_shards);
+
+    // Returns per-device simple tensor views across ALL simple backends (including MIRRORED tensors).
+    GGML_API int32_t ggml_backend_meta_get_tensor_all_devs(
+        ggml_backend_t backend,
+        const struct ggml_tensor * tensor,
+        struct ggml_backend_meta_tensor_shard * out_shards,
+        int32_t max_shards);
+
+    // Captures a full Meta TP forward pass into per-device CUDA graphs (Phase 4B).
+    // Returns n_devs (> 0) on success, or 0 if capture is unsupported/aborted.
+    GGML_API int32_t ggml_backend_meta_capture_tp_graphs(
+        ggml_backend_t meta_backend,
+        struct ggml_cgraph * cgraph,
+        const int32_t * const * d_epoch_ptrs,
+        void ** out_cuda_graphs,
+        void ** out_cuda_streams,
+        int32_t * out_device_ids,
+        int32_t * out_base_epoch,
+        int32_t max_devs);
 
     //
     // Utils

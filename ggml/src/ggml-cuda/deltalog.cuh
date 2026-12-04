@@ -74,6 +74,21 @@ void ggml_cuda_deltalog_set_active(bool active);
 
 void ggml_cuda_deltalog_invalidate_from(int32_t canvas_pos);
 
+// CUDA 13 graph-loop helpers: sync host LRU <-> device, append prepare/replay/gather kernels
+// onto `cuda_stream` during capture, and invalidate device checkpoints after a token flip.
+bool ggml_cuda_deltalog_sync_host_to_device(int32_t device_id, void * cuda_stream);
+bool ggml_cuda_deltalog_sync_device_to_host(int32_t device_id, void * cuda_stream);
+bool ggml_cuda_deltalog_emit_graph_step(
+    int32_t         device_id,
+    const int32_t * d_block_starts,
+    int32_t         n_blocks,
+    int32_t         block_len,
+    void          * cuda_stream);
+void ggml_cuda_deltalog_emit_graph_invalidate(
+    int32_t         device_id,
+    const int32_t * d_min_dirty_pos,
+    void          * cuda_stream);
+
 // Fast O(1) lookup used inside gated_delta_net.cu and ssm-conv.cu
 bool ggml_cuda_deltalog_lookup_by_s(int device_id, const void * s_ptr, ggml_cuda_deltalog_layer_view * out);
 bool ggml_cuda_deltalog_lookup_by_conv_w(int device_id, const void * conv_w_ptr, ggml_cuda_deltalog_layer_view * out);

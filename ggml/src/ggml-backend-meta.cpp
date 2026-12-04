@@ -1616,6 +1616,7 @@ struct ggml_backend_meta_context {
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    bool                                 capturing_tp   = false;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -2213,6 +2214,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
 
             if (!backend_allreduce_success) {
+                if (backend_ctx->capturing_tp) {
+                    return GGML_STATUS_ABORTED;
+                }
                 const ggml_status status = allreduce_fallback(i);
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
@@ -2309,4 +2313,130 @@ int32_t ggml_backend_meta_get_tensor_shards(
         return count;
     }
     return 0;
+}
+
+int32_t ggml_backend_meta_get_tensor_all_devs(
+        ggml_backend_t backend,
+        const struct ggml_tensor * tensor,
+        struct ggml_backend_meta_tensor_shard * out_shards,
+        int32_t max_shards) {
+    if (!backend || !tensor || !out_shards || max_shards <= 0) {
+        return 0;
+    }
+    if (!ggml_backend_is_meta(backend) || !tensor->buffer || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return 0;
+    }
+    const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ true);
+
+    if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+        int32_t count = 0;
+        for (size_t j = 0; j < n_backends && count < max_shards; ++j) {
+            const ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+            if (!st || !st->data) return 0;
+            out_shards[count].data    = st->data;
+            out_shards[count].backend = ggml_backend_meta_simple_backend(backend, j);
+            out_shards[count].ne0     = st->ne[0];
+            out_shards[count].offset0 = 0;
+            count++;
+        }
+        return count;
+    }
+    return ggml_backend_meta_get_tensor_shards(backend, tensor, out_shards, max_shards);
+}
+
+int32_t ggml_backend_meta_capture_tp_graphs(
+        ggml_backend_t meta_backend,
+        struct ggml_cgraph * cgraph,
+        const int32_t * const * d_epoch_ptrs,
+        void ** out_cuda_graphs,
+        void ** out_cuda_streams,
+        int32_t * out_device_ids,
+        int32_t * out_base_epoch,
+        int32_t max_devs) {
+    if (!meta_backend || !ggml_backend_is_meta(meta_backend) || !cgraph ||
+        !d_epoch_ptrs || !out_cuda_graphs || !out_cuda_streams || !out_device_ids) {
+        return 0;
+    }
+    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) meta_backend->context;
+    const size_t n_backends = backend_ctx->backend_configs.size();
+    if (n_backends != 2 || static_cast<size_t>(max_devs) < n_backends || !backend_ctx->comm_ctx || !backend_ctx->comm_allreduce) {
+        return 0;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(
+        ggml_backend_get_device(backend_ctx->backend_configs[0].backend));
+    if (!reg) return 0;
+
+    using comm_begin_t   = bool (*)(void *, const int32_t * const *, int32_t, int32_t *);
+    using comm_end_t     = void (*)(void *);
+    using stream_begin_t = void * (*)(ggml_backend_t, int *);
+    using stream_end_t   = bool (*)(ggml_backend_t, void **);
+    using destroy_gr_t   = void (*)(void *);
+
+    auto comm_begin_fn   = (comm_begin_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_comm_begin_graph_capture");
+    auto comm_end_fn     = (comm_end_t)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_comm_end_graph_capture");
+    auto stream_begin_fn = (stream_begin_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_stream_begin_capture");
+    auto stream_end_fn   = (stream_end_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_stream_end_capture");
+    auto destroy_gr_fn   = (destroy_gr_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_destroy_graph");
+    if (!comm_begin_fn || !comm_end_fn || !stream_begin_fn || !stream_end_fn || !destroy_gr_fn) {
+        return 0;
+    }
+
+    // Ensure Meta subgraphs & temp buffers match current cgraph before capturing
+    if (cgraph->uid == 0 || cgraph->uid != backend_ctx->uid) {
+        if (ggml_backend_meta_graph_compute(meta_backend, cgraph) != GGML_STATUS_SUCCESS) {
+            return 0;
+        }
+        ggml_backend_meta_synchronize(meta_backend);
+    }
+
+    if (!comm_begin_fn(backend_ctx->comm_ctx, d_epoch_ptrs, static_cast<int32_t>(n_backends), out_base_epoch)) {
+        return 0;
+    }
+
+    void *  cap_streams[2] = {nullptr, nullptr};
+    void *  cap_graphs[2]  = {nullptr, nullptr};
+    int32_t cap_devs[2]    = {-1, -1};
+    bool    started[2]     = {false, false};
+
+    for (size_t j = 0; j < n_backends; ++j) {
+        cap_streams[j] = stream_begin_fn(backend_ctx->backend_configs[j].backend, &cap_devs[j]);
+        if (!cap_streams[j] || cap_devs[j] < 0) {
+            for (size_t k = 0; k < j; ++k) {
+                if (started[k]) {
+                    stream_end_fn(backend_ctx->backend_configs[k].backend, &cap_graphs[k]);
+                    if (cap_graphs[k]) destroy_gr_fn(cap_graphs[k]);
+                }
+            }
+            comm_end_fn(backend_ctx->comm_ctx);
+            return 0;
+        }
+        started[j] = true;
+    }
+
+    backend_ctx->capturing_tp = true;
+    const ggml_status status = ggml_backend_meta_graph_compute(meta_backend, cgraph);
+    backend_ctx->capturing_tp = false;
+
+    bool end_ok = true;
+    for (size_t j = 0; j < n_backends; ++j) {
+        if (!stream_end_fn(backend_ctx->backend_configs[j].backend, &cap_graphs[j]) || !cap_graphs[j]) {
+            end_ok = false;
+        }
+    }
+    comm_end_fn(backend_ctx->comm_ctx);
+
+    if (status != GGML_STATUS_SUCCESS || !end_ok) {
+        for (size_t j = 0; j < n_backends; ++j) {
+            if (cap_graphs[j]) destroy_gr_fn(cap_graphs[j]);
+        }
+        return 0;
+    }
+
+    for (size_t j = 0; j < n_backends; ++j) {
+        out_cuda_graphs[j]  = cap_graphs[j];
+        out_cuda_streams[j] = cap_streams[j];
+        out_device_ids[j]   = cap_devs[j];
+    }
+    return static_cast<int32_t>(n_backends);
 }

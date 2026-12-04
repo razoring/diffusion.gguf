@@ -58,6 +58,7 @@
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+#include "ggml-cuda/cuda_tuning.cuh"
 #include "ggml-cuda/deltalog.cuh"
 #include "ggml-cuda/marlin_repack.cuh"
 #include "ggml-cuda/fused_sublayer.cuh"
@@ -208,6 +209,15 @@ static int ggml_cuda_parse_id(char devName[]) {
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
+#if defined(GGML_CUDA_REQUIRE_13) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    int driver_ver = 0;
+    if (cudaDriverGetVersion(&driver_ver) == cudaSuccess && driver_ver > 0 && driver_ver < 13000) {
+        GGML_LOG_ERROR("%s: NVIDIA driver supports CUDA %d.%d, but diffusion.gguf requires CUDA 13.0+ (Driver R580+).\n",
+                       __func__, driver_ver / 1000, (driver_ver % 1000) / 10);
+        return info;
+    }
+#endif
+
     cudaError_t err = cudaGetDeviceCount(&info.device_count);
     if (err != cudaSuccess) {
         GGML_LOG_ERROR("%s: failed to initialize " GGML_CUDA_NAME ": %s\n", __func__, cudaGetErrorString(err));
@@ -220,6 +230,15 @@ static ggml_cuda_device_info ggml_cuda_init() {
     for (int id = 0; id < info.device_count; ++id) {
         cudaDeviceProp prop;
         CUDA_CHECK(cudaGetDeviceProperties(&prop, id));
+#if defined(GGML_CUDA_REQUIRE_13) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (prop.major * 10 + prop.minor < 75) {
+            GGML_LOG_ERROR("%s: Device %d (%s, compute capability %d.%d) is pre-Turing and unsupported on CUDA 13+ (minimum is sm_75). "
+                           "Use CUDA_VISIBLE_DEVICES to hide legacy GPUs or build without GGML_CUDA.\n",
+                           __func__, id, prop.name, prop.major, prop.minor);
+            info.device_count = 0;
+            return info;
+        }
+#endif
         total_vram += prop.totalGlobalMem;
     }
     GGML_LOG_INFO("%s: found %d " GGML_CUDA_NAME " devices (Total VRAM: %zu MiB):\n",
@@ -324,7 +343,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
                 "  Device %d: %s\n", turing_devices_without_mma[device_pos].first, turing_devices_without_mma[device_pos].second.c_str());
         }
         GGML_LOG_INFO(
-            "Consider compiling with CMAKE_CUDA_ARCHITECTURES=61-virtual;80-virtual and DGGML_CUDA_FORCE_MMQ to force the use of the Pascal code for Turing.\n");
+            "Turing GPUs without tensor cores (GTX 16xx / MX450 / MX550) use MMQ integer/CUDA paths (-DGGML_CUDA_FORCE_MMQ).\n");
     }
 
     for (int id = 0; id < info.device_count; ++id) {
@@ -650,6 +669,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         if (cublas_handles[i] != nullptr) {
             CUBLAS_CHECK(cublasDestroy(cublas_handles[i]));
         }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (cublaslt_handles[i] != nullptr) {
+            CUBLAS_CHECK(cublasLtDestroy(cublaslt_handles[i]));
+        }
+#endif
     }
 }
 
@@ -1177,6 +1201,29 @@ static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct gg
     return comm_ctx->try_allreduce(comm_ctx, tensors);
 }
 
+static bool ggml_backend_cuda_comm_begin_graph_capture(
+        void * comm_ctx_v, const int32_t * const * epoch_ptrs, int32_t n_devs, int32_t * out_base_epoch) {
+    if (comm_ctx_v == nullptr) {
+        return false;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (!comm_ctx->ar_pipeline || comm_ctx->try_allreduce != ggml_backend_cuda_comm_try_allreduce_internal) {
+        return false;
+    }
+    return ggml_cuda_ar_begin_graph_capture(
+        comm_ctx->ar_pipeline, epoch_ptrs, static_cast<size_t>(n_devs), out_base_epoch);
+}
+
+static void ggml_backend_cuda_comm_end_graph_capture(void * comm_ctx_v) {
+    if (comm_ctx_v == nullptr) {
+        return;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    if (comm_ctx->ar_pipeline) {
+        ggml_cuda_ar_end_graph_capture(comm_ctx->ar_pipeline);
+    }
+}
+
 // host buffer type
 
 static const char * ggml_backend_cuda_host_buffer_type_name(ggml_backend_buffer_type_t buft) {
@@ -1539,6 +1586,107 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(FP8_AVAILABLE)
+template <typename T>
+__global__ static void ggml_cuda_cast_to_fp8_e4m3_kernel(
+        const T * __restrict__ src, __nv_fp8_e4m3 * __restrict__ dst, int64_t n) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = __nv_fp8_e4m3(ggml_cuda_cast<float>(src[idx]));
+    }
+}
+
+// Runtime-gated (cc >= 1000 && cc < GGML_CUDA_CC_RUBIN) Blackwell cuBLASLt FP8 GEMM hook
+static bool ggml_cuda_blackwell_cublaslt_fp8_mul_mat(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 1000 || cc >= GGML_CUDA_CC_RUBIN) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    const int64_t M = src0->ne[1];
+    const int64_t K = src0->ne[0];
+    const int64_t N = src1->ne[1];
+    if (N < 16 || M < 256 || K < 256 || (M % 16) != 0 || (K % 16) != 0 || (N % 16) != 0) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    cublasLtHandle_t lt = ctx.cublaslt_handle();
+
+    cublasLtMatmulDesc_t op_desc = nullptr;
+    cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+
+    auto cleanup = [&]() {
+        if (pref)    cublasLtMatmulPreferenceDestroy(pref);
+        if (c_desc)  cublasLtMatrixLayoutDestroy(c_desc);
+        if (b_desc)  cublasLtMatrixLayoutDestroy(b_desc);
+        if (a_desc)  cublasLtMatrixLayoutDestroy(a_desc);
+        if (op_desc) cublasLtMatmulDescDestroy(op_desc);
+    };
+
+    if (cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+        cleanup(); return false;
+    }
+    const cublasOperation_t opA = CUBLAS_OP_T;
+    const cublasOperation_t opB = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+    cublasLtMatmulDescSetAttribute(op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+
+    // A = src0^T stored column-major as [K, M]; B = src1 stored column-major as [K, N]; C = dst as [M, N]
+    if (cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_8F_E4M3, (uint64_t)K, (uint64_t)M, K) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8F_E4M3, (uint64_t)K, (uint64_t)N, K) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_32F,     (uint64_t)M, (uint64_t)N, M) != CUBLAS_STATUS_SUCCESS) {
+        cleanup(); return false;
+    }
+
+    constexpr size_t ws_bytes = 32ULL << 20;
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
+        cleanup(); return false;
+    }
+    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+
+    cublasLtMatmulHeuristicResult_t heur{};
+    int returned_results = 0;
+    if (cublasLtMatmulAlgoGetHeuristic(lt, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &heur, &returned_results) != CUBLAS_STATUS_SUCCESS ||
+        returned_results <= 0) {
+        cleanup(); return false;
+    }
+
+    ggml_cuda_pool_alloc<__nv_fp8_e4m3> a_fp8(ctx.pool(), (size_t)(M * K));
+    ggml_cuda_pool_alloc<__nv_fp8_e4m3> b_fp8(ctx.pool(), (size_t)(K * N));
+    ggml_cuda_pool_alloc<uint8_t>       ws(ctx.pool(), ws_bytes);
+
+    const int64_t n_a = M * K;
+    const int64_t n_b = K * N;
+    if (src0->type == GGML_TYPE_F16) {
+        ggml_cuda_cast_to_fp8_e4m3_kernel<half><<<(unsigned)((n_a + 255) / 256), 256, 0, stream>>>(
+            static_cast<const half *>(src0->data), a_fp8.get(), n_a);
+    } else {
+        ggml_cuda_cast_to_fp8_e4m3_kernel<nv_bfloat16><<<(unsigned)((n_a + 255) / 256), 256, 0, stream>>>(
+            static_cast<const nv_bfloat16 *>(src0->data), a_fp8.get(), n_a);
+    }
+    ggml_cuda_cast_to_fp8_e4m3_kernel<float><<<(unsigned)((n_b + 255) / 256), 256, 0, stream>>>(
+        static_cast<const float *>(src1->data), b_fp8.get(), n_b);
+
+    const float alpha = 1.0f, beta = 0.0f;
+    const cublasStatus_t status = cublasLtMatmul(
+        lt, op_desc, &alpha, a_fp8.get(), a_desc, b_fp8.get(), b_desc,
+        &beta, dst->data, c_desc, dst->data, c_desc, &heur.algo, ws.get(), ws_bytes, stream);
+    cleanup();
+    return status == CUBLAS_STATUS_SUCCESS;
+}
+#endif
+
 static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     ggml_type compute_type = src0->type;
     if (ggml_is_quantized(compute_type)) {
@@ -1761,6 +1909,13 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_marlin_mul_mat(ctx, src0, src1, dst);
         return;
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(FP8_AVAILABLE)
+    if (getenv("GGML_CUDA_DISABLE_BLACKWELL_FP8") == nullptr &&
+        ggml_cuda_blackwell_cublaslt_fp8_mul_mat(ctx, src0, src1, dst)) {
+        return;
+    }
+#endif
 
     if (ggml_cuda_should_use_mmvf(src0->type, cc, src0->ne, src0->nb, ne11)) {
         // The custom F16 vector kernel can be used over batched cuBLAS GEMM.
@@ -4036,12 +4191,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (cuda_graph_update_required) { // Update graph executable
             ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
         }
+        cuda_ctx->last_captured_graph = graph->graph;
         // Launch graph
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
 #else
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
 #endif  // USE_CUDA_GRAPH
+    } else {
+#ifdef USE_CUDA_GRAPH
+        cuda_ctx->last_captured_graph = nullptr;
+#endif
     }
 }
 
@@ -4085,34 +4245,41 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     const void * graph_key = nullptr;
 
 #ifdef USE_CUDA_GRAPH
-    graph_key = ggml_cuda_graph_get_key(cgraph);
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool external_capturing =
+        (cudaStreamGetCaptureInfo(cuda_ctx->stream(), &cap_status, nullptr) == cudaSuccess) &&
+        (cap_status == cudaStreamCaptureStatusActive);
 
-    ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+    if (!external_capturing) {
+        graph_key = ggml_cuda_graph_get_key(cgraph);
 
-    ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
-        const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
-        if (graph_compatible) {
-            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+        ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
-            if (!graph->warmup_complete) {
-                // Warmup: need at least 2 calls with no property change on the 2nd call
-                if (!properties_changed) {
-                    graph->warmup_complete = true;
-                    GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = true;
-                }
-                // else: properties changed or first call - execute directly (use_cuda_graph stays false)
-            } else {
-                // Post-warmup: normal CUDA graph operation
-                if (properties_changed) {
-                    // Properties changed - reset warmup, execute directly until stable again
-                    graph->warmup_complete = false;
-                    GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+        ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+        if (graph->is_enabled()) {
+            const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
+            if (graph_compatible) {
+                const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+
+                if (!graph->warmup_complete) {
+                    // Warmup: need at least 2 calls with no property change on the 2nd call
+                    if (!properties_changed) {
+                        graph->warmup_complete = true;
+                        GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);
+                        use_cuda_graph = true;
+                        cuda_graph_update_required = true;
+                    }
+                    // else: properties changed or first call - execute directly (use_cuda_graph stays false)
                 } else {
-                    use_cuda_graph = true;
-                    cuda_graph_update_required = graph->instance == nullptr;
+                    // Post-warmup: normal CUDA graph operation
+                    if (properties_changed) {
+                        // Properties changed - reset warmup, execute directly until stable again
+                        graph->warmup_complete = false;
+                        GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
+                    } else {
+                        use_cuda_graph = true;
+                        cuda_graph_update_required = graph->instance == nullptr;
+                    }
                 }
             }
         }
@@ -4437,6 +4604,65 @@ void * ggml_backend_cuda_get_stream(ggml_backend_t backend) {
     }
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     return ctx ? (void *) ctx->stream() : nullptr;
+}
+
+static bool ggml_cuda_graph_export_last(ggml_backend_t backend, void ** out_cuda_graph, void ** out_cuda_stream, int * out_device_id) {
+#ifdef USE_CUDA_GRAPH
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (!ctx || !ctx->last_captured_graph) {
+        return false;
+    }
+    if (out_cuda_graph)  *out_cuda_graph  = (void *) ctx->last_captured_graph;
+    if (out_cuda_stream) *out_cuda_stream = (void *) ctx->stream();
+    if (out_device_id)   *out_device_id   = ctx->device;
+    return true;
+#else
+    GGML_UNUSED(backend); GGML_UNUSED(out_cuda_graph); GGML_UNUSED(out_cuda_stream); GGML_UNUSED(out_device_id);
+    return false;
+#endif
+}
+
+static void * ggml_backend_cuda_stream_begin_capture(ggml_backend_t backend, int * out_device_id) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return nullptr;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (!ctx) return nullptr;
+    ggml_cuda_set_device(ctx->device);
+    if (cudaStreamBeginCapture(ctx->stream(), cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (out_device_id) *out_device_id = ctx->device;
+    return (void *) ctx->stream();
+}
+
+static bool ggml_backend_cuda_stream_end_capture(ggml_backend_t backend, void ** out_cuda_graph) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (!ctx) return false;
+    ggml_cuda_set_device(ctx->device);
+    cudaGraph_t g = nullptr;
+    cudaError_t err = cudaStreamEndCapture(ctx->stream(), &g);
+    if (err != cudaSuccess || !g) {
+        (void) cudaGetLastError();
+        if (g) cudaGraphDestroy(g);
+        if (out_cuda_graph) *out_cuda_graph = nullptr;
+        return false;
+    }
+    if (out_cuda_graph) *out_cuda_graph = (void *) g;
+    return true;
+}
+
+static void ggml_backend_cuda_destroy_graph(void * cuda_graph) {
+    if (cuda_graph) {
+        cudaGraphDestroy(static_cast<cudaGraph_t>(cuda_graph));
+    }
 }
 
 int ggml_backend_cuda_get_device_count() {
@@ -5284,6 +5510,39 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_marlin_clear") == 0) {
         return (void *)ggml_cuda_marlin_clear;
+    }
+    if (strcmp(name, "ggml_cuda_set_tuning_config") == 0) {
+        return (void *)ggml_cuda_set_tuning_config;
+    }
+    if (strcmp(name, "ggml_cuda_graph_export_last") == 0) {
+        return (void *)ggml_cuda_graph_export_last;
+    }
+    if (strcmp(name, "ggml_cuda_deltalog_sync_host_to_device") == 0) {
+        return (void *)ggml_cuda_deltalog_sync_host_to_device;
+    }
+    if (strcmp(name, "ggml_cuda_deltalog_sync_device_to_host") == 0) {
+        return (void *)ggml_cuda_deltalog_sync_device_to_host;
+    }
+    if (strcmp(name, "ggml_cuda_deltalog_emit_graph_step") == 0) {
+        return (void *)ggml_cuda_deltalog_emit_graph_step;
+    }
+    if (strcmp(name, "ggml_cuda_deltalog_emit_graph_invalidate") == 0) {
+        return (void *)ggml_cuda_deltalog_emit_graph_invalidate;
+    }
+    if (strcmp(name, "ggml_backend_cuda_comm_begin_graph_capture") == 0) {
+        return (void *)ggml_backend_cuda_comm_begin_graph_capture;
+    }
+    if (strcmp(name, "ggml_backend_cuda_comm_end_graph_capture") == 0) {
+        return (void *)ggml_backend_cuda_comm_end_graph_capture;
+    }
+    if (strcmp(name, "ggml_backend_cuda_stream_begin_capture") == 0) {
+        return (void *)ggml_backend_cuda_stream_begin_capture;
+    }
+    if (strcmp(name, "ggml_backend_cuda_stream_end_capture") == 0) {
+        return (void *)ggml_backend_cuda_stream_end_capture;
+    }
+    if (strcmp(name, "ggml_backend_cuda_destroy_graph") == 0) {
+        return (void *)ggml_backend_cuda_destroy_graph;
     }
     return nullptr;
 }

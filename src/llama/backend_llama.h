@@ -1,6 +1,7 @@
 #pragma once
 
 #include "diffusion/backend.h"
+#include "ggml-cuda.h"
 #include "llama.h"
 #include <string>
 #include <vector>
@@ -66,6 +67,11 @@ struct BackendConfig {
     // Embeddings (Phase 4)
     bool embeddings = false;
     int32_t pooling_type = 0; // 0=none, 1=mean, 2=cls, 3=last
+
+    // Hardware-tuned CUDA 13+ runtime config (populated by SystemTuner)
+    ggml_cuda_tuning_config cuda_tuning{};
+    bool reprobe_hw = false;
+    bool cond_graph_loop = true;
 };
 
 class BackendLlama : public IModelBackend {
@@ -121,6 +127,9 @@ public:
     void deltalog_end_blocks() override;
     void deltalog_invalidate_from(int32_t canvas_pos) override;
     void kv_set_min_n_kv(uint32_t min_n_kv) override;
+    void* raw_llama_context() const override { return ctx_; }
+    int cond_graph_loop_mode() const override { return cond_graph_loop_mode_; }
+    int graph_burst_iters() const override { return graph_burst_iters_; }
     const float* get_logits_ith(int32_t i) const override;
     bool set_sampler(int32_t seq_id, void* sampler) override;
     int32_t get_sampled_token(int32_t idx = 0) const override;
@@ -159,6 +168,8 @@ private:
     bool batch_initialized_ = false;
     mutable int32_t last_sampled_token_ = -1;
     bool gpu_sampler_active_ = false;
+    int cond_graph_loop_mode_ = 0;
+    int graph_burst_iters_ = 8;
 
     std::vector<std::pair<std::string, float>> active_loras_;
     std::vector<std::pair<llama_adapter_lora*, std::string>> loaded_adapters_;

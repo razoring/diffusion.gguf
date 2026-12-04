@@ -57,6 +57,9 @@ endif()
 if (NOT DEFINED GGML_CUDA_GRAPHS)
     set(GGML_CUDA_GRAPHS_DEFAULT ON)
 endif()
+if (NOT DEFINED GGML_CUDA_COMPRESSION_MODE)
+    set(GGML_CUDA_COMPRESSION_MODE "balance" CACHE STRING "ggml: cuda link binary compression mode (CUDA 13 zstd)")
+endif()
 
 set(GGML_BUILD_NUMBER ${LLAMA_BUILD_NUMBER})
 set(GGML_BUILD_COMMIT ${LLAMA_BUILD_COMMIT})
@@ -88,9 +91,10 @@ if (GGML_CUDA)
     target_sources(diffusion_core PRIVATE 
         src/kernels/reduce_logits_cuda.cu
         src/kernels/diff_device.cu
+        src/kernels/diff_graph_loop.cu
         src/os/system_tuner_cuda.cu
     )
-    target_compile_definitions(diffusion_core PUBLIC DIFFUSION_USE_CUDA)
+    target_compile_definitions(diffusion_core PUBLIC DIFFUSION_USE_CUDA DIFFUSION_CUDA13_ONLY)
 endif()
 
 target_include_directories(diffusion_core PUBLIC

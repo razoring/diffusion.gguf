@@ -171,6 +171,23 @@ public:
     uint32_t get_n_kv(const slot_info & sinfo) const;
     void     set_min_n_kv(uint32_t n) { min_n_kv = n; }
 
+    bool map_diffusion_slots(
+        llama_seq_id    seq_id,
+        int32_t         pos0,
+        int32_t         count,
+        const uint8_t * slot_valid_in,
+        int32_t       * pos_to_cell_out,
+        int32_t       * cell_pos_out,
+        uint8_t       * cell_valid_out,
+        int32_t         cell_cap) const;
+
+    void commit_diffusion_slots(
+        llama_seq_id    seq_id,
+        int32_t         pos0,
+        int32_t         count,
+        const int32_t * pos_to_cell,
+        const uint8_t * cell_valid);
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;

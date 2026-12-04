@@ -438,17 +438,44 @@ struct SmemBLoader {
     }
 };
 
-// Cooperatively load [N_TILES_8 * 8 x 256] FP32 -> FP16 tile from d_x using 100% coalesced float4 loads (128 threads)
+// Cooperatively load [N_TILES_8 * 8 x 256] FP32 -> FP16 tile from d_x (32B LDG.256 on Blackwell sm_100+ when 32B aligned, 16B float4 otherwise)
 template <int N_TILES_8>
 __device__ __forceinline__ void load_x_tile_to_smem(
         const float * __restrict__ d_x, int64_t K, int64_t N, int64_t n0, int64_t k_base,
         half s_b[N_TILES_8 * 8][MARLIN_SB_STRIDE], int tid_linear, bool first_tile) {
-    const int col_k4   = tid_linear & 63; // 0..63 -> 64 float4s = 256 floats
-    const int row_base = tid_linear >> 6; // 0 or 1
-    const int k_off    = col_k4 * 4;
     const int n_rem    = (int) (N - n0);
     const int n_active = n_rem < (N_TILES_8 * 8) ? (n_rem > 0 ? n_rem : 0) : (N_TILES_8 * 8);
     const int r_limit  = first_tile ? (N_TILES_8 * 8) : n_active;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    if (((reinterpret_cast<uintptr_t>(d_x) & 31) == 0) && ((K & 7) == 0)) {
+        const int col_k8   = tid_linear & 31; // 0..31 -> 32 * 8 = 256 floats
+        const int row_base = tid_linear >> 5; // 0..3
+        const int k_off    = col_k8 * 8;
+#pragma unroll
+        for (int r = row_base; r < N_TILES_8 * 8; r += 4) {
+            if (r >= r_limit) break;
+            uint4 packed;
+            if (r < n_active) {
+                const u32x8_t u = ggml_cuda_ldg_256(d_x + (n0 + r) * K + k_base + k_off);
+                float f[8];
+                memcpy(f, &u, 32);
+                packed.x = h2_to_u32(__float22half2_rn(make_float2(f[0], f[1])));
+                packed.y = h2_to_u32(__float22half2_rn(make_float2(f[2], f[3])));
+                packed.z = h2_to_u32(__float22half2_rn(make_float2(f[4], f[5])));
+                packed.w = h2_to_u32(__float22half2_rn(make_float2(f[6], f[7])));
+            } else {
+                packed = make_uint4(0u, 0u, 0u, 0u);
+            }
+            *reinterpret_cast<uint4 *>(&s_b[r][k_off]) = packed;
+        }
+        return;
+    }
+#endif
+
+    const int col_k4   = tid_linear & 63; // 0..63 -> 64 float4s = 256 floats
+    const int row_base = tid_linear >> 6; // 0 or 1
+    const int k_off    = col_k4 * 4;
 #pragma unroll
     for (int r = row_base; r < N_TILES_8 * 8; r += 2) {
         if (r >= r_limit) break;

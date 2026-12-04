@@ -104,6 +104,9 @@ public:
     virtual void deltalog_end_blocks() {}
     virtual void deltalog_invalidate_from(int32_t canvas_pos) { (void)canvas_pos; }
     virtual void kv_set_min_n_kv(uint32_t min_n_kv) { (void)min_n_kv; }
+    virtual void* raw_llama_context() const { return nullptr; }
+    virtual int cond_graph_loop_mode() const { return 0; }
+    virtual int graph_burst_iters() const { return 8; }
 
     // Direct access to logits of the i-th token in the last batch (or nullptr if logits[i] == 0)
     virtual const float* get_logits_ith(int32_t i) const {

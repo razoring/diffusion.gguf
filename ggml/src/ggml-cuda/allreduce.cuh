@@ -27,3 +27,14 @@ bool ggml_cuda_ar_allreduce(
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
 
+// Graph-capture-safe multi-GPU TP AllReduce controls (Phase 4B)
+bool ggml_cuda_ar_begin_graph_capture(
+    ggml_cuda_ar_pipeline * pipeline,
+    const int32_t * const * epoch_ptrs,
+    size_t                  n_devices,
+    int32_t               * out_base_epoch);
+
+void ggml_cuda_ar_end_graph_capture(
+    ggml_cuda_ar_pipeline * pipeline);
+
+

@@ -3864,7 +3864,37 @@ static llama_kv_cache * get_mem_attn_from_memory(llama_memory_i * mem) {
     if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) {
         return hyb->get_mem_attn();
     }
+    if (auto * hyb_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        auto * iswa = hyb_iswa->get_mem_attn();
+        return iswa ? iswa->get_base() : nullptr;
+    }
+    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+        return iswa->get_base();
+    }
     return dynamic_cast<llama_kv_cache *>(mem);
+}
+
+static void get_kv_caches_from_memory(llama_memory_i * mem, llama_kv_cache *& out_base, llama_kv_cache *& out_swa) {
+    out_base = nullptr;
+    out_swa  = nullptr;
+    if (!mem) return;
+    if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        out_base = hyb->get_mem_attn();
+        return;
+    }
+    if (auto * hyb_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        if (auto * iswa = hyb_iswa->get_mem_attn()) {
+            out_base = iswa->get_base();
+            out_swa  = iswa->get_swa();
+        }
+        return;
+    }
+    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+        out_base = iswa->get_base();
+        out_swa  = iswa->get_swa();
+        return;
+    }
+    out_base = dynamic_cast<llama_kv_cache *>(mem);
 }
 
 static int32_t parse_cuda_dev_id_from_buffer(ggml_backend_buffer_t buf) {
@@ -4009,9 +4039,448 @@ void llama_context::deltalog_invalidate_from(int32_t canvas_pos) {
 }
 
 void llama_context::kv_set_min_n_kv(uint32_t min_n_kv) {
-    if (auto * kv = get_mem_attn_from_memory(memory.get())) {
-        kv->set_min_n_kv(min_n_kv);
+    llama_kv_cache * kv_base = nullptr;
+    llama_kv_cache * kv_swa  = nullptr;
+    get_kv_caches_from_memory(memory.get(), kv_base, kv_swa);
+    if (kv_base) kv_base->set_min_n_kv(min_n_kv);
+    if (kv_swa)  kv_swa->set_min_n_kv(min_n_kv);
+}
+
+bool llama_context::diffusion_graph_inspect(llama_diffusion_graph_io * out) {
+    if (!out) return false;
+    *out = {};
+    if (!gf_res_prev || !sched) return false;
+
+    // Require single CUDA compute backend + CPU (Phase 4A); Meta TP handled separately in Phase 4B
+    if (ggml_backend_sched_get_n_splits(sched.get()) != 1) {
+        return false;
     }
+    ggml_tensor * t_logits = gf_res_prev->get_logits();
+    if (!t_logits || !t_logits->data) return false;
+    ggml_backend_t cuda_be = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+    if (!cuda_be) return false;
+    const char * bname = ggml_backend_name(cuda_be);
+    if (!bname || strncmp(bname, "CUDA", 4) != 0) {
+        return false;
+    }
+
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    if (!reg) return false;
+    using export_fn_t = bool (*)(ggml_backend_t, void **, void **, int *);
+    auto export_fn = (export_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_graph_export_last");
+    if (!export_fn) return false;
+
+    void * cuda_graph  = nullptr;
+    void * cuda_stream = nullptr;
+    int    device_id   = -1;
+    if (!export_fn(cuda_be, &cuda_graph, &cuda_stream, &device_id) || !cuda_graph || !cuda_stream || device_id < 0) {
+        return false;
+    }
+
+    auto dev_ptr = [&](ggml_tensor * t) -> void * {
+        return t ? ggml_backend_sched_get_tensor_copy_data(sched.get(), t, cuda_be) : nullptr;
+    };
+
+    const llm_graph_input_embd         * inp_embd = nullptr;
+    const llm_graph_input_pos          * inp_pos  = nullptr;
+    const llm_graph_input_attn_kv      * inp_kv   = nullptr;
+    const llm_graph_input_attn_kv_iswa * inp_iswa = nullptr;
+
+    for (const auto & ptr : gf_res_prev->inputs) {
+        if (!ptr) continue;
+        if (auto * e = dynamic_cast<const llm_graph_input_embd *>(ptr.get())) {
+            inp_embd = e;
+        } else if (auto * p = dynamic_cast<const llm_graph_input_pos *>(ptr.get())) {
+            inp_pos = p;
+        } else if (auto * k = dynamic_cast<const llm_graph_input_attn_kv *>(ptr.get())) {
+            inp_kv = k;
+        } else if (auto * ks = dynamic_cast<const llm_graph_input_attn_kv_iswa *>(ptr.get())) {
+            inp_iswa = ks;
+        } else if (auto * h = dynamic_cast<const llm_graph_input_mem_hybrid *>(ptr.get())) {
+            inp_kv = h->get_attn();
+        } else if (auto * hs = dynamic_cast<const llm_graph_input_mem_hybrid_iswa *>(ptr.get())) {
+            inp_iswa = hs->get_attn();
+        }
+    }
+
+    if (!inp_embd || !inp_embd->tokens || !inp_pos || !inp_pos->pos ||
+        (inp_pos->n_pos_per_embd != 1 && inp_pos->n_pos_per_embd != 4)) {
+        return false;
+    }
+    out->d_tokens = (int32_t *) dev_ptr(inp_embd->tokens);
+    out->d_pos    = (int32_t *) dev_ptr(inp_pos->pos);
+    if (!out->d_tokens || !out->d_pos) {
+        return false;
+    }
+
+    out->d_tokens2  = (int32_t *) dev_ptr(inp_embd->tokens_2);
+    out->d_tokens_m = (int32_t *) dev_ptr(inp_embd->tokens_m);
+    out->d_tokens4  = (int32_t *) dev_ptr(inp_embd->tokens_4);
+    out->d_w1       = (float *)   dev_ptr(inp_embd->weights_1);
+    out->d_w2       = (float *)   dev_ptr(inp_embd->weights_2);
+    out->d_wm       = (float *)   dev_ptr(inp_embd->weights_m);
+    out->d_w4       = (float *)   dev_ptr(inp_embd->weights_4);
+
+    if (inp_kv) {
+        if (!inp_kv->self_k_idxs || !inp_kv->self_kq_mask ||
+            (inp_kv->self_v_idxs && inp_kv->self_v_idxs->ne[0] != inp_embd->tokens->ne[0])) {
+            return false; // e.g. v_trans non-FA unsupported by fast path
+        }
+        out->d_k_idxs = (int64_t *) dev_ptr(inp_kv->self_k_idxs);
+        out->d_v_idxs = (int64_t *) dev_ptr(inp_kv->self_v_idxs);
+        out->d_kq_mask = dev_ptr(inp_kv->self_kq_mask);
+        if (!out->d_k_idxs || !out->d_kq_mask) return false;
+        out->kq_mask_is_f16 = (inp_kv->self_kq_mask->type == GGML_TYPE_F16) ? 1 : 0;
+        out->n_kv = inp_kv->self_kq_mask->ne[0];
+    } else if (inp_iswa) {
+        if (inp_iswa->self_k_idxs) {
+            if (inp_iswa->self_v_idxs && inp_iswa->self_v_idxs->ne[0] != inp_embd->tokens->ne[0]) return false;
+            out->d_k_idxs = (int64_t *) dev_ptr(inp_iswa->self_k_idxs);
+            out->d_v_idxs = (int64_t *) dev_ptr(inp_iswa->self_v_idxs);
+            out->d_kq_mask = dev_ptr(inp_iswa->self_kq_mask);
+            if (!out->d_k_idxs || !out->d_kq_mask) return false;
+            out->kq_mask_is_f16 = (inp_iswa->self_kq_mask->type == GGML_TYPE_F16) ? 1 : 0;
+            out->n_kv = inp_iswa->self_kq_mask->ne[0];
+        }
+        if (inp_iswa->self_k_idxs_swa) {
+            if (inp_iswa->self_v_idxs_swa && inp_iswa->self_v_idxs_swa->ne[0] != inp_embd->tokens->ne[0]) return false;
+            out->d_k_idxs_swa = (int64_t *) dev_ptr(inp_iswa->self_k_idxs_swa);
+            out->d_v_idxs_swa = (int64_t *) dev_ptr(inp_iswa->self_v_idxs_swa);
+            out->d_kq_mask_swa = dev_ptr(inp_iswa->self_kq_mask_swa);
+            if (!out->d_k_idxs_swa || !out->d_kq_mask_swa) return false;
+            out->kq_mask_swa_is_f16 = (inp_iswa->self_kq_mask_swa->type == GGML_TYPE_F16) ? 1 : 0;
+            out->n_kv_swa = inp_iswa->self_kq_mask_swa->ne[0];
+            out->n_swa    = (int32_t) model.hparams.n_swa;
+            out->swa_type = (int32_t) model.hparams.swa_type;
+        }
+    }
+
+    out->device_id      = device_id;
+    out->cuda_graph     = cuda_graph;
+    out->cuda_stream    = cuda_stream;
+    out->d_logits       = (float *) t_logits->data;
+    out->n_tokens       = (int32_t) inp_embd->tokens->ne[0];
+    out->n_vocab        = (int32_t) t_logits->ne[0];
+    out->n_pos_per_embd = (int32_t) inp_pos->n_pos_per_embd;
+    out->v_trans        = 0;
+    out->n_devs              = 1;
+    out->owns_cuda_graphs    = false;
+    out->tp_base_epoch       = 1;
+    out->dev_ids[0]          = device_id;
+    out->dev_cuda_graphs[0]  = cuda_graph;
+    out->dev_cuda_streams[0] = cuda_stream;
+    out->dev_tokens[0]       = out->d_tokens;
+    out->dev_tokens2[0]      = out->d_tokens2;
+    out->dev_tokens_m[0]     = out->d_tokens_m;
+    out->dev_tokens4[0]      = out->d_tokens4;
+    out->dev_w1[0]           = out->d_w1;
+    out->dev_w2[0]           = out->d_w2;
+    out->dev_wm[0]           = out->d_wm;
+    out->dev_w4[0]           = out->d_w4;
+    out->dev_pos[0]          = out->d_pos;
+    out->dev_k_idxs[0]       = out->d_k_idxs;
+    out->dev_v_idxs[0]       = out->d_v_idxs;
+    out->dev_k_idxs_swa[0]   = out->d_k_idxs_swa;
+    out->dev_v_idxs_swa[0]   = out->d_v_idxs_swa;
+    out->dev_kq_mask[0]      = out->d_kq_mask;
+    out->dev_kq_mask_swa[0]  = out->d_kq_mask_swa;
+    out->dev_logits[0]       = out->d_logits;
+    out->logits_vocab_off[0] = 0;
+    out->logits_vocab_cnt[0] = out->n_vocab;
+    out->valid          = true;
+    return true;
+}
+
+bool llama_context::diffusion_graph_inspect_tp(const int32_t * const * d_epoch_ptrs, int32_t n_devs, llama_diffusion_graph_io * out) {
+    if (!out || !d_epoch_ptrs || n_devs != 2) return false;
+    *out = {};
+    if (!gf_res_prev || !gf_res_prev->get_gf() || !sched) return false;
+
+    if (ggml_backend_sched_get_n_splits(sched.get()) != 1) {
+        return false;
+    }
+    ggml_tensor * t_logits = gf_res_prev->get_logits();
+    if (!t_logits) return false;
+    ggml_backend_t meta_be = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+    const char * mname = meta_be ? ggml_backend_name(meta_be) : nullptr;
+    if (!meta_be || !mname || strncmp(mname, "Meta(", 5) != 0) {
+        return false;
+    }
+
+    const llm_graph_input_embd         * inp_embd = nullptr;
+    const llm_graph_input_pos          * inp_pos  = nullptr;
+    const llm_graph_input_attn_kv      * inp_kv   = nullptr;
+    const llm_graph_input_attn_kv_iswa * inp_iswa = nullptr;
+
+    for (const auto & ptr : gf_res_prev->inputs) {
+        if (!ptr) continue;
+        if (auto * e = dynamic_cast<const llm_graph_input_embd *>(ptr.get())) {
+            inp_embd = e;
+        } else if (auto * p = dynamic_cast<const llm_graph_input_pos *>(ptr.get())) {
+            inp_pos = p;
+        } else if (auto * k = dynamic_cast<const llm_graph_input_attn_kv *>(ptr.get())) {
+            inp_kv = k;
+        } else if (auto * ks = dynamic_cast<const llm_graph_input_attn_kv_iswa *>(ptr.get())) {
+            inp_iswa = ks;
+        } else if (auto * h = dynamic_cast<const llm_graph_input_mem_hybrid *>(ptr.get())) {
+            inp_kv = h->get_attn();
+        } else if (auto * hs = dynamic_cast<const llm_graph_input_mem_hybrid_iswa *>(ptr.get())) {
+            inp_iswa = hs->get_attn();
+        }
+    }
+
+    if (!inp_embd || !inp_embd->tokens || !inp_pos || !inp_pos->pos ||
+        (inp_pos->n_pos_per_embd != 1 && inp_pos->n_pos_per_embd != 4)) {
+        return false;
+    }
+
+    auto fill_replicated = [&](ggml_tensor * orig, auto * dst_arr, bool required) -> bool {
+        if (!orig) {
+            return !required;
+        }
+        ggml_tensor * mt = ggml_backend_sched_get_tensor_copy(sched.get(), orig, meta_be);
+        if (!mt) mt = orig;
+        ggml_backend_meta_tensor_shard sh[GGML_BACKEND_META_MAX_DEVICES];
+        const int32_t cnt = ggml_backend_meta_get_tensor_all_devs(meta_be, mt, sh, GGML_BACKEND_META_MAX_DEVICES);
+        if (cnt != n_devs) {
+            return !required;
+        }
+        for (int32_t r = 0; r < n_devs; ++r) {
+            if (!sh[r].data) return !required;
+            dst_arr[r] = reinterpret_cast<std::decay_t<decltype(dst_arr[r])>>(sh[r].data);
+        }
+        return true;
+    };
+
+    if (!fill_replicated(inp_embd->tokens,   out->dev_tokens,   true) ||
+        !fill_replicated(inp_pos->pos,       out->dev_pos,      true) ||
+        !fill_replicated(inp_embd->tokens_2, out->dev_tokens2,  false) ||
+        !fill_replicated(inp_embd->tokens_m, out->dev_tokens_m, false) ||
+        !fill_replicated(inp_embd->tokens_4, out->dev_tokens4,  false) ||
+        !fill_replicated(inp_embd->weights_1,out->dev_w1,       false) ||
+        !fill_replicated(inp_embd->weights_2,out->dev_w2,       false) ||
+        !fill_replicated(inp_embd->weights_m,out->dev_wm,       false) ||
+        !fill_replicated(inp_embd->weights_4,out->dev_w4,       false)) {
+        return false;
+    }
+
+    if (inp_kv) {
+        if (!inp_kv->self_k_idxs || !inp_kv->self_kq_mask ||
+            (inp_kv->self_v_idxs && inp_kv->self_v_idxs->ne[0] != inp_embd->tokens->ne[0])) {
+            return false;
+        }
+        if (!fill_replicated(inp_kv->self_k_idxs, out->dev_k_idxs, true) ||
+            !fill_replicated(inp_kv->self_kq_mask, out->dev_kq_mask, true)) {
+            return false;
+        }
+        fill_replicated(inp_kv->self_v_idxs, out->dev_v_idxs, false);
+        out->kq_mask_is_f16 = (inp_kv->self_kq_mask->type == GGML_TYPE_F16) ? 1 : 0;
+        out->n_kv = inp_kv->self_kq_mask->ne[0];
+    } else if (inp_iswa) {
+        if (inp_iswa->self_k_idxs) {
+            if (inp_iswa->self_v_idxs && inp_iswa->self_v_idxs->ne[0] != inp_embd->tokens->ne[0]) return false;
+            if (!fill_replicated(inp_iswa->self_k_idxs, out->dev_k_idxs, true) ||
+                !fill_replicated(inp_iswa->self_kq_mask, out->dev_kq_mask, true)) {
+                return false;
+            }
+            fill_replicated(inp_iswa->self_v_idxs, out->dev_v_idxs, false);
+            out->kq_mask_is_f16 = (inp_iswa->self_kq_mask->type == GGML_TYPE_F16) ? 1 : 0;
+            out->n_kv = inp_iswa->self_kq_mask->ne[0];
+        }
+        if (inp_iswa->self_k_idxs_swa) {
+            if (inp_iswa->self_v_idxs_swa && inp_iswa->self_v_idxs_swa->ne[0] != inp_embd->tokens->ne[0]) return false;
+            if (!fill_replicated(inp_iswa->self_k_idxs_swa, out->dev_k_idxs_swa, true) ||
+                !fill_replicated(inp_iswa->self_kq_mask_swa, out->dev_kq_mask_swa, true)) {
+                return false;
+            }
+            fill_replicated(inp_iswa->self_v_idxs_swa, out->dev_v_idxs_swa, false);
+            out->kq_mask_swa_is_f16 = (inp_iswa->self_kq_mask_swa->type == GGML_TYPE_F16) ? 1 : 0;
+            out->n_kv_swa = inp_iswa->self_kq_mask_swa->ne[0];
+            out->n_swa    = (int32_t) model.hparams.n_swa;
+            out->swa_type = (int32_t) model.hparams.swa_type;
+        }
+    }
+
+    // Resolve output logits shards across Meta devices
+    ggml_backend_meta_tensor_shard lsh[GGML_BACKEND_META_MAX_DEVICES];
+    const int32_t nl = ggml_backend_meta_get_tensor_shards(meta_be, t_logits, lsh, GGML_BACKEND_META_MAX_DEVICES);
+    if (nl <= 0 || nl > n_devs) {
+        return false;
+    }
+
+    // Capture full multi-GPU forward graphs using the scheduler's split cgraph (already has Meta leaf copies)
+    ggml_cgraph * split_gf = ggml_backend_sched_get_split_graph(sched.get(), 0);
+    if (!split_gf) {
+        return false;
+    }
+    void *  cap_graphs[4]  = {};
+    void *  cap_streams[4] = {};
+    int32_t cap_devs[4]    = {-1, -1, -1, -1};
+    int32_t base_epoch     = 1;
+    const int32_t captured_n = ggml_backend_meta_capture_tp_graphs(
+        meta_be, split_gf, d_epoch_ptrs, cap_graphs, cap_streams, cap_devs, &base_epoch, n_devs);
+    if (captured_n != n_devs) {
+        if (getenv("DIFFUSION_DEBUG_GRAPH")) {
+            fprintf(stderr, "[graph-tp] fail: meta_capture_tp_graphs returned %d (expected %d)\n", captured_n, n_devs);
+        }
+        return false;
+    }
+
+    for (int32_t r = 0; r < n_devs; ++r) {
+        out->dev_ids[r]          = cap_devs[r];
+        out->dev_cuda_graphs[r]  = cap_graphs[r];
+        out->dev_cuda_streams[r] = cap_streams[r];
+        out->logits_vocab_off[r] = 0;
+        out->logits_vocab_cnt[r] = 0;
+        out->dev_logits[r]       = nullptr;
+    }
+
+    // Map each logits shard to its matching rank index in cap_devs[]
+    for (int32_t s = 0; s < nl; ++s) {
+        const int32_t s_dev = parse_cuda_dev_id_from_backend(lsh[s].backend);
+        int matched = -1;
+        for (int32_t r = 0; r < n_devs; ++r) {
+            if (cap_devs[r] == s_dev) { matched = r; break; }
+        }
+        if (matched < 0 || !lsh[s].data) {
+            // Destroy captured graphs cleanly on mismatch
+            ggml_backend_reg_t reg = find_cuda_reg();
+            if (reg) {
+                auto destroy_fn = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_destroy_graph");
+                if (destroy_fn) {
+                    for (int32_t r = 0; r < n_devs; ++r) destroy_fn(cap_graphs[r]);
+                }
+            }
+            return false;
+        }
+        out->dev_logits[matched]       = (float *) lsh[s].data;
+        out->logits_vocab_off[matched] = (int32_t) lsh[s].offset0;
+        out->logits_vocab_cnt[matched] = (int32_t) lsh[s].ne0;
+    }
+
+    out->n_devs           = n_devs;
+    out->owns_cuda_graphs = true;
+    out->tp_base_epoch    = base_epoch;
+    out->device_id        = out->dev_ids[0];
+    out->cuda_graph       = out->dev_cuda_graphs[0];
+    out->cuda_stream      = out->dev_cuda_streams[0];
+    out->d_tokens         = out->dev_tokens[0];
+    out->d_tokens2        = out->dev_tokens2[0];
+    out->d_tokens_m       = out->dev_tokens_m[0];
+    out->d_tokens4        = out->dev_tokens4[0];
+    out->d_w1             = out->dev_w1[0];
+    out->d_w2             = out->dev_w2[0];
+    out->d_wm             = out->dev_wm[0];
+    out->d_w4             = out->dev_w4[0];
+    out->d_pos            = out->dev_pos[0];
+    out->d_k_idxs         = out->dev_k_idxs[0];
+    out->d_v_idxs         = out->dev_v_idxs[0];
+    out->d_k_idxs_swa     = out->dev_k_idxs_swa[0];
+    out->d_v_idxs_swa     = out->dev_v_idxs_swa[0];
+    out->d_kq_mask        = out->dev_kq_mask[0];
+    out->d_kq_mask_swa    = out->dev_kq_mask_swa[0];
+    out->d_logits         = out->dev_logits[0];
+    out->n_tokens         = (int32_t) inp_embd->tokens->ne[0];
+    out->n_vocab          = (int32_t) t_logits->ne[0];
+    out->n_pos_per_embd   = (int32_t) inp_pos->n_pos_per_embd;
+    out->v_trans          = 0;
+    out->valid            = true;
+    return true;
+}
+
+bool llama_context::diffusion_kv_map(
+        llama_seq_id seq_id, int32_t pos0, int32_t count, const uint8_t * slot_valid_in,
+        int32_t * pos_to_cell_base_out, int32_t * cell_pos_base_out, uint8_t * cell_valid_base_out, int32_t n_kv_base_cap,
+        int32_t * pos_to_cell_swa_out,  int32_t * cell_pos_swa_out,  uint8_t * cell_valid_swa_out,  int32_t n_kv_swa_cap) {
+    llama_kv_cache * kv_base = nullptr;
+    llama_kv_cache * kv_swa  = nullptr;
+    get_kv_caches_from_memory(memory.get(), kv_base, kv_swa);
+    bool ok = true;
+    if (kv_base && n_kv_base_cap > 0) {
+        ok = ok && kv_base->map_diffusion_slots(seq_id, pos0, count, slot_valid_in, pos_to_cell_base_out, cell_pos_base_out, cell_valid_base_out, n_kv_base_cap);
+    }
+    if (kv_swa && n_kv_swa_cap > 0) {
+        ok = ok && kv_swa->map_diffusion_slots(seq_id, pos0, count, slot_valid_in, pos_to_cell_swa_out, cell_pos_swa_out, cell_valid_swa_out, n_kv_swa_cap);
+    }
+    return ok;
+}
+
+void llama_context::diffusion_kv_sync(
+        llama_seq_id seq_id, int32_t pos0, int32_t count,
+        const int32_t * pos_to_cell_base, const uint8_t * cell_valid_base,
+        const int32_t * pos_to_cell_swa,  const uint8_t * cell_valid_swa) {
+    llama_kv_cache * kv_base = nullptr;
+    llama_kv_cache * kv_swa  = nullptr;
+    get_kv_caches_from_memory(memory.get(), kv_base, kv_swa);
+    if (kv_base && pos_to_cell_base && cell_valid_base) {
+        kv_base->commit_diffusion_slots(seq_id, pos0, count, pos_to_cell_base, cell_valid_base);
+    }
+    if (kv_swa && pos_to_cell_swa && cell_valid_swa) {
+        kv_swa->commit_diffusion_slots(seq_id, pos0, count, pos_to_cell_swa, cell_valid_swa);
+    }
+}
+
+bool llama_context::diffusion_deltalog_sync_to_device(int32_t device_id, void * cuda_stream) {
+    ggml_backend_reg_t reg = find_cuda_reg();
+    if (!reg) return false;
+    using fn_t = bool (*)(int32_t, void *);
+    auto fn = (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_sync_host_to_device");
+    return fn ? fn(device_id, cuda_stream) : false;
+}
+
+bool llama_context::diffusion_deltalog_sync_from_device(int32_t device_id, void * cuda_stream) {
+    ggml_backend_reg_t reg = find_cuda_reg();
+    if (!reg) return false;
+    using fn_t = bool (*)(int32_t, void *);
+    auto fn = (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_sync_device_to_host");
+    return fn ? fn(device_id, cuda_stream) : false;
+}
+
+bool llama_context::diffusion_deltalog_emit_graph_step(int32_t device_id, const int32_t * d_block_starts, int32_t n_blocks, int32_t block_len, void * cuda_stream) {
+    ggml_backend_reg_t reg = find_cuda_reg();
+    if (!reg) return false;
+    using fn_t = bool (*)(int32_t, const int32_t *, int32_t, int32_t, void *);
+    auto fn = (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_emit_graph_step");
+    return fn ? fn(device_id, d_block_starts, n_blocks, block_len, cuda_stream) : false;
+}
+
+void llama_context::diffusion_deltalog_emit_graph_invalidate(int32_t device_id, const int32_t * d_min_dirty_pos, void * cuda_stream) {
+    ggml_backend_reg_t reg = find_cuda_reg();
+    if (!reg) return;
+    using fn_t = void (*)(int32_t, const int32_t *, void *);
+    auto fn = (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_emit_graph_invalidate");
+    if (fn) fn(device_id, d_min_dirty_pos, cuda_stream);
+}
+
+bool llama_diffusion_graph_inspect(llama_context * ctx, llama_diffusion_graph_io * out) {
+    return ctx ? ctx->diffusion_graph_inspect(out) : false;
+}
+bool llama_diffusion_graph_inspect_tp(llama_context * ctx, const int32_t * const * d_epoch_ptrs, int32_t n_devs, llama_diffusion_graph_io * out) {
+    return ctx ? ctx->diffusion_graph_inspect_tp(d_epoch_ptrs, n_devs, out) : false;
+}
+bool llama_diffusion_kv_map(
+        llama_context * ctx, llama_seq_id seq_id, int32_t pos0, int32_t count, const uint8_t * slot_valid_in,
+        int32_t * pos_to_cell_base_out, int32_t * cell_pos_base_out, uint8_t * cell_valid_base_out, int32_t n_kv_base_cap,
+        int32_t * pos_to_cell_swa_out,  int32_t * cell_pos_swa_out,  uint8_t * cell_valid_swa_out,  int32_t n_kv_swa_cap) {
+    return ctx ? ctx->diffusion_kv_map(seq_id, pos0, count, slot_valid_in, pos_to_cell_base_out, cell_pos_base_out, cell_valid_base_out, n_kv_base_cap, pos_to_cell_swa_out, cell_pos_swa_out, cell_valid_swa_out, n_kv_swa_cap) : false;
+}
+void llama_diffusion_kv_sync(
+        llama_context * ctx, llama_seq_id seq_id, int32_t pos0, int32_t count,
+        const int32_t * pos_to_cell_base, const uint8_t * cell_valid_base,
+        const int32_t * pos_to_cell_swa,  const uint8_t * cell_valid_swa) {
+    if (ctx) ctx->diffusion_kv_sync(seq_id, pos0, count, pos_to_cell_base, cell_valid_base, pos_to_cell_swa, cell_valid_swa);
+}
+bool llama_diffusion_deltalog_sync_to_device(llama_context * ctx, int32_t device_id, void * cuda_stream) {
+    return ctx ? ctx->diffusion_deltalog_sync_to_device(device_id, cuda_stream) : false;
+}
+bool llama_diffusion_deltalog_sync_from_device(llama_context * ctx, int32_t device_id, void * cuda_stream) {
+    return ctx ? ctx->diffusion_deltalog_sync_from_device(device_id, cuda_stream) : false;
+}
+bool llama_diffusion_deltalog_emit_graph_step(llama_context * ctx, int32_t device_id, const int32_t * d_block_starts, int32_t n_blocks, int32_t block_len, void * cuda_stream) {
+    return ctx ? ctx->diffusion_deltalog_emit_graph_step(device_id, d_block_starts, n_blocks, block_len, cuda_stream) : false;
+}
+void llama_diffusion_deltalog_emit_graph_invalidate(llama_context * ctx, int32_t device_id, const int32_t * d_min_dirty_pos, void * cuda_stream) {
+    if (ctx) ctx->diffusion_deltalog_emit_graph_invalidate(device_id, d_min_dirty_pos, cuda_stream);
 }
 
 bool llama_deltalog_configure(llama_context * ctx, int32_t max_canvas_len, int32_t n_checkpoints) {

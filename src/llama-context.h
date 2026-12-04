@@ -101,6 +101,20 @@ struct llama_context {
     void deltalog_end_blocks();
     void deltalog_invalidate_from(int32_t canvas_pos);
     void kv_set_min_n_kv(uint32_t min_n_kv);
+    bool diffusion_graph_inspect(llama_diffusion_graph_io * out);
+    bool diffusion_graph_inspect_tp(const int32_t * const * d_epoch_ptrs, int32_t n_devs, llama_diffusion_graph_io * out);
+    bool diffusion_kv_map(
+        llama_seq_id seq_id, int32_t pos0, int32_t count, const uint8_t * slot_valid_in,
+        int32_t * pos_to_cell_base_out, int32_t * cell_pos_base_out, uint8_t * cell_valid_base_out, int32_t n_kv_base_cap,
+        int32_t * pos_to_cell_swa_out,  int32_t * cell_pos_swa_out,  uint8_t * cell_valid_swa_out,  int32_t n_kv_swa_cap);
+    void diffusion_kv_sync(
+        llama_seq_id seq_id, int32_t pos0, int32_t count,
+        const int32_t * pos_to_cell_base, const uint8_t * cell_valid_base,
+        const int32_t * pos_to_cell_swa,  const uint8_t * cell_valid_swa);
+    bool diffusion_deltalog_sync_to_device(int32_t device_id, void * cuda_stream);
+    bool diffusion_deltalog_sync_from_device(int32_t device_id, void * cuda_stream);
+    bool diffusion_deltalog_emit_graph_step(int32_t device_id, const int32_t * d_block_starts, int32_t n_blocks, int32_t block_len, void * cuda_stream);
+    void diffusion_deltalog_emit_graph_invalidate(int32_t device_id, const int32_t * d_min_dirty_pos, void * cuda_stream);
     int32_t repack_marlin_weights(double * out_ms);
 
     float * get_embeddings();

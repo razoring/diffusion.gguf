@@ -3,9 +3,11 @@
 #include "llama.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <thread>
 
 #if defined(_WIN32)
@@ -24,9 +26,27 @@ namespace diffusion {
 namespace os {
 
 // Defined in system_tuner_cuda.cu when CUDA enabled
-void query_cuda_specs(SystemProfile& profile);
+void query_cuda_specs(SystemProfile& profile, bool force_reprobe);
 
-SystemProfile detect_system_profile() {
+std::string get_hw_probe_cache_path() {
+#if defined(_WIN32)
+    const char* local_app = std::getenv("LOCALAPPDATA");
+    std::filesystem::path base = local_app ? std::filesystem::path(local_app) : std::filesystem::temp_directory_path();
+    return (base / "diffusion.gguf" / "hw_probe_cache.json").string();
+#else
+    const char* xdg = std::getenv("XDG_CACHE_HOME");
+    std::filesystem::path base;
+    if (xdg && xdg[0] != '\0') {
+        base = xdg;
+    } else {
+        const char* home = std::getenv("HOME");
+        base = home ? (std::filesystem::path(home) / ".cache") : std::filesystem::temp_directory_path();
+    }
+    return (base / "diffusion.gguf" / "hw_probe_cache.json").string();
+#endif
+}
+
+SystemProfile detect_system_profile(bool force_reprobe) {
     SystemProfile p;
 
 #if defined(_WIN32)
@@ -58,133 +78,286 @@ SystemProfile detect_system_profile() {
 #endif
 
     unsigned int hw = std::thread::hardware_concurrency();
-    p.cpu_threads = (hw > 0) ? hw : 4;
+    p.cpu_threads = (hw > 0) ? static_cast<int>(hw) : 4;
 
-    query_cuda_specs(p);
+    query_cuda_specs(p, force_reprobe);
 
     return p;
 }
+
+namespace {
 
 static bool str_ends_with(const std::string& str, const std::string& suffix) {
     if (str.length() < suffix.length()) return false;
     return str.compare(str.length() - suffix.length(), suffix.length(), suffix) == 0;
 }
 
-void auto_tune_system(
+static size_t align_pow2_clamp(double val, size_t lo, size_t hi) {
+    if (val <= static_cast<double>(lo)) return lo;
+    if (val >= static_cast<double>(hi)) return hi;
+    size_t p = 1;
+    while (p * 2 <= static_cast<size_t>(val) && p < hi) {
+        p *= 2;
+    }
+    return std::clamp(p, lo, hi);
+}
+
+static void normalize_profile_gpus(const SystemProfile& in, std::vector<GpuDeviceSpec>& out) {
+    if (!in.gpus.empty()) {
+        out = in.gpus;
+        return;
+    }
+    // Backfill specs when a caller/test provides only legacy VRAM vectors
+    int count = std::max(in.gpu_count, static_cast<int>(in.gpu_total_vram_bytes.size()));
+    for (int i = 0; i < count; ++i) {
+        GpuDeviceSpec g{};
+        g.device_index = i;
+        g.vendor = GpuVendor::NVIDIA;
+        g.name = in.primary_gpu_name.empty() ? "Generic GPU" : in.primary_gpu_name;
+        g.cc_major = 8;
+        g.cc_minor = 0;
+        g.sm_count = 32;
+        g.core_clock_khz = 1700000;
+        g.peak_vram_bw_gbps = 400.0;
+        g.peak_fp16_tflops = 55.0;
+        g.h2d_bw_gbps = 12.0;
+        g.d2h_bw_gbps = 12.0;
+        g.host_latency_us = 10.0;
+        g.is_wddm = (in.os_name == "Windows");
+        g.is_display_gpu = (g.is_wddm && i == 0);
+        if (i < static_cast<int>(in.gpu_total_vram_bytes.size())) {
+            g.total_vram_bytes = in.gpu_total_vram_bytes[i];
+        } else if (count > 0) {
+            g.total_vram_bytes = in.total_vram_bytes / count;
+        }
+        if (i < static_cast<int>(in.gpu_free_vram_bytes.size())) {
+            g.free_vram_bytes = in.gpu_free_vram_bytes[i];
+        } else if (count > 0) {
+            g.free_vram_bytes = in.free_vram_bytes / count;
+        }
+        if (g.free_vram_bytes == 0) g.free_vram_bytes = g.total_vram_bytes;
+        out.push_back(std::move(g));
+    }
+}
+
+struct ModelMeta {
+    size_t   model_bytes = 0;
+    int      n_layer_all = 0;
+    int      n_head_kv = 0;
+    int      key_length = 0;
+    int      full_attention_interval = 1;
+    uint32_t train_ctx_len = 0;
+    uint32_t embd = 0;
+    uint32_t n_vocab = 0;
+    uint32_t n_head = 0;
+    uint32_t ssm_state_size = 0;
+    uint32_t ssm_time_step_rank = 0;
+    std::string model_arch;
+};
+
+static ModelMeta inspect_model_meta(const std::string& path) {
+    ModelMeta m;
+    if (path.empty()) return m;
+    try {
+        if (!std::filesystem::exists(path)) return m;
+        m.model_bytes = std::filesystem::file_size(path);
+        struct gguf_init_params p = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+        struct gguf_context* gctx = gguf_init_from_file(path.c_str(), p);
+        if (!gctx) return m;
+
+        int64_t n_kv = gguf_get_n_kv(gctx);
+        for (int64_t i = 0; i < n_kv; ++i) {
+            const char* k = gguf_get_key(gctx, i);
+            if (!k) continue;
+            std::string key(k);
+
+            if (key == "general.architecture") {
+                const char* arch_val = gguf_get_val_str(gctx, i);
+                if (arch_val) m.model_arch = arch_val;
+            } else if (str_ends_with(key, ".block_count") && m.n_layer_all == 0) {
+                m.n_layer_all = static_cast<int>(gguf_get_val_u32(gctx, i));
+            } else if (str_ends_with(key, ".attention.head_count_kv") && m.n_head_kv == 0) {
+                m.n_head_kv = static_cast<int>(gguf_get_val_u32(gctx, i));
+            } else if (str_ends_with(key, ".attention.key_length") && m.key_length == 0) {
+                m.key_length = static_cast<int>(gguf_get_val_u32(gctx, i));
+            } else if (str_ends_with(key, ".full_attention_interval")) {
+                m.full_attention_interval = static_cast<int>(gguf_get_val_u32(gctx, i));
+            } else if (str_ends_with(key, ".context_length")) {
+                m.train_ctx_len = gguf_get_val_u32(gctx, i);
+            } else if (str_ends_with(key, ".embedding_length") && m.embd == 0) {
+                m.embd = gguf_get_val_u32(gctx, i);
+            } else if (str_ends_with(key, ".attention.head_count") && m.n_head == 0) {
+                m.n_head = gguf_get_val_u32(gctx, i);
+            } else if (str_ends_with(key, ".ssm.state_size") && m.ssm_state_size == 0) {
+                m.ssm_state_size = gguf_get_val_u32(gctx, i);
+            } else if (str_ends_with(key, ".ssm.time_step_rank") && m.ssm_time_step_rank == 0) {
+                m.ssm_time_step_rank = gguf_get_val_u32(gctx, i);
+            } else if (key == "tokenizer.ggml.tokens") {
+                m.n_vocab = static_cast<uint32_t>(gguf_get_arr_n(gctx, i));
+            }
+        }
+        gguf_free(gctx);
+    } catch (...) {}
+    return m;
+}
+
+} // namespace
+
+void auto_tune_system_with_profile(
+    const SystemProfile& sys,
     BackendConfig& backend,
     GenParams& params,
     const ExplicitFlags& flags,
-    bool verbose
+    bool verbose,
+    const ModelMetaHint* model_hint
 ) {
-    SystemProfile sys = detect_system_profile();
-
-    size_t model_bytes = 0;
-    int n_layer_all = 0;
-    int n_head_kv = 0;
-    int key_length = 0;
-    int full_attention_interval = 1;
-    uint32_t train_ctx_len = 0;
-    std::string model_arch;
-
-    if (!backend.model_path.empty()) {
-        try {
-            if (std::filesystem::exists(backend.model_path)) {
-                model_bytes = std::filesystem::file_size(backend.model_path);
-
-                // Quick metadata inspection via GGUF header
-                struct gguf_init_params p = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
-                struct gguf_context* gctx = gguf_init_from_file(backend.model_path.c_str(), p);
-                if (gctx) {
-                    int64_t n_kv = gguf_get_n_kv(gctx);
-                    uint32_t embd = 0;
-                    uint32_t n_head = 0;
-
-                    for (int64_t i = 0; i < n_kv; ++i) {
-                        const char* k = gguf_get_key(gctx, i);
-                        if (!k) continue;
-                        std::string key(k);
-
-                        if (key == "general.architecture") {
-                            const char* arch_val = gguf_get_val_str(gctx, i);
-                            if (arch_val) model_arch = arch_val;
-                        } else if (str_ends_with(key, ".block_count") && n_layer_all == 0) {
-                            n_layer_all = static_cast<int>(gguf_get_val_u32(gctx, i));
-                        } else if (str_ends_with(key, ".attention.head_count_kv") && n_head_kv == 0) {
-                            n_head_kv = static_cast<int>(gguf_get_val_u32(gctx, i));
-                        } else if (str_ends_with(key, ".attention.key_length") && key_length == 0) {
-                            key_length = static_cast<int>(gguf_get_val_u32(gctx, i));
-                        } else if (str_ends_with(key, ".full_attention_interval")) {
-                            full_attention_interval = static_cast<int>(gguf_get_val_u32(gctx, i));
-                        } else if (str_ends_with(key, ".context_length")) {
-                            train_ctx_len = gguf_get_val_u32(gctx, i);
-                        } else if (str_ends_with(key, ".embedding_length") && embd == 0) {
-                            embd = gguf_get_val_u32(gctx, i);
-                        } else if (str_ends_with(key, ".attention.head_count") && n_head == 0) {
-                            n_head = gguf_get_val_u32(gctx, i);
-                        }
-                    }
-
-                    if (key_length == 0 && embd > 0 && n_head > 0) {
-                        key_length = static_cast<int>(embd / n_head);
-                    }
-                    gguf_free(gctx);
-                }
-            }
-        } catch (...) {}
+    ModelMeta meta;
+    if (model_hint) {
+        meta.model_bytes             = model_hint->model_bytes;
+        meta.n_layer_all             = model_hint->n_layer_all;
+        meta.n_head_kv               = model_hint->n_head_kv;
+        meta.key_length              = model_hint->key_length;
+        meta.full_attention_interval = model_hint->full_attention_interval;
+        meta.train_ctx_len           = model_hint->train_ctx_len;
+        meta.embd                    = model_hint->embd;
+        meta.n_vocab                 = model_hint->n_vocab;
+        meta.ssm_state_size          = model_hint->ssm_state_size;
+        meta.ssm_time_step_rank      = model_hint->ssm_time_step_rank;
+        meta.model_arch              = model_hint->model_arch;
+    } else {
+        meta = inspect_model_meta(backend.model_path);
     }
 
-    // Fallbacks if metadata reading was not possible
-    if (n_layer_all <= 0) {
-        n_layer_all = std::clamp(static_cast<int>(model_bytes / (240ULL * 1024 * 1024)), 24, 80);
+    if (meta.key_length == 0 && meta.embd > 0 && meta.n_head > 0) {
+        meta.key_length = static_cast<int>(meta.embd / meta.n_head);
     }
-    if (n_head_kv <= 0) n_head_kv = 8;
-    if (key_length <= 0) key_length = 128;
-    if (full_attention_interval <= 0) full_attention_interval = 1;
+    if (meta.n_layer_all <= 0) {
+        meta.n_layer_all = std::clamp(static_cast<int>(meta.model_bytes / (240ULL * 1024 * 1024)), 24, 80);
+    }
+    if (meta.n_head_kv <= 0) meta.n_head_kv = 8;
+    if (meta.key_length <= 0) meta.key_length = 128;
+    if (meta.full_attention_interval <= 0) meta.full_attention_interval = 1;
+    if (meta.embd == 0) meta.embd = 4096;
+    if (meta.n_vocab == 0) meta.n_vocab = 151936;
 
-    int num_attn_layers = (full_attention_interval > 0) ? std::max(1, n_layer_all / full_attention_interval) : n_layer_all;
-    int seq_count = std::max(1, backend.n_seq_max);
-    size_t kv_elems_per_token = static_cast<size_t>(num_attn_layers) * 2ULL * n_head_kv * key_length * static_cast<size_t>(seq_count);
+    const int num_attn_layers = (meta.full_attention_interval > 0)
+        ? std::max(1, meta.n_layer_all / meta.full_attention_interval)
+        : meta.n_layer_all;
+    const int recurrent_layers = std::max(0, meta.n_layer_all - num_attn_layers);
+    const int seq_count = std::max(1, backend.n_seq_max);
+    const size_t kv_elems_per_token =
+        static_cast<size_t>(num_attn_layers) * 2ULL * meta.n_head_kv * meta.key_length * static_cast<size_t>(seq_count);
 
-    // 1. Generation defaults: wave diffusion steps
+    // 1. Gather hardware specs per GPU
+    std::vector<GpuDeviceSpec> gpus;
+    normalize_profile_gpus(sys, gpus);
+    const int gpu_count = static_cast<int>(gpus.size());
+
+    double min_vram_bw_gbps = 1e9;
+    double min_fp16_tflops = 1e9;
+    int    min_sm_count = 1024;
+    double max_host_latency_us = 10.0;
+    bool   any_wddm = false;
+
+    std::vector<size_t> gpu_headroom(gpu_count, 0);
+    std::vector<size_t> gpu_usable(gpu_count, 0);
+    size_t usable_vram = 0;
+
+    for (int g = 0; g < gpu_count; ++g) {
+        const auto& dev = gpus[g];
+        const size_t total_b = dev.total_vram_bytes > 0 ? dev.total_vram_bytes : dev.free_vram_bytes;
+        const size_t free_b  = dev.free_vram_bytes > 0 ? dev.free_vram_bytes : total_b;
+
+        const size_t base_reserve = dev.is_display_gpu
+            ? (dev.is_wddm ? (384ULL << 20) : (192ULL << 20))
+            : (128ULL << 20);
+        const size_t frac_reserve = static_cast<size_t>(static_cast<double>(total_b) * (dev.is_display_gpu ? 0.06 : 0.03));
+        gpu_headroom[g] = std::clamp(base_reserve + frac_reserve, size_t(256ULL << 20), size_t(2048ULL << 20));
+        gpu_usable[g] = (free_b > gpu_headroom[g]) ? (free_b - gpu_headroom[g]) : (free_b / 2);
+        usable_vram += gpu_usable[g];
+
+        min_vram_bw_gbps = std::min(min_vram_bw_gbps, std::max(40.0, dev.effective_vram_bw_gbps()));
+        min_fp16_tflops  = std::min(min_fp16_tflops,  std::max(4.0,  dev.peak_fp16_tflops));
+        if (dev.sm_count > 0) min_sm_count = std::min(min_sm_count, dev.sm_count);
+        if (dev.host_latency_us > 0.0) max_host_latency_us = std::max(max_host_latency_us, dev.host_latency_us);
+        if (dev.is_wddm) any_wddm = true;
+    }
+    if (gpu_count == 0) {
+        min_vram_bw_gbps = 50.0;
+        min_fp16_tflops = 1.0;
+        min_sm_count = 0;
+    }
+
+    double min_peer_bw_gbps = 12.0;
+    double max_peer_latency_us = max_host_latency_us * 2.0;
+    bool all_peers_nvlink = (gpu_count >= 2 && !sys.peer_links.empty());
+    bool all_peers_p2p = (gpu_count >= 2 && !sys.peer_links.empty());
+    if (!sys.peer_links.empty()) {
+        min_peer_bw_gbps = 1e9;
+        max_peer_latency_us = 0.0;
+        for (const auto& lk : sys.peer_links) {
+            min_peer_bw_gbps = std::min(min_peer_bw_gbps, std::max(1.0, lk.bw_gbps));
+            max_peer_latency_us = std::max(max_peer_latency_us, std::max(0.5, lk.latency_us));
+            if (!lk.is_nvlink) all_peers_nvlink = false;
+            if (!lk.p2p_access) all_peers_p2p = false;
+        }
+    } else if (gpu_count >= 2) {
+        double min_host_bw = 1e9;
+        for (const auto& dev : gpus) {
+            if (dev.h2d_bw_gbps > 0.0) min_host_bw = std::min(min_host_bw, dev.h2d_bw_gbps);
+            if (dev.d2h_bw_gbps > 0.0) min_host_bw = std::min(min_host_bw, dev.d2h_bw_gbps);
+        }
+        if (min_host_bw < 1e8) min_peer_bw_gbps = min_host_bw * 0.85;
+        all_peers_nvlink = false;
+        all_peers_p2p = false;
+    }
+
+    // 2. Generation defaults (sparse wave width & steps from ridge point)
     if (!flags.diffusion_steps) {
         params.diffusion_steps = 3;
     }
-
-    // 2. Usable VRAM Budget Calculation
-    size_t avail_vram = (sys.free_vram_bytes > 0) ? sys.free_vram_bytes : sys.total_vram_bytes;
-    size_t headroom = (1024ULL * 1024 * 1024); // 1 GB reserve for CUDA context and display compositor
-    size_t usable_vram = (avail_vram > headroom) ? (avail_vram - headroom) : (avail_vram / 2);
+    const double ridge_flops_per_byte = (min_fp16_tflops * 1000.0) / std::max(50.0, min_vram_bw_gbps);
+    if (!flags.block_size && !flags.sparse_blocks && gpu_count > 0) {
+        // 4-bit weights perform 4*W FLOPs per byte loaded: if ridge > 240, W=8 sits inside BW regime
+        params.block_size = 4;
+        params.sparse_blocks = (ridge_flops_per_byte >= 240.0) ? 2 : 1;
+    }
 
     // 3. Context Size Tuning
     if (!flags.n_ctx) {
-        if (train_ctx_len > 0 && train_ctx_len < 4096) {
-            backend.n_ctx = train_ctx_len;
-        } else if (model_bytes >= 10ULL * 1024 * 1024 * 1024) {
-            backend.n_ctx = 4096;
-        } else if (usable_vram >= (16ULL * 1024 * 1024 * 1024)) {
+        if (meta.train_ctx_len > 0 && meta.train_ctx_len < 4096) {
+            backend.n_ctx = static_cast<int32_t>(meta.train_ctx_len);
+        } else if (usable_vram > meta.model_bytes + (8ULL << 30)) {
+            backend.n_ctx = 16384;
+        } else if (usable_vram > meta.model_bytes + (4ULL << 30)) {
             backend.n_ctx = 8192;
-        } else if (usable_vram >= (8ULL * 1024 * 1024 * 1024)) {
+        } else if (usable_vram > meta.model_bytes + (1536ULL << 20)) {
             backend.n_ctx = 4096;
         } else {
             backend.n_ctx = 2048;
         }
     }
 
-    int ctx = std::max(128, backend.n_ctx);
-    size_t kv_bytes_f16  = static_cast<size_t>(ctx * kv_elems_per_token * 2.0);
-    size_t kv_bytes_q8_0 = static_cast<size_t>(ctx * kv_elems_per_token * 1.0625);
-    size_t kv_bytes_q4_0 = static_cast<size_t>(ctx * kv_elems_per_token * 0.5625);
+    // 4. Analytical Scratch Footprint & Micro-batch Scaling
+    const uint32_t s_v = (meta.ssm_state_size > 0) ? meta.ssm_state_size : 128u;
+    const uint32_t h_v = (meta.ssm_time_step_rank > 0) ? meta.ssm_time_step_rank : 32u;
+    const size_t recurrent_state_bytes = (recurrent_layers > 0)
+        ? static_cast<size_t>(recurrent_layers) * h_v * s_v * s_v * sizeof(float) * 4ULL
+        : 0ULL;
+    const size_t logits_buf_bytes = static_cast<size_t>(meta.n_vocab) * 64ULL * sizeof(float);
 
-    size_t scratch_bytes = (512ULL * 1024 * 1024) + static_cast<size_t>(backend.n_ubatch) * 5120ULL * sizeof(float) * 4ULL;
+    const int ctx = std::max(128, backend.n_ctx);
+    const size_t kv_bytes_f16  = static_cast<size_t>(ctx * kv_elems_per_token * 2.0);
+    const size_t kv_bytes_q8_0 = static_cast<size_t>(ctx * kv_elems_per_token * 1.0625);
+    const size_t preliminary_scratch = recurrent_state_bytes + logits_buf_bytes + (256ULL << 20);
 
-    // 4. KV Cache Quantization Cascade
-    // If user did not explicitly set KV cache type, quantize automatically to fit requested context
+    // 5. KV Cache Quantization Cascade
     bool kv_auto_quantized = false;
     if (!flags.cache_type_k && !flags.cache_type_v) {
-        if (model_bytes + kv_bytes_f16 + scratch_bytes <= usable_vram) {
+        if (meta.model_bytes + kv_bytes_f16 + preliminary_scratch <= usable_vram) {
             backend.cache_type_k = "f16";
             backend.cache_type_v = "f16";
-        } else if (model_bytes + kv_bytes_q8_0 + scratch_bytes <= usable_vram) {
+        } else if (meta.model_bytes + kv_bytes_q8_0 + preliminary_scratch <= usable_vram) {
             backend.cache_type_k = "q8_0";
             backend.cache_type_v = "q8_0";
             backend.flash_attn = true;
@@ -202,31 +375,59 @@ void auto_tune_system(
     else if (backend.cache_type_k == "q4_0" || backend.cache_type_v == "q4_0" ||
              backend.cache_type_k == "q4_1" || backend.cache_type_v == "q4_1" ||
              backend.cache_type_k == "iq4_nl" || backend.cache_type_v == "iq4_nl") bpe = 0.5625;
-    size_t selected_kv_bytes = static_cast<size_t>(ctx * kv_elems_per_token * bpe);
+    const size_t selected_kv_bytes = static_cast<size_t>(ctx * kv_elems_per_token * bpe);
 
-    // 5. GPU Layer Allocation & Overflow Protection
-    size_t total_vram_needed = model_bytes + selected_kv_bytes + scratch_bytes;
+    // Scale n_ubatch and n_batch dynamically from free VRAM headroom & compute TFLOPS
+    const size_t vram_slack = (usable_vram > meta.model_bytes + selected_kv_bytes)
+        ? (usable_vram - meta.model_bytes - selected_kv_bytes)
+        : 0ULL;
+    const size_t slack_per_gpu = (gpu_count > 0) ? (vram_slack / static_cast<size_t>(gpu_count)) : 0ULL;
+
+    if (!flags.n_ubatch) {
+        if (gpu_count == 0) {
+            backend.n_ubatch = std::min(backend.n_ubatch, 512);
+        } else if (slack_per_gpu >= (6ULL << 30) && min_fp16_tflops >= 80.0) {
+            backend.n_ubatch = 512;
+        } else if (slack_per_gpu >= (3ULL << 30) && min_fp16_tflops >= 35.0) {
+            backend.n_ubatch = 256;
+        } else if (slack_per_gpu >= (1ULL << 30)) {
+            backend.n_ubatch = 128;
+        } else {
+            backend.n_ubatch = 64;
+        }
+    }
+    if (!flags.n_batch) {
+        backend.n_batch = std::clamp(backend.n_ubatch * 4, 256, std::min(2048, ctx));
+    }
+
+    const size_t compute_graph_bytes =
+        static_cast<size_t>(std::max(64, backend.n_ubatch)) * static_cast<size_t>(meta.embd) * sizeof(float) * 16ULL +
+        (192ULL << 20);
+    const size_t scratch_bytes = recurrent_state_bytes + logits_buf_bytes + compute_graph_bytes;
+
+    // 6. GPU Layer Allocation & Overflow Protection
+    const size_t total_vram_needed = meta.model_bytes + selected_kv_bytes + scratch_bytes;
     bool layers_clamped = false;
 
-    if (sys.gpu_count > 0 && sys.total_vram_bytes > 0) {
+    if (gpu_count > 0 && usable_vram > 0) {
         if (total_vram_needed <= usable_vram) {
             if (!flags.n_gpu_layers) {
-                backend.n_gpu_layers = 999; // 100% layer offload
+                backend.n_gpu_layers = 999;
             }
         } else {
-            // Overflows total GPU VRAM: calculate safe layer budget and offload remainder to System RAM
             size_t vram_for_weights = 0;
             if (usable_vram > (selected_kv_bytes + scratch_bytes)) {
                 vram_for_weights = usable_vram - (selected_kv_bytes + scratch_bytes);
             }
-            size_t bytes_per_layer = (n_layer_all > 0) ? (model_bytes / n_layer_all) : (240ULL * 1024 * 1024);
-            int safe_layers = static_cast<int>(vram_for_weights / bytes_per_layer);
-            safe_layers = std::clamp(safe_layers, 0, n_layer_all);
+            const size_t bytes_per_layer = (meta.n_layer_all > 0 && meta.model_bytes > 0)
+                ? (meta.model_bytes / static_cast<size_t>(meta.n_layer_all))
+                : (240ULL * 1024 * 1024);
+            int safe_layers = static_cast<int>(vram_for_weights / std::max<size_t>(1, bytes_per_layer));
+            safe_layers = std::clamp(safe_layers, 0, meta.n_layer_all);
 
             if (!flags.n_gpu_layers) {
                 backend.n_gpu_layers = safe_layers;
             } else if (backend.n_gpu_layers > safe_layers) {
-                // User passed explicit n_gpu_layers that exceeds physical hardware capacity
                 std::cerr << "[Auto-Tuning] WARNING: Explicit n_gpu_layers=" << backend.n_gpu_layers
                           << " with n_ctx=" << backend.n_ctx << " exceeds physical GPU VRAM. Auto-clamping to "
                           << safe_layers << " layers to prevent CUDA Out-Of-Memory crash.\n";
@@ -234,85 +435,96 @@ void auto_tune_system(
                 layers_clamped = true;
             }
         }
-
-        // Mitigate activation memory spikes and multi-GPU scheduler split inputs
-        if (!flags.n_ubatch) {
-            if (sys.gpu_count > 1 || model_bytes >= 10ULL * 1024 * 1024 * 1024 || n_layer_all >= 48) {
-                backend.n_ubatch = std::min(backend.n_ubatch, 128);
-            } else if (backend.n_ctx >= 32768) {
-                backend.n_ubatch = std::min(backend.n_ubatch, 256);
-            }
-        }
-        if (!flags.n_batch) {
-            if (sys.gpu_count > 1 || model_bytes >= 10ULL * 1024 * 1024 * 1024 || n_layer_all >= 48) {
-                backend.n_batch = std::min(backend.n_batch, 512);
-            } else if (backend.n_ctx >= 32768) {
-                backend.n_batch = std::min(backend.n_batch, 512);
-            }
-        }
     } else {
         backend.n_gpu_layers = 0;
     }
 
-    // 6. Flash Attention
+    // 7. Flash Attention
     if (!flags.flash_attn) {
-        if (sys.gpu_count > 0 && backend.n_gpu_layers > 0) {
-            backend.flash_attn = true;
-        } else {
-            backend.flash_attn = false;
-        }
+        backend.flash_attn = (gpu_count > 0 && backend.n_gpu_layers > 0);
     }
 
-    // 7. Multi-GPU Split Mode & Proportion Balancing
+    // 8. Analytical Multi-GPU Split Mode & General N-GPU Layer Balancing
+    double est_tp_ms = 0.0;
+    double est_layer_ms = 0.0;
+    bool tp_cost_evaluated = false;
+
     if (!flags.split_mode) {
-        if (sys.gpu_count > 1 && backend.n_gpu_layers > 0) {
+        if (gpu_count > 1 && backend.n_gpu_layers > 0) {
             bool can_tensor_split = (backend.n_gpu_layers >= 999) &&
-                                    !model_arch.empty() &&
-                                    llama_arch_name_supports_sm_tensor(model_arch.c_str());
-            if (can_tensor_split && sys.gpu_free_vram_bytes.size() >= static_cast<size_t>(sys.gpu_count)) {
-                size_t min_free = sys.gpu_free_vram_bytes[0];
-                size_t max_free = sys.gpu_free_vram_bytes[0];
-                for (int g = 1; g < sys.gpu_count; ++g) {
-                    min_free = std::min(min_free, sys.gpu_free_vram_bytes[g]);
-                    max_free = std::max(max_free, sys.gpu_free_vram_bytes[g]);
-                }
-                const double balance = (max_free > 0) ? (static_cast<double>(min_free) / static_cast<double>(max_free)) : 0.0;
-                const size_t tp_budget = static_cast<size_t>(0.92 * static_cast<double>(min_free) * sys.gpu_count);
-                if (balance < 0.80 || total_vram_needed > tp_budget) {
+                                    !meta.model_arch.empty() &&
+                                    llama_arch_name_supports_sm_tensor(meta.model_arch.c_str());
+
+            if (can_tensor_split) {
+                // Physical VRAM balance across GPUs: TP replicates norms/KV scalars and shards equal layers
+                size_t min_u = gpu_usable[0];
+                for (int g = 1; g < gpu_count; ++g) min_u = std::min(min_u, gpu_usable[g]);
+                const size_t tp_budget = static_cast<size_t>(0.92 * static_cast<double>(min_u) * gpu_count);
+                if (total_vram_needed > tp_budget) {
                     can_tensor_split = false;
                 }
             }
-            if (can_tensor_split) {
-                backend.split_mode = 3; // LLAMA_SPLIT_MODE_TENSOR (parallel aggregate VRAM BW)
-                backend.split_auto = true;
-            } else {
-                backend.split_mode = 1; // layer split across GPUs
-                backend.split_auto = true;
+
+            if (can_tensor_split && meta.model_bytes > 0) {
+                // Analytical PCIe/NVLink Bandwidth-vs-Compute Cost Model
+                tp_cost_evaluated = true;
+                const int w_sparse = std::max(1, params.block_size * params.sparse_blocks);
+                const size_t ar_bytes = static_cast<size_t>(w_sparse) * meta.embd * 2ULL; // BF16 wire
+                const double t_weight_1gpu_ms = ((static_cast<double>(meta.model_bytes) / 1e9) /
+                                                 std::max(40.0, min_vram_bw_gbps)) * 1000.0;
+                const double t_weight_tp_ms = t_weight_1gpu_ms / static_cast<double>(gpu_count);
+                const double t_ar_ms = (2.0 * meta.n_layer_all) *
+                    ((static_cast<double>(ar_bytes) / (std::max(1.0, min_peer_bw_gbps) * 1e6)) +
+                     (max_peer_latency_us * 1e-3));
+
+                est_layer_ms = t_weight_1gpu_ms;
+                est_tp_ms    = t_weight_tp_ms + t_ar_ms;
+                if (est_tp_ms >= 0.95 * est_layer_ms) {
+                    can_tensor_split = false;
+                }
             }
+
+            backend.split_mode = can_tensor_split ? 3 : 1;
+            backend.split_auto = true;
         } else {
             backend.split_mode = 0;
         }
     }
 
-    if (!flags.tensor_split && sys.gpu_count == 2 && backend.split_mode == 1) {
-        size_t g0 = (sys.gpu_free_vram_bytes.size() > 0 && sys.gpu_free_vram_bytes[0] > 0)
-            ? sys.gpu_free_vram_bytes[0] : 1;
-        size_t g1 = (sys.gpu_free_vram_bytes.size() > 1 && sys.gpu_free_vram_bytes[1] > 0)
-            ? sys.gpu_free_vram_bytes[1] : 1;
-        // Device 1 hosts output lm_head, recurrent snapshot buffers, and device logits reduction.
-        // Reserve 768 MB extra headroom on Device 1 when balancing layer split across dual GPUs.
-        size_t g1_usable = (g1 > 768ULL * 1024 * 1024) ? (g1 - 768ULL * 1024 * 1024) : (g1 / 2);
-        double ratio0 = static_cast<double>(g0) / (g0 + g1_usable) * 100.0;
-        double ratio1 = 100.0 - ratio0;
-        int r0 = static_cast<int>(std::round(ratio0));
-        int r1 = static_cast<int>(std::round(ratio1));
-        backend.tensor_split_str = std::to_string(r0) + "," + std::to_string(r1);
+    if (!flags.tensor_split && gpu_count >= 2 && backend.split_mode == 1) {
+        // Generalized N-GPU Layer Split proportional to usable VRAM after reserving exact output footprint on last GPU
+        const size_t lm_head_bytes = static_cast<size_t>(meta.n_vocab) * meta.embd / 2ULL; // Q4/Q8 average estimate
+        const size_t output_reserve = std::max<size_t>(256ULL << 20, lm_head_bytes + logits_buf_bytes + recurrent_state_bytes);
+
+        std::vector<double> eff_vram(gpu_count, 1.0);
+        double sum_eff = 0.0;
+        for (int g = 0; g < gpu_count; ++g) {
+            size_t cap = gpu_usable[g];
+            if (g == gpu_count - 1) {
+                const size_t max_deduct = static_cast<size_t>(static_cast<double>(cap) * 0.45);
+                const size_t deduct = std::min(output_reserve, max_deduct);
+                cap = (cap > deduct) ? (cap - deduct) : (cap / 2);
+            }
+            eff_vram[g] = static_cast<double>(std::max<size_t>(cap, 1));
+            sum_eff += eff_vram[g];
+        }
+        std::string split_s;
+        int pct_rem = 100;
+        for (int g = 0; g < gpu_count; ++g) {
+            int share = (g + 1 < gpu_count)
+                ? std::clamp(static_cast<int>(std::round((eff_vram[g] / sum_eff) * 100.0)), 1, pct_rem - (gpu_count - 1 - g))
+                : std::max(1, pct_rem);
+            pct_rem -= share;
+            if (g > 0) split_s += ",";
+            split_s += std::to_string(share);
+        }
+        backend.tensor_split_str = split_s;
     }
 
-    // 8. Threads & Internal Diffusion Engine Parameters
+    // 9. CPU Thread Scaling
     if (!flags.n_threads) {
         if (backend.n_gpu_layers >= 999) {
-            backend.n_threads = 4;
+            backend.n_threads = std::clamp(std::max(2, gpu_count * 2), 2, std::max(2, std::min(8, sys.cpu_threads / 2)));
         } else {
             backend.n_threads = std::max(1, sys.cpu_threads / 2);
         }
@@ -321,40 +533,99 @@ void auto_tune_system(
         backend.n_threads_batch = backend.n_threads;
     }
 
-    if (params.deltalog_checkpoints <= 0) {
-        if (sys.gpu_count > 0 && backend.n_gpu_layers > 0 && usable_vram > total_vram_needed) {
-            const size_t headroom_total = usable_vram - total_vram_needed;
-            const size_t headroom_per_gpu = headroom_total / static_cast<size_t>(std::max(1, sys.gpu_count));
-            if (headroom_per_gpu >= 4ULL * 1024 * 1024 * 1024) {
-                params.deltalog_checkpoints = 12;
-            } else if (headroom_per_gpu >= 2ULL * 1024 * 1024 * 1024) {
-                params.deltalog_checkpoints = 8;
-            } else if (headroom_per_gpu >= 1ULL * 1024 * 1024 * 1024) {
-                params.deltalog_checkpoints = 6;
-            } else {
-                params.deltalog_checkpoints = 4;
-            }
+    // 10. Hardware-Driven DeltaLog Budget & Checkpoints
+    const float deltalog_vram_frac = (gpu_count == 0 || any_wddm)
+        ? ((gpu_count > 0 && gpu_usable[0] < (2ULL << 30)) ? 0.50f : 0.60f)
+        : 0.72f;
+
+    if (!flags.deltalog_checkpoints && params.deltalog_checkpoints <= 0) {
+        if (gpu_count > 0 && backend.n_gpu_layers > 0 && usable_vram > total_vram_needed) {
+            const size_t headroom_per_gpu = (usable_vram - total_vram_needed) / static_cast<size_t>(gpu_count);
+            const size_t chk_bytes_per_gpu = (recurrent_layers > 0)
+                ? (static_cast<size_t>(recurrent_layers) * h_v * s_v * s_v * sizeof(uint16_t)) / static_cast<size_t>(gpu_count)
+                : (64ULL << 20);
+            const size_t dl_budget = static_cast<size_t>(static_cast<double>(headroom_per_gpu) * deltalog_vram_frac);
+            const int ideal_chk = (min_vram_bw_gbps >= 900.0) ? 6 : (min_vram_bw_gbps >= 500.0 ? 8 : 12);
+            const int max_fit_chk = (chk_bytes_per_gpu > 0)
+                ? static_cast<int>((dl_budget / 2) / chk_bytes_per_gpu)
+                : ideal_chk;
+            params.deltalog_checkpoints = std::clamp(std::min(ideal_chk, max_fit_chk), 2, 16);
         } else {
             params.deltalog_checkpoints = 2;
         }
     }
+
+    // 11. Populate ggml_cuda_tuning_config (pushes hardware telemetry into ggml-cuda)
+    ggml_cuda_tuning_config& ct = backend.cuda_tuning;
+    ct = ggml_cuda_tuning_config{};
+    ct.struct_size             = sizeof(ggml_cuda_tuning_config);
+    ct.deltalog_vram_fraction  = deltalog_vram_frac;
+    ct.ar_kernel_blocks        = (min_sm_count > 0) ? std::clamp(min_sm_count / 4, 4, 32) : 8;
+    ct.ar_copy_chunk_min_bytes = align_pow2_clamp(min_peer_bw_gbps * 50.0 * 1024.0,  256ULL << 10, 2ULL << 20);
+    ct.ar_copy_chunk_max_bytes = align_pow2_clamp(min_peer_bw_gbps * 200.0 * 1024.0, 1ULL << 20,   8ULL << 20);
+    if (ct.ar_copy_chunk_max_bytes < ct.ar_copy_chunk_min_bytes) {
+        ct.ar_copy_chunk_max_bytes = ct.ar_copy_chunk_min_bytes;
+    }
+    ct.ar_copy_threshold_bytes = align_pow2_clamp(min_peer_bw_gbps * 64.0 * 1024.0, 512ULL << 10, 4ULL << 20);
+    ct.ar_bf16_threshold_bytes = all_peers_nvlink ? 65536ULL : 1ULL;
+    ct.ar_prefer_p2p           = (all_peers_p2p && all_peers_nvlink) ? 1 : 0;
+
+    for (int g = 0; g < std::min(gpu_count, GGML_CUDA_MAX_DEVICES); ++g) {
+        if (gpus[g].cc() >= 800 && gpus[g].persisting_l2_max_bytes > 0) {
+            size_t cap = gpus[g].access_policy_max_window_bytes > 0
+                ? gpus[g].access_policy_max_window_bytes
+                : gpus[g].persisting_l2_max_bytes;
+            size_t tgt = std::clamp(gpus[g].persisting_l2_max_bytes / 2, size_t(1ULL << 20), size_t(48ULL << 20));
+            ct.l2_persist_target_bytes[g] = std::min(tgt, cap);
+        } else {
+            ct.l2_persist_target_bytes[g] = 0;
+        }
+    }
+
+    ct.enable_smem_spilling = 1;
+    if (!backend.cond_graph_loop) {
+        ct.enable_cond_graph_loop = 0;
+    } else if (backend.split_mode == 3 && gpu_count >= 2) {
+        ct.enable_cond_graph_loop = 2;
+    } else if (gpu_count >= 1 && backend.n_gpu_layers >= 999) {
+        ct.enable_cond_graph_loop = 1;
+    } else {
+        ct.enable_cond_graph_loop = 0;
+    }
+    ct.graph_burst_iters   = any_wddm ? 8 : 16;
+    ct.use_async_host_pool = 1;
 
     if (verbose) {
         std::cerr << "\n================================================================================\n"
                   << " [Auto-Tuning] Native Diffusion Engine Boot Diagnostics\n"
                   << "================================================================================\n"
                   << " OS: " << sys.os_name << " | CPU Threads: " << sys.cpu_threads
-                  << " | System RAM: " << (sys.total_ram_bytes / (1024 * 1024 * 1024)) << " GB\n";
-        if (sys.gpu_count > 0) {
-            std::cerr << " Detected GPU(s): " << sys.gpu_count << "x " << sys.primary_gpu_name
-                      << " (Total VRAM: " << (sys.total_vram_bytes / (1024 * 1024)) << " MB"
-                      << ", Free: " << (sys.free_vram_bytes / (1024 * 1024)) << " MB)\n";
+                  << " | System RAM: " << (sys.total_ram_bytes / (1024 * 1024 * 1024)) << " GB";
+        if (sys.cuda_driver_version > 0) {
+            std::cerr << " | CUDA Driver: " << (sys.cuda_driver_version / 1000) << "." << ((sys.cuda_driver_version % 1000) / 10);
+        }
+        std::cerr << "\n";
+        if (gpu_count > 0) {
+            std::cerr << " Detected GPU(s): " << gpu_count << "x " << (gpus[0].name.empty() ? sys.primary_gpu_name : gpus[0].name)
+                      << " (sm_" << gpus[0].cc_major << gpus[0].cc_minor
+                      << ", " << gpus[0].sm_count << " SMs"
+                      << ", Core " << (gpus[0].core_clock_khz / 1000) << " MHz"
+                      << ", VRAM BW " << std::fixed << std::setprecision(1) << gpus[0].effective_vram_bw_gbps() << " GB/s"
+                      << (gpus[0].h2d_bw_gbps > 0.0 ? (", H2D " + std::to_string(static_cast<int>(gpus[0].h2d_bw_gbps + 0.5)) + " GB/s") : "")
+                      << (gpus[0].bench_from_cache ? " [cached]" : "") << ")\n"
+                      << " VRAM Summary: Total " << (sys.total_vram_bytes / (1024 * 1024)) << " MB"
+                      << ", Free " << (sys.free_vram_bytes / (1024 * 1024)) << " MB\n";
+            if (!sys.peer_links.empty()) {
+                std::cerr << " Interconnect (0<->1): " << (sys.peer_links[0].is_nvlink ? "NVLink" : (sys.peer_links[0].p2p_access ? "PCIe P2P" : "PCIe Host-Bounce"))
+                          << " (" << std::fixed << std::setprecision(1) << sys.peer_links[0].bw_gbps << " GB/s, "
+                          << std::setprecision(1) << sys.peer_links[0].latency_us << " us lat)\n";
+            }
         } else {
             std::cerr << " GPU: None detected -> CPU execution mode\n";
         }
-        if (model_bytes > 0) {
-            std::cerr << " Model Weights: " << (model_bytes / (1024 * 1024)) << " MB"
-                      << " (" << n_layer_all << " layers, " << num_attn_layers << " attn layers)\n";
+        if (meta.model_bytes > 0) {
+            std::cerr << " Model Weights: " << (meta.model_bytes / (1024 * 1024)) << " MB"
+                      << " (" << meta.n_layer_all << " layers, " << num_attn_layers << " attn layers)\n";
         }
         std::cerr << " Context & KV Cache:\n"
                   << "  - n_ctx:        " << backend.n_ctx << (flags.n_ctx ? " [user]" : " [auto]") << "\n"
@@ -371,19 +642,36 @@ void auto_tune_system(
         if (!backend.tensor_split_str.empty()) {
             std::cerr << " (split: " << backend.tensor_split_str << ")";
         }
+        if (tp_cost_evaluated) {
+            std::cerr << " [est TP " << std::fixed << std::setprecision(2) << est_tp_ms
+                      << " ms vs Layer " << est_layer_ms << " ms]";
+        }
         std::cerr << "\n"
                   << "  - flash_attn:   " << (backend.flash_attn ? "on" : "off") << (flags.flash_attn ? " [user]" : " [auto]") << "\n"
-                  << "  - n_batch:      " << backend.n_batch << (flags.n_batch ? " [user]" : " [auto]") << "\n"
-                  << "  - n_ubatch:     " << backend.n_ubatch << (flags.n_ubatch ? " [user]" : " [auto]") << "\n"
+                  << "  - n_batch/ub:   " << backend.n_batch << " / " << backend.n_ubatch << "\n"
                   << "  - threads:      " << backend.n_threads << (flags.n_threads ? " [user]" : " [auto]") << "\n"
-                  << "  - diff_steps:   " << params.diffusion_steps << (flags.diffusion_steps ? " [user]" : " [auto]") << "\n"
-                  << "  - deltalog_chk: " << params.deltalog_checkpoints << " [auto]\n";
+                  << "  - diff_steps:   " << params.diffusion_steps << " | sparse: " << params.sparse_blocks << "x" << params.block_size << "\n"
+                  << "  - deltalog_chk: " << params.deltalog_checkpoints << " (budget " << std::setprecision(0) << (deltalog_vram_frac * 100.0f) << "%)\n"
+                  << "  - cuda_tuning:  ar_blk=" << ct.ar_kernel_blocks
+                  << ", ar_copy=" << (ct.ar_copy_threshold_bytes / 1024) << "KB"
+                  << ", l2_persist=" << (gpu_count > 0 ? (ct.l2_persist_target_bytes[0] / 1024) : 0) << "KB"
+                  << ", cond_graph=" << ct.enable_cond_graph_loop << "\n";
         if (backend.enable_mtp) {
             std::cerr << "  - enable_mtp:   on [user]\n";
         }
         std::cerr << "================================================================================\n\n";
         std::cerr.flush();
     }
+}
+
+void auto_tune_system(
+    BackendConfig& backend,
+    GenParams& params,
+    const ExplicitFlags& flags,
+    bool verbose
+) {
+    SystemProfile sys = detect_system_profile(backend.reprobe_hw);
+    auto_tune_system_with_profile(sys, backend, params, flags, verbose);
 }
 
 } // namespace os

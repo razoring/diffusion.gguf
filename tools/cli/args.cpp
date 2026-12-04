@@ -335,8 +335,18 @@ CliArgs parse_cli_args(int argc, char** argv) {
             flags.diffusion_steps = true;
         } else if (arg == "--block-size") {
             args.params.block_size = std::max(1, std::min(8, next_int("--block-size")));
+            flags.block_size = true;
         } else if (arg == "--sparse-blocks") {
             args.params.sparse_blocks = std::max(1, std::min(4, next_int("--sparse-blocks")));
+            flags.sparse_blocks = true;
+        } else if (arg == "--deltalog-checkpoints") {
+            args.params.deltalog_checkpoints = std::max(2, next_int("--deltalog-checkpoints"));
+            flags.deltalog_checkpoints = true;
+        } else if (arg == "--reprobe-hw") {
+            args.backend.reprobe_hw = true;
+        } else if (arg == "--no-cuda-graph-loop") {
+            args.backend.cond_graph_loop = false;
+            flags.cond_graph = true;
         } else if (arg == "--canvas-eog-trim") {
             args.params.canvas_eog_trim = true;
         } else if (arg == "--no-canvas-eog-trim") {

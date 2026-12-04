@@ -3,57 +3,42 @@ cmake_minimum_required(VERSION 3.18)  # for CMAKE_CUDA_ARCHITECTURES
 find_package(CUDAToolkit)
 
 if (CUDAToolkit_FOUND)
-    message(STATUS "CUDA Toolkit found")
+    message(STATUS "CUDA Toolkit found (${CUDAToolkit_VERSION})")
+
+    if (CUDAToolkit_VERSION VERSION_LESS "13.0")
+        message(FATAL_ERROR
+            "diffusion.gguf NVIDIA backend requires CUDA Toolkit >= 13.0 (found ${CUDAToolkit_VERSION}). "
+            "Install CUDA 13.0+ (Turing sm_75+ / R580+ driver) or build a non-NVIDIA backend (GGML_CUDA=OFF).")
+    endif()
 
     if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
         # native == GPUs available at build time
-        # 50     == Maxwell, lowest CUDA 12 standard
-        # 60     == P100, FP16 CUDA intrinsics
-        # 61     == Pascal, __dp4a instruction (per-byte integer dot product)
-        # 70     == V100, FP16 tensor cores
-        # 75     == Turing, int8 tensor cores
+        # 75     == Turing, int8 tensor cores (minimum supported on CUDA 13+)
         # 80     == Ampere, asynchronous data loading, faster tensor core instructions
-        # 86     == RTX 3000, needs CUDA v11.1
-        # 89     == RTX 4000, needs CUDA v11.8
-        # 90     == Hopper H100/200, needs CUDA v11.8
-        # 120    == Blackwell, needs CUDA v12.8, FP4 tensor cores
+        # 86     == RTX 3000
+        # 89     == RTX 4000
+        # 90     == Hopper H100/200
+        # 100a   == Blackwell Datacenter (B200/GB200), CUDA 13+
+        # 120a   == Blackwell Consumer (RTX 50-series), FP4 tensor cores
+        # 121a   == Blackwell Spark (GB10)
         #
         # XX-virtual == compile CUDA code as PTX, do JIT compilation to binary code on first run
         # XX-real    == compile CUDA code as device code for this specific architecture
         # no suffix  == compile as both PTX and device code
-        #
-        # The default behavior for a non-native is to build virtual architectures as needed to cover all features needed
-        #     for best performance and to also build real architectures for the most commonly used GPUs.
-        if (GGML_NATIVE AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.6" AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
+        if (GGML_NATIVE AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
             set(CMAKE_CUDA_ARCHITECTURES "native")
         else()
-            if (CUDAToolkit_VERSION VERSION_LESS "13")
-                list(APPEND CMAKE_CUDA_ARCHITECTURES 50-virtual 61-virtual 70-virtual)
-            endif ()
-
-            list(APPEND CMAKE_CUDA_ARCHITECTURES 75-virtual 80-virtual 86-real)
-
-            if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.8")
-                list(APPEND CMAKE_CUDA_ARCHITECTURES 89-real 90-virtual)
-            endif()
-
-            if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
-                # The CUDA architecture 120f-virtual would in principle work for Blackwell support
-                #     but the newly added "f" suffix conflicted with a preexising regex for validating CUDA architectures in CMake.
-                # So either a recent CMake version or one with the backported fix is needed.
-                # The following versions should work:
-                #   - CMake >= v3.31.8 && CMake < v4.0.0
-                #   - CMake >= v4.0.2
-                # This is NOT documented in the CMake release notes,
-                #     check Modules/Internal/CMakeCUDAArchitecturesValidate.cmake in the CMake git repository instead.
-                # However, the architectures 120a-real and 121a-real should work with basically any CMake version and
-                #     until the release of e.g. Rubin there is no benefit to shipping virtual architectures for Blackwell.
-                list(APPEND CMAKE_CUDA_ARCHITECTURES 120a-real)
-            endif()
-            if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.9")
-                list(APPEND CMAKE_CUDA_ARCHITECTURES 121a-real)
-            endif()
+            set(CMAKE_CUDA_ARCHITECTURES 75-virtual 80-virtual 86-real 89-real 90-virtual 100a-real 120a-real 121a-real)
         endif()
+    elseif (NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "native" AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "all" AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "all-major")
+        foreach(ARCH IN LISTS CMAKE_CUDA_ARCHITECTURES)
+            if (ARCH MATCHES "^([0-9]+)")
+                set(ARCH_NUM "${CMAKE_MATCH_1}")
+                if (ARCH_NUM LESS 75)
+                    message(FATAL_ERROR "Pre-Turing CUDA architecture '${ARCH}' is unsupported on CUDA 13+ (minimum is sm_75).")
+                endif()
+            endif()
+        endforeach()
     endif()
 
     enable_language(CUDA)
@@ -80,8 +65,8 @@ if (CUDAToolkit_FOUND)
     foreach(ARCHS IN ITEMS CMAKE_CUDA_ARCHITECTURES CMAKE_CUDA_ARCHITECTURES_NATIVE)
         set(FIXED_ARCHS "")
         foreach(ARCH IN LISTS ${ARCHS})
-            if (ARCH MATCHES "^12[0-9](-real|-virtual)?$")
-                string(REGEX REPLACE "^(12[0-9])((-real|-virtual)?)$" "\\1a\\2" FIXED_ARCH ${ARCH})
+            if (ARCH MATCHES "^(10|12)[0-9](-real|-virtual)?$")
+                string(REGEX REPLACE "^((10|12)[0-9])((-real|-virtual)?)$" "\\1a\\3" FIXED_ARCH ${ARCH})
                 message(STATUS "Replacing ${ARCH} in ${ARCHS} with ${FIXED_ARCH}")
                 list(APPEND FIXED_ARCHS "${FIXED_ARCH}")
             else()
@@ -130,6 +115,12 @@ if (CUDAToolkit_FOUND)
                             )
 
     add_compile_definitions(GGML_CUDA_PEER_MAX_BATCH_SIZE=${GGML_CUDA_PEER_MAX_BATCH_SIZE})
+    add_compile_definitions(GGML_CUDA_REQUIRE_13)
+
+    option(GGML_CUDA_SMEM_SPILLING "Enable CUDA 13+ shared-memory register spilling optimization" ON)
+    if (GGML_CUDA_SMEM_SPILLING)
+        add_compile_definitions(GGML_CUDA_SMEM_SPILLING)
+    endif()
 
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
@@ -158,22 +149,18 @@ if (CUDAToolkit_FOUND)
     if (GGML_STATIC)
         if (WIN32)
             # As of 12.3.1 CUDA Toolkit for Windows does not offer a static cublas library
-            target_link_libraries(ggml-cuda PRIVATE CUDA::cudart_static CUDA::cublas)
+            target_link_libraries(ggml-cuda PRIVATE CUDA::cudart_static CUDA::cublas CUDA::cublasLt)
         else ()
             if (GGML_CUDA_CUB_3DOT2)
                 target_link_libraries(ggml-cuda PRIVATE  CCCL::CCCL)
             endif()
-            if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "10.1")
-                target_link_libraries(ggml-cuda PRIVATE  CUDA::cudart_static CUDA::cublas_static CUDA::cublasLt_static)
-            else()
-                target_link_libraries(ggml-cuda PRIVATE  CUDA::cudart_static CUDA::cublas_static)
-            endif()
+            target_link_libraries(ggml-cuda PRIVATE  CUDA::cudart_static CUDA::cublas_static CUDA::cublasLt_static)
         endif()
     else()
         if (GGML_CUDA_CUB_3DOT2)
             target_link_libraries(ggml-cuda PRIVATE  CCCL::CCCL)
         endif()
-        target_link_libraries(ggml-cuda PRIVATE CUDA::cudart CUDA::cublas)
+        target_link_libraries(ggml-cuda PRIVATE CUDA::cudart CUDA::cublas CUDA::cublasLt)
     endif()
 
     if (GGML_CUDA_NO_VMM)

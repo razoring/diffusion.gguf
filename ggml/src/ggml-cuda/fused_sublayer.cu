@@ -1,4 +1,5 @@
 #include "fused_sublayer.cuh"
+#include "cuda_tuning.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -25,11 +26,51 @@ __global__ void fused_add_rms_norm_mul_f32_kernel(
     float       * d_mul = mul_dst + row * ncols;
 
     // Pass 1: compute sum = a + b, write residual output to L2-pinned buffer, accumulate sum of squares
+    const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(a_row) | reinterpret_cast<uintptr_t>(b_row) |
+                               reinterpret_cast<uintptr_t>(w)     | reinterpret_cast<uintptr_t>(d_add) |
+                               reinterpret_cast<uintptr_t>(d_mul);
+    const bool aligned32 = ((ptr_bits & 31) == 0) && ((ncols & 7) == 0);
+    const bool aligned16 = ((ptr_bits & 15) == 0) && ((ncols & 3) == 0);
+
     float sq_sum = 0.0f;
-    for (int64_t c = tid; c < ncols; c += BLOCK_SIZE) {
-        const float v = a_row[c] + b_row[c];
-        d_add[c] = v;
-        sq_sum += v * v;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    if (aligned32) {
+        const int64_t n8 = ncols >> 3;
+        for (int64_t i = tid; i < n8; i += BLOCK_SIZE) {
+            const u32x8_t ua = ggml_cuda_ldg_256(a_row + i * 8);
+            const u32x8_t ub = ggml_cuda_ldg_256(b_row + i * 8);
+            u32x8_t ud;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float va, vb;
+                memcpy(&va, &ua.v[k], sizeof(float));
+                memcpy(&vb, &ub.v[k], sizeof(float));
+                const float vs = va + vb;
+                memcpy(&ud.v[k], &vs, sizeof(float));
+                sq_sum += vs * vs;
+            }
+            ggml_cuda_stg_256(d_add + i * 8, ud);
+        }
+    } else
+#endif
+    if (aligned16) {
+        const int64_t n4 = ncols >> 2;
+        const float4 * a4 = reinterpret_cast<const float4 *>(a_row);
+        const float4 * b4 = reinterpret_cast<const float4 *>(b_row);
+        float4       * o4 = reinterpret_cast<float4 *>(d_add);
+        for (int64_t i = tid; i < n4; i += BLOCK_SIZE) {
+            const float4 va = __ldg(a4 + i);
+            const float4 vb = __ldg(b4 + i);
+            const float4 vs = make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w);
+            o4[i] = vs;
+            sq_sum += vs.x * vs.x + vs.y * vs.y + vs.z * vs.z + vs.w * vs.w;
+        }
+    } else {
+        for (int64_t c = tid; c < ncols; c += BLOCK_SIZE) {
+            const float v = a_row[c] + b_row[c];
+            d_add[c] = v;
+            sq_sum += v * v;
+        }
     }
 
     // Warp + block reduction
@@ -54,8 +95,39 @@ __global__ void fused_add_rms_norm_mul_f32_kernel(
 
     const float inv_rms = s_inv_rms;
     // Pass 2: read L2-hot residual (d_add) * inv_rms * w -> d_mul
-    for (int64_t c = tid; c < ncols; c += BLOCK_SIZE) {
-        d_mul[c] = d_add[c] * inv_rms * __ldg(w + c);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    if (aligned32) {
+        const int64_t n8 = ncols >> 3;
+        for (int64_t i = tid; i < n8; i += BLOCK_SIZE) {
+            const u32x8_t ua = ggml_cuda_ldg_256(d_add + i * 8);
+            const u32x8_t uw = ggml_cuda_ldg_256(w + i * 8);
+            u32x8_t um;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                float va, vw;
+                memcpy(&va, &ua.v[k], sizeof(float));
+                memcpy(&vw, &uw.v[k], sizeof(float));
+                const float vo = va * inv_rms * vw;
+                memcpy(&um.v[k], &vo, sizeof(float));
+            }
+            ggml_cuda_stg_256(d_mul + i * 8, um);
+        }
+    } else
+#endif
+    if (aligned16) {
+        const int64_t n4 = ncols >> 2;
+        const float4 * d4 = reinterpret_cast<const float4 *>(d_add);
+        const float4 * w4 = reinterpret_cast<const float4 *>(w);
+        float4       * m4 = reinterpret_cast<float4 *>(d_mul);
+        for (int64_t i = tid; i < n4; i += BLOCK_SIZE) {
+            const float4 va = d4[i];
+            const float4 vw = __ldg(w4 + i);
+            m4[i] = make_float4(va.x * inv_rms * vw.x, va.y * inv_rms * vw.y, va.z * inv_rms * vw.z, va.w * inv_rms * vw.w);
+        }
+    } else {
+        for (int64_t c = tid; c < ncols; c += BLOCK_SIZE) {
+            d_mul[c] = d_add[c] * inv_rms * __ldg(w + c);
+        }
     }
 }
 
@@ -166,7 +238,10 @@ void ggml_cuda_op_fused_add_rms_norm_mul(
     float * mul_d     = (float *) mul_dst->data;
 
     cudaStream_t stream = ctx.stream();
-    if (ncols >= 2048) {
+    if (ncols >= 4096) {
+        fused_add_rms_norm_mul_f32_kernel<1024><<<(uint32_t) nrows, 1024, 0, stream>>>(
+            a_d, b_d, w_d, add_d, mul_d, ncols, eps);
+    } else if (ncols >= 2048) {
         fused_add_rms_norm_mul_f32_kernel<512><<<(uint32_t) nrows, 512, 0, stream>>>(
             a_d, b_d, w_d, add_d, mul_d, ncols, eps);
     } else {
@@ -192,11 +267,16 @@ void ggml_cuda_configure_l2_persistence(
     auto & st = l2_state();
     std::lock_guard<std::mutex> lk(st.mutex);
 
+    const size_t tuned_target = ggml_cuda_get_tuning_config().l2_persist_target_bytes[device_id];
     if (!st.limit_set[device_id]) {
         st.limit_set[device_id] = true;
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, device_id) == cudaSuccess && prop.persistingL2CacheMaxSize > 0) {
-            const size_t target = std::min<size_t>(2u * 1024u * 1024u, (size_t) prop.persistingL2CacheMaxSize);
+            const size_t auto_target = std::min<size_t>(
+                std::max<size_t>(1024u * 1024u, (size_t) prop.persistingL2CacheMaxSize / 2u),
+                (size_t) prop.persistingL2CacheMaxSize);
+            const size_t raw_target = (tuned_target > 0) ? tuned_target : auto_target;
+            const size_t target = std::min<size_t>(raw_target, (size_t) prop.persistingL2CacheMaxSize);
             ggml_cuda_set_device(device_id);
             if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, target) == cudaSuccess) {
                 st.max_window[device_id] = std::min<size_t>(target, (size_t) prop.accessPolicyMaxWindowSize);

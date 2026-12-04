@@ -1040,6 +1040,99 @@ extern "C" {
     LLAMA_API void          llama_deltalog_invalidate_from(struct llama_context * ctx, int32_t canvas_pos);
     LLAMA_API void          llama_kv_set_min_n_kv(struct llama_context * ctx, uint32_t min_n_kv);
 
+    struct llama_diffusion_graph_io {
+        bool        valid;
+        int32_t     device_id;
+        void      * cuda_graph;
+        void      * cuda_stream;
+        int32_t   * d_tokens;
+        int32_t   * d_tokens2;
+        int32_t   * d_tokens_m;
+        int32_t   * d_tokens4;
+        float     * d_w1;
+        float     * d_w2;
+        float     * d_wm;
+        float     * d_w4;
+        int32_t   * d_pos;
+        int64_t   * d_k_idxs;
+        int64_t   * d_v_idxs;
+        int64_t   * d_k_idxs_swa;
+        int64_t   * d_v_idxs_swa;
+        void      * d_kq_mask;
+        void      * d_kq_mask_swa;
+        int32_t     kq_mask_is_f16;
+        int32_t     kq_mask_swa_is_f16;
+        int64_t     n_kv;
+        int64_t     n_kv_swa;
+        int32_t     n_swa;
+        int32_t     swa_type;
+        float     * d_logits;
+        int32_t     n_tokens;
+        int32_t     n_vocab;
+        int32_t     n_pos_per_embd;
+        int32_t     v_trans;
+
+        // Multi-GPU Tensor-Parallel (Phase 4B) per-device graph & leaf state
+        int32_t     n_devs;
+        bool        owns_cuda_graphs;
+        int32_t     tp_base_epoch;
+        int32_t     dev_ids[4];
+        void      * dev_cuda_graphs[4];
+        void      * dev_cuda_streams[4];
+        int32_t   * dev_tokens[4];
+        int32_t   * dev_tokens2[4];
+        int32_t   * dev_tokens_m[4];
+        int32_t   * dev_tokens4[4];
+        float     * dev_w1[4];
+        float     * dev_w2[4];
+        float     * dev_wm[4];
+        float     * dev_w4[4];
+        int32_t   * dev_pos[4];
+        int64_t   * dev_k_idxs[4];
+        int64_t   * dev_v_idxs[4];
+        int64_t   * dev_k_idxs_swa[4];
+        int64_t   * dev_v_idxs_swa[4];
+        void      * dev_kq_mask[4];
+        void      * dev_kq_mask_swa[4];
+        float     * dev_logits[4];
+        int32_t     logits_vocab_off[4];
+        int32_t     logits_vocab_cnt[4];
+    };
+
+    LLAMA_API bool          llama_diffusion_graph_inspect(struct llama_context * ctx, struct llama_diffusion_graph_io * out);
+    LLAMA_API bool          llama_diffusion_graph_inspect_tp(
+                                struct llama_context            * ctx,
+                                const int32_t * const           * d_epoch_ptrs,
+                                int32_t                           n_devs,
+                                struct llama_diffusion_graph_io * out);
+    LLAMA_API bool          llama_diffusion_kv_map(
+                                struct llama_context * ctx,
+                                llama_seq_id           seq_id,
+                                int32_t                pos0,
+                                int32_t                count,
+                                const uint8_t        * slot_valid_in,
+                                int32_t              * pos_to_cell_base_out,
+                                int32_t              * cell_pos_base_out,
+                                uint8_t              * cell_valid_base_out,
+                                int32_t                n_kv_base_cap,
+                                int32_t              * pos_to_cell_swa_out,
+                                int32_t              * cell_pos_swa_out,
+                                uint8_t              * cell_valid_swa_out,
+                                int32_t                n_kv_swa_cap);
+    LLAMA_API void          llama_diffusion_kv_sync(
+                                struct llama_context * ctx,
+                                llama_seq_id           seq_id,
+                                int32_t                pos0,
+                                int32_t                count,
+                                const int32_t        * pos_to_cell_base,
+                                const uint8_t        * cell_valid_base,
+                                const int32_t        * pos_to_cell_swa,
+                                const uint8_t        * cell_valid_swa);
+    LLAMA_API bool          llama_diffusion_deltalog_sync_to_device(struct llama_context * ctx, int32_t device_id, void * cuda_stream);
+    LLAMA_API bool          llama_diffusion_deltalog_sync_from_device(struct llama_context * ctx, int32_t device_id, void * cuda_stream);
+    LLAMA_API bool          llama_diffusion_deltalog_emit_graph_step(struct llama_context * ctx, int32_t device_id, const int32_t * d_block_starts, int32_t n_blocks, int32_t block_len, void * cuda_stream);
+    LLAMA_API void          llama_diffusion_deltalog_emit_graph_invalidate(struct llama_context * ctx, int32_t device_id, const int32_t * d_min_dirty_pos, void * cuda_stream);
+
     // In-engine first-load Marlin weight repacking (in-place in VRAM, 0 MB net VRAM overhead)
     LLAMA_API int32_t       llama_repack_marlin_weights(struct llama_context * ctx, double * out_ms);
 
