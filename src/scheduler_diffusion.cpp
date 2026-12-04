@@ -183,12 +183,14 @@ SchedulerDiffusion::SchedulerDiffusion(
     const ITokenizer& tokenizer,
     ISamplerChain& sampler,
     int default_max_diffusion_steps,
-    InitGuesser* guesser
+    InitGuesser* guesser,
+    IDiffusionSpeculator* speculator
 ) : backend_(backend),
     tokenizer_(tokenizer),
     sampler_(sampler),
     default_max_diffusion_steps_(default_max_diffusion_steps > 0 ? default_max_diffusion_steps : 3),
-    guesser_(guesser) {
+    guesser_(guesser),
+    speculator_(speculator) {
 }
 
 SchedulerDiffusion::~SchedulerDiffusion() {
@@ -217,7 +219,7 @@ GenResult SchedulerDiffusion::run(
     const StepCallback& callback
 ) {
     GenResult result;
-    if (prompt.empty()) return result;
+    if (prompt.empty() && params.prefilled_pos_end <= 0) return result;
 
     // Ensure clean non-deltalog mode for prefill
     backend_.deltalog_end_blocks();
@@ -225,7 +227,7 @@ GenResult SchedulerDiffusion::run(
     DeltaLogSessionGuard dl_guard(backend_);
 
     std::vector<int32_t> effective_prompt = prompt;
-    if (backend_.n_ctx() > 0 && static_cast<int>(effective_prompt.size()) >= backend_.n_ctx()) {
+    if (params.prefilled_pos_end <= 0 && backend_.n_ctx() > 0 && static_cast<int>(effective_prompt.size()) >= backend_.n_ctx()) {
         int max_prompt = std::max(1, backend_.n_ctx() - std::max(64, params.n_predict > 0 ? std::min(params.n_predict, 512) : 128));
         if (static_cast<int>(effective_prompt.size()) > max_prompt) {
             std::vector<int32_t> trimmed;
@@ -237,7 +239,9 @@ GenResult SchedulerDiffusion::run(
         }
     }
 
-    const int prompt_len = static_cast<int>(effective_prompt.size());
+    const int prompt_len = (params.prefilled_pos_end > 0)
+        ? params.prefilled_pos_end
+        : static_cast<int>(effective_prompt.size());
     if (reuse_prefix_len < 0) reuse_prefix_len = 0;
     if (reuse_prefix_len > prompt_len) reuse_prefix_len = prompt_len;
 
@@ -305,24 +309,31 @@ GenResult SchedulerDiffusion::run(
     // 1. Prompt Prefill
     const auto t_start = std::chrono::steady_clock::now();
     LogitsView prefill_logits;
-    const bool prefill_all = pure_greedy && !params.debug_ar_oracle && (reuse_prefix_len == 0) && (prompt_len <= 64);
-    if (reuse_prefix_len == 0) {
-        backend_.kv_clear(params.seq_id);
-        prefill_logits = backend_.eval(effective_prompt.data(), prompt_len, 0, prefill_all, params.seq_id);
+    const bool prefill_all = (params.prefilled_pos_end <= 0) && pure_greedy && !params.debug_ar_oracle && (reuse_prefix_len == 0) && (prompt_len <= 64);
+    if (params.prefilled_pos_end > 0) {
+        prefill_logits = backend_.last_logits_view();
         for (int32_t tok : effective_prompt) {
             sampler_.accept(tok);
         }
     } else {
-        backend_.kv_truncate(reuse_prefix_len, params.seq_id);
-        const int new_len = prompt_len - reuse_prefix_len;
-        if (new_len > 0) {
-            prefill_logits = backend_.eval(effective_prompt.data() + reuse_prefix_len, new_len, reuse_prefix_len, false, params.seq_id);
-            for (int i = reuse_prefix_len; i < prompt_len; ++i) {
-                sampler_.accept(effective_prompt[i]);
+        if (reuse_prefix_len == 0) {
+            backend_.kv_clear(params.seq_id);
+            prefill_logits = backend_.eval(effective_prompt.data(), prompt_len, 0, prefill_all, params.seq_id);
+            for (int32_t tok : effective_prompt) {
+                sampler_.accept(tok);
             }
         } else {
-            backend_.kv_truncate(prompt_len - 1, params.seq_id);
-            prefill_logits = backend_.eval(effective_prompt.data() + prompt_len - 1, 1, prompt_len - 1, false, params.seq_id);
+            backend_.kv_truncate(reuse_prefix_len, params.seq_id);
+            const int new_len = prompt_len - reuse_prefix_len;
+            if (new_len > 0) {
+                prefill_logits = backend_.eval(effective_prompt.data() + reuse_prefix_len, new_len, reuse_prefix_len, false, params.seq_id);
+                for (int i = reuse_prefix_len; i < prompt_len; ++i) {
+                    sampler_.accept(effective_prompt[i]);
+                }
+            } else {
+                backend_.kv_truncate(prompt_len - 1, params.seq_id);
+                prefill_logits = backend_.eval(effective_prompt.data() + prompt_len - 1, 1, prompt_len - 1, false, params.seq_id);
+            }
         }
     }
 
@@ -532,11 +543,51 @@ GenResult SchedulerDiffusion::run(
     };
 
     // Dynamic Soft EOG-Bounded Active Span M_active (100% Overwritable!)
+    const bool use_speculator = (speculator_ != nullptr && params.speculative.is_enabled());
+    const bool use_mtp = (params.enable_mtp && backend_.has_mtp());
+    const int draft_span = use_speculator
+        ? std::max(1, params.speculative.draft_max > 0 ? params.speculative.draft_max : 4)
+        : (use_mtp ? std::max(1, params.nextn > 0 ? params.nextn : backend_.nextn_layers()) : 0);
+
+    auto seed_speculative_frontier = [&](int start_p) {
+        if ((!use_speculator && !use_mtp) || draft_span <= 0) return;
+        if (start_p <= 0 || start_p >= L_padded || canvas[start_p].visits > 0) return;
+
+        std::vector<int32_t> draft_toks;
+        std::vector<float> draft_probs;
+        bool drafted = false;
+        if (use_speculator) {
+            std::vector<int32_t> full_prefix = effective_prompt;
+            full_prefix.reserve(effective_prompt.size() + static_cast<size_t>(start_p));
+            for (int i = 0; i < start_p && i < L_padded; ++i) {
+                full_prefix.push_back(canvas[i].tok[0] >= 0 ? canvas[i].tok[0] : fallback_tok);
+            }
+            drafted = speculator_->propose(full_prefix, draft_span, draft_toks, draft_probs) > 0;
+        }
+        if (!drafted && use_mtp && canvas[start_p - 1].tok[0] >= 0) {
+            drafted = backend_.predict_nextn(
+                canvas[start_p - 1].tok[0], P_0 + start_p, draft_span, draft_toks, draft_probs, params.seq_id
+            );
+        }
+        if (!drafted) return;
+        for (size_t d = 0; d < draft_toks.size(); ++d) {
+            const int p = start_p + static_cast<int>(d);
+            if (p >= L_padded || canvas[p].visits > 0) break; // Never overwrite visited neural slots
+            canvas[p].tok[0] = draft_toks[d];
+            canvas[p].prob[0] = (d < draft_probs.size()) ? std::clamp(draft_probs[d], 0.1f, 0.99f) : 0.75f;
+        }
+    };
+
+    if (use_speculator) {
+        speculator_->observe(effective_prompt);
+    }
+
     int M_active = params.canvas_eog_trim
         ? std::min(M, std::max(k_req, k_req * 2))
         : M;
     int ngram_indexed_upto = 0;
     seed_virgin_range(1, M_active * b);
+    seed_speculative_frontier(1);
 
     auto recompute_block_stats = [&](int m) {
         auto& blk = blocks[m];
@@ -602,6 +653,8 @@ GenResult SchedulerDiffusion::run(
     const bool graph_loop_eligible =
         (raw_ctx != nullptr) &&
         (cg_mode > 0) &&
+        !use_speculator &&
+        !use_mtp &&
         !params.debug_ar_oracle &&
         !params.logprobs &&
         params.sampling.grammar.empty() &&
@@ -1089,20 +1142,23 @@ GenResult SchedulerDiffusion::run(
             }
         }
 
-        // Feed newly agreed prefix immediately into ContextTrie(12) + NgramPool and refresh downstream virgin slots!
-        if (guesser_) {
-            int agreed_toks = 0;
+        // Feed newly agreed prefix into ContextTrie(12) + NgramPool (and opt-in speculator)
+        int agreed_toks = 0;
+        {
             const int span_lim = M_active * b;
             while (agreed_toks < span_lim && slot_agreed[agreed_toks]) {
                 agreed_toks++;
             }
-            if (agreed_toks > ngram_indexed_upto) {
+            if ((guesser_ || use_speculator) && agreed_toks > ngram_indexed_upto) {
                 std::vector<int32_t> chunk;
                 chunk.reserve(static_cast<size_t>(agreed_toks - ngram_indexed_upto));
                 for (int p = ngram_indexed_upto; p < agreed_toks && p < L_padded; ++p) {
                     if (canvas[p].tok[0] >= 0) chunk.push_back(canvas[p].tok[0]);
                 }
-                if (!chunk.empty()) guesser_->update_ngram(chunk);
+                if (!chunk.empty()) {
+                    if (guesser_) guesser_->update_ngram(chunk);
+                    if (use_speculator) speculator_->observe(chunk);
+                }
                 ngram_indexed_upto = agreed_toks;
             }
         }
@@ -1141,6 +1197,9 @@ GenResult SchedulerDiffusion::run(
                     const int old_active = M_active;
                     M_active = std::min(M, M_active + std::max(k_req * 2, 2));
                     seed_virgin_range(old_active * b, M_active * b);
+                    if (use_speculator || use_mtp) {
+                        seed_speculative_frontier(old_active * b);
+                    }
                     for (int m = old_active; m < M_active; ++m) recompute_block_stats(m);
                 }
             }

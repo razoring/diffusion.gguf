@@ -200,6 +200,58 @@ int main() {
         std::cout << "  Passed!\n";
     }
 
+    // Test 4: Opt-in Speculative Seeding vs Baseline (draft reduces passes; wrong draft is cleanly overwritten!)
+    {
+        struct MockSpeculator : public IDiffusionSpeculator {
+            bool inaccurate = false;
+            int propose_calls = 0;
+            void observe(const std::vector<int32_t>&) override {}
+            int propose(const std::vector<int32_t>& prefix, int n_max,
+                        std::vector<int32_t>& out_tokens, std::vector<float>& out_probs) override {
+                propose_calls++;
+                out_tokens.clear();
+                out_probs.clear();
+                if (prefix.empty()) return 0;
+                int32_t cur = prefix.back();
+                for (int i = 0; i < n_max; ++i) {
+                    int32_t nxt = inaccurate ? 5 : ((cur == 1) ? 10 : (cur == 90 ? 999 : (cur + 10)));
+                    out_tokens.push_back(nxt);
+                    out_probs.push_back(0.95f);
+                    cur = nxt;
+                    if (nxt == 999) break;
+                }
+                return static_cast<int>(out_tokens.size());
+            }
+        };
+
+        MockSampler sampler4;
+        SchedulerDiffusion sched_base(backend, tokenizer, sampler4, 4);
+        GenParams p_base;
+        p_base.n_predict = 10;
+        p_base.block_size = 4;
+        p_base.sparse_blocks = 1;
+        GenResult r_base = sched_base.run({1}, p_base);
+
+        MockSpeculator good_spec;
+        SchedulerDiffusion sched_spec(backend, tokenizer, sampler4, 4, nullptr, &good_spec);
+        GenParams p_spec = p_base;
+        p_spec.speculative.draft_model_path = "mock_draft.gguf";
+        p_spec.speculative.draft_max = 8;
+        GenResult r_spec = sched_spec.run({1}, p_spec);
+        assert(good_spec.propose_calls > 0);
+        assert(r_spec.tokens == r_base.tokens);
+        assert(r_spec.iterations <= r_base.iterations);
+
+        // Wrong draft gets cleanly overwritten without token locking
+        MockSpeculator bad_spec;
+        bad_spec.inaccurate = true;
+        SchedulerDiffusion sched_bad(backend, tokenizer, sampler4, 4, nullptr, &bad_spec);
+        GenResult r_bad = sched_bad.run({1}, p_spec);
+        assert(r_bad.tokens == r_base.tokens);
+        std::cout << "[Test 4: Opt-In Speculative Diffusion] base_iters=" << r_base.iterations
+                  << " spec_iters=" << r_spec.iterations << " Passed!\n";
+    }
+
     std::cout << "[test_diffusion_mock] ALL TESTS PASSED!\n";
     return 0;
 }

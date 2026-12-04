@@ -75,6 +75,10 @@ add_library(diffusion_core STATIC
     src/context_trie.cpp
     src/engine.cpp
     src/scheduler_diffusion.cpp
+    src/common/diffusion_flags.cpp
+    src/mtmd/clip_vision.cpp
+    src/mtmd/mtmd_adapter.cpp
+    src/spec/diffusion_speculator.cpp
     src/llama/backend_llama.cpp
     src/llama/tokenizer_llama.cpp
     src/llama/sampler_llama.cpp

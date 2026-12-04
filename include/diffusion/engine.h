@@ -82,6 +82,33 @@ struct TokenLogprobs {
     std::vector<LogprobItem> top_logprobs;
 };
 
+struct SpeculativeConfig {
+    std::string draft_model_path;       // -md / --model-draft
+    int32_t draft_gpu_layers = -1;      // -ngld / --gpu-layers-draft (-1 = auto if draft enabled)
+    int32_t draft_ctx_size = 0;         // --ctx-size-draft
+    int32_t draft_max = 0;              // --draft / --draft-max / --draft-n (0 = OFF by default)
+    int32_t draft_min = 0;              // --draft-min
+    float   draft_p_min = 0.0f;         // --draft-p-min
+    float   draft_p_split = 0.0f;       // --draft-p-split
+    std::string draft_split_mode;
+    std::string spec_type;              // --spec-type (none|ngram-simple|ngram-map-k|...)
+    int32_t spec_ngram_size_n = 12;     // -ng / --spec-ngram-size-n
+    int32_t spec_ngram_size_m = 48;     // --spec-ngram-size-m
+    int32_t spec_ngram_min_hits = 1;    // --spec-ngram-min-hits
+    std::string lookup_cache_static;    // -lcs / --lookup-cache-static
+    std::string lookup_cache_dynamic;   // -lcd / --lookup-cache-dynamic
+
+    bool is_enabled() const {
+        return !draft_model_path.empty() || draft_max > 0 || !spec_type.empty() ||
+               !lookup_cache_static.empty() || !lookup_cache_dynamic.empty();
+    }
+};
+
+struct MediaInput {
+    std::string path;
+    std::vector<uint8_t> raw_bytes;
+};
+
 struct GenParams {
     int32_t n_predict = 2048;
     DecodeMode mode = DecodeMode::WHOLE;
@@ -127,7 +154,20 @@ struct GenParams {
 
     // Reasoning extraction (<think> ... </think>)
     bool extract_reasoning = false;
-    int32_t reasoning_budget = 0;
+    int32_t reasoning_budget = -1; // -1 = unrestricted, 0 = immediate end, N > 0 = token budget
+    int32_t reasoning_enable = -1; // -1 = auto, 0 = off, 1 = on (-rea / --reasoning)
+    std::string reasoning_format = "auto"; // none, deepseek, deepseek-legacy, auto
+    std::string reasoning_budget_message;
+    bool reasoning_preserve = false;
+
+    // Strictly opt-in speculative decoding & MTP (OFF by default)
+    SpeculativeConfig speculative;
+    bool enable_mtp = false;
+    int32_t nextn = 0;
+
+    // Multimodal media inputs (--image / image_url) and internal prefill handoff
+    std::vector<std::string> media_paths;
+    int32_t prefilled_pos_end = 0;
 
     // Multi-sequence slot id
     int32_t seq_id = 0;

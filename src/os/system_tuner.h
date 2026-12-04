@@ -107,7 +107,25 @@ struct ExplicitFlags {
     bool sparse_blocks = false;
     bool deltalog_checkpoints = false;
     bool enable_mtp = false;
+    bool nextn = false;
     bool cond_graph = false;
+    bool use_mmap = false;
+    bool use_direct_io = false;
+    bool use_extra_bufts = false;
+    bool no_host = false;
+    bool override_tensor = false;
+    bool cpu_moe = false;
+    bool n_cpu_moe = false;
+    bool cache_ram_mib = false;
+    bool mmproj = false;
+    bool mmproj_offload = false;
+    bool draft_gpu_layers = false;
+    bool draft_ctx_size = false;
+    bool jinja = false;
+    bool reasoning = false;
+    bool reasoning_format = false;
+    bool no_kv_offload = false;
+    bool no_warmup = false;
 };
 
 struct ModelMetaHint {
@@ -121,6 +139,10 @@ struct ModelMetaHint {
     uint32_t n_vocab = 0;
     uint32_t ssm_state_size = 0;
     uint32_t ssm_time_step_rank = 0;
+    size_t   cpu_overridden_tensor_bytes = 0;
+    size_t   mmproj_bytes = 0;
+    size_t   draft_model_bytes = 0;
+    int      nextn_predict_layers = 0;
     std::string model_arch;
 };
 

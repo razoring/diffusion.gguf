@@ -1,73 +1,97 @@
 # diffusion.gguf
 
-Native lock-free asynchronous sparse random-block diffusion inference engine for causal & hybrid language models on GGML / GGUF runtimes.
+Native lock-free asynchronous sparse random-block diffusion inference engine for causal, hybrid (GatedDeltaNet + Attention), and multimodal GGUF models on GGML / CUDA 13+.
 
 ---
 
-## 1. Architecture & Inference Engine Design
+## Quick Start
 
-`diffusion.gguf` replaces sequential token-by-token autoregressive decoding with **Lock-Free Whole-Output Asynchronous Sparse Random-Block Diffusion**. Instead of committing tokens irreversibly one at a time, the engine maintains a live mutable token canvas `[0, L)` and updates sparse micro-blocks in parallel using GPU Tensor Parallelism, in-VRAM Marlin Tensor Core kernels, and Async Sparse DeltaLog state replay.
+### Prerequisites
 
-### 1.1 Core Invariants
+- **OS**: Windows 10/11 x64 or Linux x86_64
+- **GPU**: NVIDIA GPU (Compute Capability `>= 7.5`; Marlin Tensor Core kernels target `sm_80+`)
+- **Toolkit**: CUDA Toolkit **13.0+**
+- **Compiler**: Visual Studio 2022 (`MSVC v143+`, C++17) + CMake 3.18+ & Ninja
 
-- **Zero Token Locking**: There are no `SOFT_LOCKED` or `HARD_LOCKED` token states. Every slot on the canvas `[0, L)` remains 100% overwritable across diffusion passes until global approximate fast-exit equilibrium is reached.
-- **Zero Autoregressive Collapse**: Never falls back to sequential `B=1` decoding (`--debug-ar-oracle` is strictly off by default and reserved for unit testing).
-- **Zero Speculative Draft Models & Zero MTP**: Operates purely on the unmodified target base model without auxiliary draft models or multi-token prediction (`MTP`) heads.
-- **Unmodified GGUF Compatibility**: Reads standard GGUF files directly; all weight repacking (Marlin Tensor Core tiles) happens strictly in-VRAM on model load with **0 MB net VRAM overhead**.
+### Build & Verify
+
+```powershell
+cmake -B build-ninja-cuda -G Ninja -DGGML_CUDA=ON -DLLAMA_OPENSSL=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build-ninja-cuda -j
+
+# Run unit tests
+ctest --test-dir build-ninja-cuda --output-on-failure
+```
+
+### Run CLI & Server
+
+```powershell
+# Single-turn CLI (Hardware Auto-Tuner sets n_ctx, split mode, KV quant, and CUDA kernels automatically)
+.\build-ninja-cuda\bin\diffusion-cli.exe -m "models\model.gguf" -p "Explain wave diffusion inference."
+
+# Interactive REPL
+.\build-ninja-cuda\bin\diffusion-cli.exe -m "models\model.gguf" -cnv
+
+# OpenAI-compatible HTTP Server
+.\build-ninja-cuda\bin\diffusion-server.exe -m "models\model.gguf" --host 127.0.0.1 --port 4096
+```
+
+See [deploy.txt](deploy.txt) for additional launch presets.
+
+---
+
+## Table of Contents
+
+- [Quick Start](#quick-start)
+- [1. Architecture & Core Invariants](#1-architecture--core-invariants)
+- [2. Wave Diffusion Scheduler](#2-wave-diffusion-scheduler)
+- [3. Hardware Auto-Tuner & CUDA 13+ Stack](#3-hardware-auto-tuner--cuda-13-stack)
+- [4. Benchmark Results](#4-benchmark-results)
+- [5. CLI & Server Flag Reference (`llama.cpp` Parity)](#5-cli--server-flag-reference-llamacpp-parity)
+- [6. Multimodal Vision & HTTP API](#6-multimodal-vision--http-api)
+- [7. Acknowledgements](#7-acknowledgements)
+
+---
+
+## 1. Architecture & Core Invariants
+
+`diffusion.gguf` replaces token-by-token autoregressive decoding with **Lock-Free Whole-Output Asynchronous Sparse Random-Block Diffusion**. The engine maintains a live mutable token canvas `[0, L)` and updates sparse micro-blocks in parallel until global approximate equilibrium.
+
+- **Zero Token Locking**: No `SOFT_LOCKED` or `HARD_LOCKED` token states. Every canvas slot `[0, L)` remains 100% overwritable across passes until global convergence.
+- **Zero Autoregressive Collapse**: Never falls back to sequential `B=1` decoding (`--debug-ar-oracle` is unit-test-only and strictly off by default).
+- **Opt-In Speculative & MTP Acceleration**: Base generation runs purely on the unmodified target model with zero auxiliary overhead by default. Draft models (`-md`), lookup caches (`-lcs`/`-lcd`), and Multi-Token Prediction (`--enable-mtp`) activate **only when explicitly requested**.
+- **Unmodified GGUF Weights**: Loads standard GGUF models directly; Marlin Tensor Core weight repacking executes in-VRAM at load time (`0 MB` net VRAM overhead).
 
 ![Parallel Wave Diffusion Pipeline](docs/images/wave_diffusion_pipeline.png)
 
 ---
 
-### 1.2 Lock-Free Asynchronous Sparse Random-Block Scheduler
+## 2. Wave Diffusion Scheduler
 
-1. **Boltzmann / Gibbs Free-Energy Block Sampling (`Gumbel-top-k`)**:
-   At each pass, `k` micro-blocks of size `b` (`W_sparse = k * b`) are sampled without replacement using Boltzmann weights `P(m) ∝ exp(β · F_m) + ε_floor`:
-   - `F_m` combines unvisited prior, fixed-point flip residual `fp_resid`, causal `staleness` debt, mean Shannon entropy, wavefront proximity, and block age.
-   - Non-zero `ε_floor` (default `0.02`) ensures even previously settled blocks can be revisited and overwritten if context shifts.
-2. **On-Manifold Soft-Thinking Top-4 Superposition**:
-   Uncertain slots evaluate a continuous L2-norm-preserved Top-4 embedding mixture (`e1, e2, e3, e4`) whose temperature `τ` anneals smoothly with `stable_streak` and re-heats automatically when upstream overwrites inject `staleness`. When all active tokens are sharp, the scheduler switches to a zero-overhead discrete path.
-3. **Bidirectional Causal Ripples & Live `ContextTrie(12)` Seeding**:
-   - **Forward Ripple**: Token flips inject exponential `staleness` into downstream blocks (`m_dn > m`) and invalidate downstream DeltaLog checkpoints.
-   - **Backward Continuation Ripple**: Perplexity spikes on fresh downstream passes nudge upstream blocks (`m - 1`) for re-evaluation.
-   - **Virgin Slot Seeding**: Unvisited slots (`visits == 0`) are seeded/re-seeded from an in-flight `ContextTrie(12)` + n-gram transition table without ever overwriting visited neural slots.
-4. **Global Approximate Fast-Exit Equilibrium**:
-   Terminates when all active blocks `[0, M_active)` have been visited, `mean(fp_resid) <= eq_err_thresh`, `max(fp_resid) <= 0.25`, `max(staleness) <= 0.15`, and rolling flip rate settles (or soft EOG horizon converges).
+Implemented in [src/scheduler_diffusion.cpp](src/scheduler_diffusion.cpp):
+
+1. **Boltzmann / Gibbs Block Sampling (`Gumbel-top-k`)**: Each pass samples `k` micro-blocks of width `b` (`W_sparse = k * b`) without replacement from `P(m) ∝ exp(β · F_m) + ε_floor`.
+2. **Top-4 Superposition Embeddings**: Uncertain slots evaluate continuous L2-norm-preserved Top-4 embedding mixtures whose temperature anneals with stability and re-heats on upstream flips.
+3. **Causal Ripples & Live `ContextTrie(12)` Seeding**: Upstream flips inject staleness downstream; perplexity spikes nudge upstream blocks (`m - 1`); virgin slots (`visits == 0`) seed cleanly from context/n-gram transitions without disturbing visited neural slots.
+4. **Global Fast-Exit Equilibrium**: Converges when active blocks are visited, mean/max flip residuals and staleness fall below threshold, and rolling flip rate settles.
 
 ---
 
-### 1.3 Multi-GPU Tensor Parallelism & CUDA Kernel Stack
+## 3. Hardware Auto-Tuner & CUDA 13+ Stack
 
-- **Tensor Parallelism (`-sm tensor`) & BF16 AllReduce** ([allreduce.cu](third_party/llama.cpp/ggml/src/ggml-cuda/allreduce.cu), [ggml-backend-meta.cpp](third_party/llama.cpp/ggml/src/ggml-backend-meta.cpp)):
-  Splits weights across GPUs (`-sm tensor`), uses BF16 wire-type AllReduce, and fixes `ggml-backend-meta` host-RAM over-allocation so 27B+ models run 100% GPU-resident with zero CPU layer offloading.
-- **Sharded Multi-GPU Logits Reduction** ([reduce_logits_cuda.cu](src/kernels/reduce_logits_cuda.cu)):
-  Runs Split-K Top-4 + online softmax/entropy reduction directly on each GPU's vocab shard and merges only the 4-element partial structs on host, eliminating full-vocab (`248k+` floats/token) D2H copies.
-- **Async Sparse DeltaLog & dKV-Cache** ([deltalog.cu](third_party/llama.cpp/ggml/src/ggml-cuda/deltalog.cu), [gated_delta_net.cu](third_party/llama.cpp/ggml/src/ggml-cuda/gated_delta_net.cu), [llama-kv-cache.cpp](third_party/llama.cpp/src/llama-kv-cache.cpp)):
-  - **Hybrid / Recurrent Models (e.g. Qwen3.5 / GatedDeltaNet)**: Eliminates `n_rs_seq` state snapshots. Logs Q8_0 `(k, Δ, conv_in)` + FP16 decay `g` per token and caches up to 16 FP16 LRU checkpoints, materializing arbitrary sparse block states in **1 batched kernel launch per GPU** (6 WDDM API calls/pass vs 384).
-  - **Attention Layers (dKV-Cache)**: Selectively invalidates only overwritten block ranges via `kv_rm_range` while keeping unselected blocks cached, with 256-aligned `min_n_kv` static padding for stable graph shapes.
-- **In-VRAM Marlin Weight Repacker & Fused Sublayers** ([marlin_repack.cu](third_party/llama.cpp/ggml/src/ggml-cuda/marlin_repack.cu), [fused_sublayer.cu](third_party/llama.cpp/ggml/src/ggml-cuda/fused_sublayer.cu)):
-  - Repacks `Q4_K`, `Q5_K`, `IQ4_XS`, `Q6_K`, `Q8_0`, and `Q4_0` weight shards in-VRAM at load time (`~110–250 ms`, `0 MB` net VRAM).
-  - Dispatches double-buffered SMEM-B 64-row Ampere Tensor Core GEMM (`mma.m16n8k16`) and template-specialized Fused `Gate+Up+GLU` kernels, plus fused `ADD -> RMS_NORM -> MUL` and 2 MB Ampere L2 cache persistence windows.
+Implemented in [src/os/system_tuner.cpp](src/os/system_tuner.cpp), [src/os/system_tuner_cuda.cu](src/os/system_tuner_cuda.cu), and [src/kernels/diff_graph_loop.cu](src/kernels/diff_graph_loop.cu):
+
+- **GPU-Agnostic Auto-Tuning**: Probes OS RAM, CPU threads, per-GPU VRAM/clocks/BW, WDDM/TCC mode, and PCIe/NVLink interconnect at boot (~10 ms, cached) to configure `n_ctx`, `cache_type_k/v`, `n_gpu_layers`, `n_ubatch`, `-sm tensor` vs `layer` split, DeltaLog checkpoint budgets, L2 persistence windows, and conditional CUDA Graph WHILE loops.
+- **Explicit Flag-Aware Adjustments**: Only adjusts GPU/RAM reservations for flags explicitly passed by the user (`-ot`, `-cmoe`, `--n-cpu-moe`, `--cache-ram`, `-nkvo`, `--mmproj`, `--no-mmproj-offload`, `-md`, `--enable-mtp`). Never enables CPU MoE offloading or speculative heads behind the user's back.
+- **Sharded Logits & Async Sparse DeltaLog**: Reduces Top-4 candidates per GPU vocab shard ([src/kernels/reduce_logits_cuda.cu](src/kernels/reduce_logits_cuda.cu)) and replays hybrid GatedDeltaNet states + sparse `dKV-Cache` without copying full vocab logits to host.
 
 ---
 
-### 1.4 Streaming UI & System Auto-Tuning
+## 4. Benchmark Results
 
-- **`diffusion-cli`** ([render_live.cpp](tools/cli/render_live.cpp)): Live 30 Hz UTF-8-aware scrolling ANSI canvas on TTY (highlighting active diffs); clean finalized equilibrium output when piped.
-- **`diffusion-server`** ([main.cpp](tools/server/main.cpp)): OpenAI-compatible `/v1/chat/completions` and `/v1/completions` that buffer until global equilibrium with 500 ms SSE keep-alive comments (`: diffusing pass=...`) so overwritten draft tokens never leak.
-- **System Auto-Tuner** ([system_tuner.cpp](src/os/system_tuner.cpp)): Probes CPU, RAM, and per-device CUDA VRAM to auto-configure `-sm tensor`, flash attention, `n_ubatch`, and context budgets without OOMs.
+**Testbed**: 2x NVIDIA RTX 3060 12GB (CC 8.6, 24 GB VRAM total), 16 CPU Threads, 47 GB RAM, Windows 11, CUDA 13.1, greedy (`temp = 0.0`), zero draft models, zero MTP.
 
----
-
-## 2. Benchmark Results
-
-### 2.1 Hardware Testbed
-- **GPUs**: 2x NVIDIA GeForce RTX 3060 12GB (CC 8.6, Total 24 GB VRAM; GPU0 PCIe x16, GPU1 PCIe 3.0 x4).
-- **System**: 16 CPU Threads / 47 GB RAM / Windows 11 x64 / CUDA 13.1 / MSVC 2022.
-- **Configuration**: Greedy (`temp = 0.0`), zero draft models, zero MTP, unmodified GGUF weights.
-
-### 2.2 Qwen3.8-27B-UD-Q4_K_M (27.3B Hybrid GatedDeltaNet + Attention)
-*65 Layers (48 GatedDeltaNet + 16 Full Attention + LM Head) | `-c 16000` | Tensor Parallel (`-sm tensor`)*
+### Qwen3.8-27B-UD-Q4_K_M (27.3B Hybrid GatedDeltaNet + Attention, `-c 16000`, `-sm tensor`)
 
 | Engine / Workload | Context / Tokens | In-VRAM Repack | Pass Latency | `tok/iter` | Speed (tok/s) | Speedup vs `llama.cpp` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -75,86 +99,101 @@ Native lock-free asynchronous sparse random-block diffusion inference engine for
 | `diffusion.gguf` (Prose, EOG @ 2267) | 16000 / 2267 | 108.7 ms (0 MB) | **54.8 ms** | **1.29** | **23.52** | **2.16×** |
 | `diffusion.gguf` (C++17 Code) | 16000 / 1024 | 242.8 ms (0 MB) | **53.9 ms** | **1.42** | **26.41** | **2.42×** |
 
-### 2.3 Gemma 4 E4B (7.5B Pure Attention)
-*Context: 8,192 | 100% GPU Offload (43/43 layers)*
+### Gemma 4 E4B (7.5B Attention, `-c 8192`, 43/43 GPU Layers)
 
-| Engine | Mode | Tokens | Time (s) | Speed (tok/s) | Tokens / Iteration | Speedup |
+| Engine | Mode | Tokens | Time (s) | Speed (tok/s) | Tokens / Iter | Speedup |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `llama.cpp` (`llama-bench`) | Autoregressive (B=1) | 32 | 0.48 | 66.26 | 1.00 | 1.00× |
-| `diffusion.gguf` | Native Wave (`W=8`) | 32 | 0.58 | 54.36 | **3.56** | Peak Wave Rate |
+| `llama.cpp` (`llama-bench`) | Autoregressive (`B=1`) | 32 | 0.48 | 66.26 | 1.00 | 1.00× |
+| `diffusion.gguf` | Native Wave (`W=8`) | 32 | 0.58 | 54.36 | **3.56** | Peak Wave |
 | `diffusion.gguf` | Peak Sustained | 256 | 3.12 | **82.05** | 1.13–3.56 | **1.24×** |
 
 ---
 
-## 3. Getting Started (Windows + CUDA)
+## 5. CLI & Server Flag Reference (`llama.cpp` Parity)
 
-### Prerequisites
-- Windows 10/11 x64
-- NVIDIA GPU with Compute Capability >= 6.0 (Marlin Tensor Core kernels require Ampere CC >= 8.0)
-- CUDA Toolkit 12.x or 13.x
-- Visual Studio 2022 (MSVC v143+) with C++17 support
-- CMake 3.18+ & Ninja
+Both `diffusion-cli` and `diffusion-server` share a unified parser ([src/common/diffusion_flags.cpp](src/common/diffusion_flags.cpp)) backed by `common/arg.cpp`.
 
-### Building from Source
+### Loading, Memory & Tensor Placement
 
-```powershell
-# Clone repository
-git clone https://github.com/razoring/diffusion.gguf.git
-cd diffusion.gguf
+| Flag | Description | Tuner Behavior |
+| :--- | :--- | :--- |
+| `-m, --model PATH` | Path to GGUF model (required) | Inspected for VRAM & arch |
+| `-c, --ctx-size, -ctx N` | Context window size | Auto-scaled from free VRAM if omitted |
+| `-ngl, --n-gpu-layers N\|auto\|all` | Layers offloaded to GPU | Auto-clamped on overflow |
+| `-sm, --split-mode none\|layer\|row\|tensor` | Multi-GPU split strategy | PCIe/VRAM cost-modeled if omitted |
+| `-ctk / -ctv TYPE` | KV cache type (`f16`, `q8_0`, `q4_0`, ...) | Auto-cascades on tight VRAM |
+| `-ot, --override-tensor PAT=BUFT` | Override tensor placement regex | **Subtracted from GPU VRAM budget** |
+| `-cmoe, --cpu-moe` | Pin all MoE expert weights on CPU | **Subtracted from GPU VRAM budget** |
+| `-ncmoe, --n-cpu-moe N` | Pin first `N` layers' MoE experts on CPU | **Subtracted from GPU VRAM budget** |
+| `-cram, --cache-ram N` | Prompt/slot RAM cache cap in MiB (`-1` inf, `0` off) | Validated against free host RAM |
+| `-dio / --direct-io / --no-direct-io` | Toggle unbuffered direct file I/O | Passed directly to `llama_model_params` |
+| `--mmap / --no-mmap / --mlock` | Memory-mapped weights or RAM lock | Passed directly to `llama_model_params` |
+| `--no-extra-bufts / --no-host` | Disable extra weight-repack/host buffers | Passed directly to `llama_model_params` |
+| `-nkvo, --no-kv-offload` | Keep KV cache in host RAM | Excluded from GPU VRAM demand |
+| `--load-mode mmap\|direct\|no-mmap\|eager` | Compatibility loader preset | Maps directly without overriding GPU tuning |
+| `--lazy-mode / --no-lazy-mode` | Defer weight paging / skip warmup | Compatibility alias (`mmap` + `no-warmup`) |
 
-# Apply ordered upstream llama.cpp patches (if starting from clean submodule)
-.\scripts\apply_patches.ps1
+### Multimodal, Templating & Reasoning
 
-# Configure and compile with Ninja + CUDA
-cmake -B build-ninja-cuda -G Ninja -DGGML_CUDA=ON -DLLAMA_OPENSSL=OFF -DCMAKE_CUDA_ARCHITECTURES=86 -DCMAKE_BUILD_TYPE=Release
-cmake --build build-ninja-cuda -j 16
+| Flag | Description |
+| :--- | :--- |
+| `-mm, --mmproj PATH` | Path to multimodal vision projector GGUF ([src/mtmd/clip_vision.cpp](src/mtmd/clip_vision.cpp)) |
+| `--mmproj-offload / --no-mmproj-offload` | Offload vision encoder to GPU (default: `on`; auto-falls back to CPU if VRAM tight) |
+| `--mmproj-auto / --no-mmproj` | Enable/disable projector loading |
+| `--image PATH[,PATH...]` | Attach image file(s) in CLI or REPL (`/image <path>` in REPL) |
+| `--jinja / --no-jinja` | Toggle Jinja chat template engine |
+| `--chat-template S / --chat-template-file P` | Override chat template inline or from file |
+| `--chat-template-kwargs JSON` | Pass extra template kwargs (also supported per-request in HTTP body) |
+| `-rea, --reasoning on\|off\|auto` | Toggle model thinking mode (`enable_thinking`) |
+| `--reasoning-format none\|deepseek\|deepseek-legacy\|auto` | Control `<think>` extraction vs inline formatting |
+| `--reasoning-budget N / --reasoning-budget-message S` | Enforce thinking token limit & forced transition suffix |
+| `--reasoning-preserve / --no-reasoning-preserve` | Preserve reasoning trace across multi-turn templates |
 
-# Run test suite
-$env:PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1\bin;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1\bin\x64;$env:PATH"
-ctest --test-dir build-ninja-cuda --output-on-failure
-```
+### Opt-In Speculative & MTP Acceleration (OFF by Default)
+
+| Flag | Description |
+| :--- | :--- |
+| `--enable-mtp, --mtp` | Enable model's NextN Multi-Token Prediction heads (`OFF` by default) |
+| `--nextn N` | Number of NextN speculative steps/layers |
+| `-md, --model-draft PATH` | Draft GGUF model for sparse block seeding (`OFF` by default) |
+| `-ngld, --gpu-layers-draft N` | GPU layers for draft model (`auto` from residual VRAM if omitted) |
+| `--draft-max N / --draft-min N / --draft-p-min P` | Draft rollout horizon & early-stop probability |
+| `--spec-type TYPE / -ng N / -lcs PATH / -lcd PATH` | N-gram speculative method and static/dynamic lookup caches |
+
+### Diffusion Tuning
+
+| Flag | Description |
+| :--- | :--- |
+| `--mode whole\|block` | Diffusion scheduling mode (default: `whole`) |
+| `--block-size N` / `--sparse-blocks K` | Micro-block width `b` (1..8) and active wave blocks `k` (1..4) |
+| `--diffusion-steps N` / `--max-iters N` | Refinement passes per window & iteration limit |
+| `--init ngram\|random\|pad\|adaptive` | Initial virgin canvas guess strategy |
+| `--no-cuda-graph-loop` / `--reprobe-hw` | Disable CUDA 13 graph loop or force GPU benchmark re-calibration |
 
 ---
 
-## 4. Usage
+## 6. Multimodal Vision & HTTP API
 
-See [deploy.txt](deploy.txt) for quick-start Windows 11 launch commands.
+`diffusion-server` exposes OpenAI-compatible endpoints:
 
-### Interactive & Batch CLI (`diffusion-cli`)
+- `POST /v1/chat/completions` & `POST /chat/completions` (supports `tools`, `stream: true` with `: diffusing` SSE keep-alives, `reasoning_format`, `enable_thinking`, `chat_template_kwargs`, and `content` arrays containing `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` when started with `--mmproj`)
+- `POST /v1/completions`
+- `GET /health`, `GET /v1/models`, `GET /slots`, `GET /metrics`
+
+Example CLI image inference:
 
 ```powershell
 .\build-ninja-cuda\bin\diffusion-cli.exe `
-    -m "models\Qwen3.8-27B-UD-Q4_K_M.gguf" `
-    -c 16000 `
-    -n 2048 `
-    -temp 0.0 `
-    -p "Write a concise history of Computer Science."
-```
-
-Key arguments:
-- `-m, --model <path>`: Path to unmodified GGUF model file.
-- `-p, --prompt <text>`: Single-turn prompt (omit for interactive REPL).
-- `-c, --ctx-size <n>`: Context window size (auto-tuned if omitted).
-- `-n, --n-predict <n>`: Maximum tokens to generate.
-- `-temp <float>`: Sampling temperature (`0.0` for greedy).
-- `--block-size <n>`: Micro-block size `b` (default: `4`).
-- `--sparse-blocks <n>`: Sparse blocks `k` sampled per pass (default: `1`, `W_sparse = k * b`).
-- `--boltzmann-beta <f>`, `--boltzmann-floor <f>`: Boltzmann block sampling inverse temperature & revisit floor.
-- `--no-eog-trim`: Disable dynamic soft EOG horizon trimming.
-- `--stats`: Print JSON diffusion throughput & convergence metrics.
-
-### OpenAI-Compatible HTTP Server (`diffusion-server`)
-
-```powershell
-.\build-ninja-cuda\bin\diffusion-server.exe `
-    -m "models\Qwen3.8-27B-UD-Q4_K_M.gguf" `
-    -c 16000 `
-    --host 0.0.0.0 `
-    --port 8080
+    -m "models\vision-llm.gguf" `
+    --mmproj "models\mmproj-f16.gguf" `
+    --no-mmproj-offload `
+    --image "photo.png" `
+    --jinja -rea auto `
+    -p "Describe the objects in this image."
 ```
 
 ---
 
-## 5. Acknowledgements
+## 7. Acknowledgements
 
-This project builds on top of [llama.cpp](https://github.com/ggerganov/llama.cpp) and the GGML tensor library. We express our gratitude to Georgi Gerganov and the entire llama.cpp open-source community.
+Built on [llama.cpp](https://github.com/ggerganov/llama.cpp) and GGML. Thanks to Georgi Gerganov and the `llama.cpp` community.

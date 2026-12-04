@@ -72,3 +72,17 @@ add_executable(test_system_tuner
 target_include_directories(test_system_tuner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(test_system_tuner PRIVATE diffusion_core)
 add_test(NAME test_system_tuner COMMAND test_system_tuner)
+
+add_executable(test_cli_server_flags
+    unit/test_cli_server_flags.cpp
+)
+target_include_directories(test_cli_server_flags PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(test_cli_server_flags PRIVATE diffusion_core)
+add_test(NAME test_cli_server_flags COMMAND test_cli_server_flags)
+
+add_executable(test_mtmd_clip
+    unit/test_mtmd_clip.cpp
+)
+target_include_directories(test_mtmd_clip PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(test_mtmd_clip PRIVATE diffusion_core)
+add_test(NAME test_mtmd_clip COMMAND test_mtmd_clip)

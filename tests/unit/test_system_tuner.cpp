@@ -1,6 +1,9 @@
 #include "os/system_tuner.h"
+#include "ggml.h"
+#include "gguf.h"
 #include <cassert>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
 
 using namespace diffusion;
@@ -230,6 +233,92 @@ int main() {
         }
     }
 
-    std::cout << "test_system_tuner PASSED (all 8 cases)\n";
+    // 9. Explicit flag adjustments (-ot / -ncmoe / --mmproj / -md) without auto-enabling CPU MoE or draft
+    {
+        SystemProfile sys;
+        sys.os_name = "Linux";
+        sys.cpu_threads = 16;
+        sys.total_ram_bytes = 64ULL << 30;
+        sys.free_ram_bytes = 48ULL << 30;
+        sys.gpus.push_back(make_gpu(0, "Generic 12GB GPU", 8, 6, 12, 28, 1777, 360.0, 51.0, 3, 2, 12.0, 8.0, false));
+        sys.gpu_count = 1;
+
+        // Baseline 15 GB model with NO overrides -> partial offload on 12 GB GPU
+        auto m = make_27b_hybrid_model();
+        {
+            BackendConfig b;
+            GenParams p;
+            ExplicitFlags f;
+            auto_tune_system_with_profile(sys, b, p, f, false, &m);
+            assert(b.n_gpu_layers < m.n_layer_all);
+            assert(b.enable_mtp == false && p.speculative.is_enabled() == false);
+        }
+
+        // With explicit -ncmoe / -ot saving 7 GB -> full 100% GPU offload & higher context!
+        {
+            BackendConfig b;
+            GenParams p;
+            ExplicitFlags f;
+            f.n_cpu_moe = true;
+            b.n_cpu_moe = 32;
+            auto m_ot = m;
+            m_ot.cpu_overridden_tensor_bytes = 7ULL << 30;
+            auto_tune_system_with_profile(sys, b, p, f, false, &m_ot);
+            assert(b.n_gpu_layers >= m_ot.n_layer_all);
+        }
+
+        // Real GGUF tensor inspection for -ncmoe / -ot
+        auto tmp_gguf = (std::filesystem::temp_directory_path() / "test_moe_tuner.gguf").string();
+        {
+            ggml_init_params gp = { 4ULL * 1024 * 1024, nullptr, true };
+            ggml_context* gc = ggml_init(gp);
+            gguf_context* gf = gguf_init_empty();
+            gguf_set_val_str(gf, "general.architecture", "qwen35moe");
+            gguf_set_val_u32(gf, "qwen35moe.block_count", 4);
+            gguf_set_val_u32(gf, "qwen35moe.embedding_length", 64);
+            gguf_set_val_u32(gf, "qwen35moe.attention.head_count", 4);
+            gguf_set_val_u32(gf, "qwen35moe.attention.head_count_kv", 2);
+            auto add_t = [&](const char* nm, int64_t n0, int64_t n1) {
+                ggml_tensor* t = ggml_new_tensor_2d(gc, GGML_TYPE_F32, n0, n1);
+                ggml_set_name(t, nm);
+                gguf_add_tensor(gf, t);
+            };
+            add_t("blk.0.ffn_gate_exps.weight", 64, 64);
+            add_t("blk.1.ffn_up_exps.weight", 64, 64);
+            add_t("blk.0.attn_q.weight", 64, 64);
+            assert(gguf_write_to_file(gf, tmp_gguf.c_str(), true));
+            gguf_free(gf);
+            ggml_free(gc);
+
+            BackendConfig b;
+            b.model_path = tmp_gguf;
+            b.n_cpu_moe = 1;
+            GenParams p;
+            ExplicitFlags f;
+            f.n_cpu_moe = true;
+            auto_tune_system_with_profile(sys, b, p, f, false, nullptr);
+            assert(b.n_gpu_layers >= 4);
+            std::filesystem::remove(tmp_gguf);
+        }
+
+        // mmproj tight VRAM fallback + cache-ram clamp
+        {
+            BackendConfig b;
+            GenParams p;
+            ExplicitFlags f;
+            f.cache_ram_mib = true;
+            b.cache_ram_mib = 999999; // exceeds free RAM -> clamped
+            b.mmproj_path = "fake.gguf";
+            b.mmproj_use_gpu = true;
+            auto m_tight = make_8b_model();
+            m_tight.model_bytes = 9ULL << 30;
+            m_tight.mmproj_bytes = 3ULL << 30;
+            auto_tune_system_with_profile(sys, b, p, f, false, &m_tight);
+            assert(b.cache_ram_mib < 999999);
+            assert(b.mmproj_use_gpu == false); // Auto-fallback to CPU when mmproj won't fit
+        }
+    }
+
+    std::cout << "test_system_tuner PASSED (all 9 cases)\n";
     return 0;
 }

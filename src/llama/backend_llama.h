@@ -3,6 +3,7 @@
 #include "diffusion/backend.h"
 #include "ggml-cuda.h"
 #include "llama.h"
+#include <map>
 #include <string>
 #include <vector>
 
@@ -19,16 +20,52 @@ struct BackendConfig {
     bool flash_attn = true;
     bool swa_full = true;
     bool kv_unified = true;
-    bool enable_mtp = false;
+    bool enable_mtp = false; // Strictly OFF by default
     int32_t nextn = 0;
     bool no_perf = true;
     bool no_warmup = false;
+    bool offload_kqv = true;
+    bool no_kv_offload = false;
+    bool op_offload = true;
+    float defrag_thold = -1.0f;
+    bool ctx_shift = true;
 
     // Multi-GPU options
     int32_t split_mode = 1; // 0=none, 1=layer (default), 2=row, 3=tensor
     bool split_auto = false;
     int32_t main_gpu = 0;
     std::string tensor_split_str; // comma-separated proportions, e.g. "3,2" or "1,1"
+    std::vector<ggml_backend_dev_t> devices;
+
+    // Tensor / MoE buffer placement & memory flags (-ot, -cmoe, -ncmoe, -cram, -dio, --load-mode, --lazy-mode)
+    std::vector<std::string> tensor_buft_override_specs;
+    std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
+    std::vector<llama_model_kv_override> kv_overrides;
+    int32_t n_cpu_moe = 0;
+    bool cpu_moe = false;
+    int32_t cache_ram_mib = -1;
+    std::string load_mode;
+    bool lazy_mode = false;
+    bool use_mmap = true;
+    bool use_direct_io = false;
+    bool use_mlock = false;
+    bool check_tensors = false;
+    bool use_extra_bufts = true;
+    bool no_host = false;
+
+    // Multimodal projector (--mmproj, --no-mmproj-offload)
+    std::string mmproj_path;
+    bool mmproj_use_gpu = true;
+    bool no_mmproj = false;
+
+    // Chat templating & reasoning defaults (--jinja, --reasoning*)
+    bool use_jinja = true;
+    int32_t enable_reasoning = -1; // -1 = auto, 0 = off, 1 = on
+    std::string reasoning_format = "auto";
+    bool reasoning_preserve_set = false;
+    bool reasoning_preserve = false;
+    std::string custom_chat_template;
+    std::map<std::string, std::string> chat_template_kwargs;
 
     // Model adaptation (Phase 1)
     std::vector<std::pair<std::string, float>> loras;
@@ -40,11 +77,6 @@ struct BackendConfig {
     // KV Cache Quantization (Phase 1)
     std::string cache_type_k = "f16";
     std::string cache_type_v = "f16";
-
-    // Memory locking & mapping (Phase 2)
-    bool use_mmap = true;
-    bool use_mlock = false;
-    bool check_tensors = false;
 
     // RoPE and YaRN (Phase 2)
     int32_t rope_scaling_type = -1; // -1 = default / from model
@@ -146,7 +178,31 @@ public:
     bool load_prompt_cache(const std::string& path, std::vector<int32_t>& tokens) override;
 
     void set_embeddings(bool enable) override;
+    int n_embd_inp() const override { return n_embd_inp_; }
+    bool uses_mrope() const override;
+    LogitsView last_logits_view() const override;
+    bool eval_embd(
+        const float* embd,
+        int n_tokens,
+        int n_embd_dim,
+        int pos0,
+        bool non_causal,
+        int32_t seq_id = 0,
+        const int32_t* mrope_pos = nullptr,
+        bool want_logits = true
+    ) override;
     std::vector<float> get_embeddings_seq(int32_t seq_id = 0) const override;
+
+    bool has_mtp() const override;
+    int nextn_layers() const override;
+    bool predict_nextn(
+        int32_t last_token,
+        int32_t pos,
+        int k_steps,
+        std::vector<int32_t>& out_tokens,
+        std::vector<float>& out_probs,
+        int32_t seq_id = 0
+    ) override;
 
     llama_model* raw_model() const { return model_; }
     llama_context* raw_context() const { return ctx_; }
@@ -155,6 +211,9 @@ public:
 private:
     llama_model* model_ = nullptr;
     llama_context* ctx_ = nullptr;
+    llama_context* mtp_ctx_ = nullptr;
+    bool mtp_enabled_ = false;
+    int32_t mtp_nextn_ = 0;
     int n_vocab_ = 0;
     int n_ctx_ = 0;
     int n_embd_ = 0;

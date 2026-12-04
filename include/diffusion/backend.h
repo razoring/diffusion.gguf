@@ -25,6 +25,18 @@ struct LogitsView {
     }
 };
 
+class IDiffusionSpeculator {
+public:
+    virtual ~IDiffusionSpeculator() = default;
+    virtual void observe(const std::vector<int32_t>& tokens) = 0;
+    virtual int propose(
+        const std::vector<int32_t>& prefix,
+        int n_max,
+        std::vector<int32_t>& out_tokens,
+        std::vector<float>& out_probs
+    ) = 0;
+};
+
 class IModelBackend {
 public:
     virtual ~IModelBackend() = default;
@@ -138,10 +150,41 @@ public:
     virtual bool save_prompt_cache(const std::string& path, const std::vector<int32_t>& tokens) { (void)path; (void)tokens; return false; }
     virtual bool load_prompt_cache(const std::string& path, std::vector<int32_t>& tokens) { (void)path; (void)tokens; return false; }
 
-    // Embeddings
+    // Embeddings & Multimodal vision injection
     virtual void set_embeddings(bool enable) { (void)enable; }
     virtual int n_embd() const { return 0; }
+    virtual int n_embd_inp() const { return n_embd(); }
+    virtual bool uses_mrope() const { return false; }
+    virtual LogitsView last_logits_view() const { return LogitsView{}; }
+    virtual bool eval_embd(
+        const float* embd,
+        int n_tokens,
+        int n_embd_dim,
+        int pos0,
+        bool non_causal,
+        int32_t seq_id = 0,
+        const int32_t* mrope_pos = nullptr,
+        bool want_logits = true
+    ) {
+        (void)embd; (void)n_tokens; (void)n_embd_dim; (void)pos0; (void)non_causal; (void)seq_id; (void)mrope_pos; (void)want_logits;
+        return false;
+    }
     virtual std::vector<float> get_embeddings_seq(int32_t seq_id = 0) const { (void)seq_id; return {}; }
+
+    // Opt-in MTP / NextN hooks (inactive unless enable_mtp == true)
+    virtual bool has_mtp() const { return false; }
+    virtual int nextn_layers() const { return 0; }
+    virtual bool predict_nextn(
+        int32_t last_token,
+        int32_t pos,
+        int k_steps,
+        std::vector<int32_t>& out_tokens,
+        std::vector<float>& out_probs,
+        int32_t seq_id = 0
+    ) {
+        (void)last_token; (void)pos; (void)k_steps; (void)out_tokens; (void)out_probs; (void)seq_id;
+        return false;
+    }
 };
 
 } // namespace diffusion

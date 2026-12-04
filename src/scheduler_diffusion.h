@@ -26,7 +26,8 @@ public:
         const ITokenizer& tokenizer,
         ISamplerChain& sampler,
         int default_max_diffusion_steps = 4,
-        InitGuesser* guesser = nullptr
+        InitGuesser* guesser = nullptr,
+        IDiffusionSpeculator* speculator = nullptr
     );
 
     ~SchedulerDiffusion() override;
@@ -54,6 +55,7 @@ private:
     ISamplerChain& sampler_;
     int default_max_diffusion_steps_;
     InitGuesser* guesser_ = nullptr;
+    IDiffusionSpeculator* speculator_ = nullptr;
 
     kernels::DeviceDiffusionBuffers device_bufs_;
     bool device_bufs_allocated_ = false;

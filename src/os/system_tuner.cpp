@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
+#include <regex>
 #include <thread>
 
 #if defined(_WIN32)
@@ -142,10 +143,14 @@ static void normalize_profile_gpus(const SystemProfile& in, std::vector<GpuDevic
 
 struct ModelMeta {
     size_t   model_bytes = 0;
+    size_t   cpu_overridden_tensor_bytes = 0;
+    size_t   mmproj_bytes = 0;
+    size_t   draft_model_bytes = 0;
     int      n_layer_all = 0;
     int      n_head_kv = 0;
     int      key_length = 0;
     int      full_attention_interval = 1;
+    int      nextn_predict_layers = 0;
     uint32_t train_ctx_len = 0;
     uint32_t embd = 0;
     uint32_t n_vocab = 0;
@@ -155,8 +160,103 @@ struct ModelMeta {
     std::string model_arch;
 };
 
-static ModelMeta inspect_model_meta(const std::string& path) {
+static bool is_cpu_buffer_type_name(const std::string& buft_name) {
+    if (buft_name.empty()) return true;
+    std::string up = buft_name;
+    for (char& c : up) {
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return up.find("CUDA") == std::string::npos &&
+           up.find("ROCM") == std::string::npos &&
+           up.find("HIP") == std::string::npos &&
+           up.find("METAL") == std::string::npos &&
+           up.find("VULKAN") == std::string::npos &&
+           up.find("SYCL") == std::string::npos;
+}
+
+static size_t compute_cpu_overridden_bytes_from_gguf(
+    struct gguf_context* gctx,
+    const BackendConfig& backend,
+    const ExplicitFlags& flags
+) {
+    const bool has_explicit_override =
+        flags.override_tensor || flags.cpu_moe || flags.n_cpu_moe ||
+        backend.cpu_moe || backend.n_cpu_moe > 0 ||
+        !backend.tensor_buft_override_specs.empty() || !backend.tensor_buft_overrides.empty();
+    if (!gctx || !has_explicit_override) {
+        return 0;
+    }
+
+    std::vector<std::regex> patterns;
+    auto push_pattern = [&](const std::string& p) {
+        if (p.empty()) return;
+        try {
+            patterns.emplace_back(p, std::regex::ECMAScript | std::regex::optimize);
+        } catch (...) {
+        }
+    };
+
+    if (backend.cpu_moe) {
+        push_pattern(R"(blk\.[0-9]+\.ffn_(gate|up|down)_exps\..*)");
+    }
+    for (int l = 0; l < backend.n_cpu_moe; ++l) {
+        push_pattern("blk\\." + std::to_string(l) + R"(\.ffn_(gate|up|down)_exps\..*)");
+    }
+    for (const auto& spec : backend.tensor_buft_override_specs) {
+        size_t eq = spec.find('=');
+        if (eq == std::string::npos) continue;
+        std::string pat = spec.substr(0, eq);
+        std::string buft = spec.substr(eq + 1);
+        if (is_cpu_buffer_type_name(buft)) {
+            push_pattern(pat);
+        }
+    }
+    for (const auto& tbo : backend.tensor_buft_overrides) {
+        if (!tbo.pattern) break;
+        const char* bname = tbo.buft ? ggml_backend_buft_name(tbo.buft) : "CPU";
+        if (bname && is_cpu_buffer_type_name(bname)) {
+            push_pattern(tbo.pattern);
+        }
+    }
+
+    if (patterns.empty()) return 0;
+
+    size_t saved_bytes = 0;
+    const int64_t n_tensors = gguf_get_n_tensors(gctx);
+    for (int64_t t = 0; t < n_tensors; ++t) {
+        const char* tname = gguf_get_tensor_name(gctx, t);
+        if (!tname) continue;
+        for (const auto& rx : patterns) {
+            if (std::regex_search(tname, rx)) {
+                saved_bytes += gguf_get_tensor_size(gctx, t);
+                break;
+            }
+        }
+    }
+    return saved_bytes;
+}
+
+static ModelMeta inspect_model_meta(
+    const std::string& path,
+    const BackendConfig& backend,
+    const ExplicitFlags& flags,
+    const std::string& draft_path
+) {
     ModelMeta m;
+    if (!backend.mmproj_path.empty() && !backend.no_mmproj) {
+        try {
+            if (std::filesystem::exists(backend.mmproj_path)) {
+                m.mmproj_bytes = std::filesystem::file_size(backend.mmproj_path);
+            }
+        } catch (...) {}
+    }
+    if (!draft_path.empty()) {
+        try {
+            if (std::filesystem::exists(draft_path)) {
+                m.draft_model_bytes = std::filesystem::file_size(draft_path);
+            }
+        } catch (...) {}
+    }
     if (path.empty()) return m;
     try {
         if (!std::filesystem::exists(path)) return m;
@@ -182,6 +282,8 @@ static ModelMeta inspect_model_meta(const std::string& path) {
                 m.key_length = static_cast<int>(gguf_get_val_u32(gctx, i));
             } else if (str_ends_with(key, ".full_attention_interval")) {
                 m.full_attention_interval = static_cast<int>(gguf_get_val_u32(gctx, i));
+            } else if (str_ends_with(key, ".nextn_predict_layers")) {
+                m.nextn_predict_layers = static_cast<int>(gguf_get_val_u32(gctx, i));
             } else if (str_ends_with(key, ".context_length")) {
                 m.train_ctx_len = gguf_get_val_u32(gctx, i);
             } else if (str_ends_with(key, ".embedding_length") && m.embd == 0) {
@@ -196,6 +298,7 @@ static ModelMeta inspect_model_meta(const std::string& path) {
                 m.n_vocab = static_cast<uint32_t>(gguf_get_arr_n(gctx, i));
             }
         }
+        m.cpu_overridden_tensor_bytes = compute_cpu_overridden_bytes_from_gguf(gctx, backend, flags);
         gguf_free(gctx);
     } catch (...) {}
     return m;
@@ -213,19 +316,69 @@ void auto_tune_system_with_profile(
 ) {
     ModelMeta meta;
     if (model_hint) {
-        meta.model_bytes             = model_hint->model_bytes;
-        meta.n_layer_all             = model_hint->n_layer_all;
-        meta.n_head_kv               = model_hint->n_head_kv;
-        meta.key_length              = model_hint->key_length;
-        meta.full_attention_interval = model_hint->full_attention_interval;
-        meta.train_ctx_len           = model_hint->train_ctx_len;
-        meta.embd                    = model_hint->embd;
-        meta.n_vocab                 = model_hint->n_vocab;
-        meta.ssm_state_size          = model_hint->ssm_state_size;
-        meta.ssm_time_step_rank      = model_hint->ssm_time_step_rank;
-        meta.model_arch              = model_hint->model_arch;
+        meta.model_bytes                 = model_hint->model_bytes;
+        meta.cpu_overridden_tensor_bytes = model_hint->cpu_overridden_tensor_bytes;
+        meta.mmproj_bytes                = model_hint->mmproj_bytes;
+        meta.draft_model_bytes           = model_hint->draft_model_bytes;
+        meta.nextn_predict_layers        = model_hint->nextn_predict_layers;
+        meta.n_layer_all                 = model_hint->n_layer_all;
+        meta.n_head_kv                   = model_hint->n_head_kv;
+        meta.key_length                  = model_hint->key_length;
+        meta.full_attention_interval     = model_hint->full_attention_interval;
+        meta.train_ctx_len               = model_hint->train_ctx_len;
+        meta.embd                        = model_hint->embd;
+        meta.n_vocab                     = model_hint->n_vocab;
+        meta.ssm_state_size              = model_hint->ssm_state_size;
+        meta.ssm_time_step_rank          = model_hint->ssm_time_step_rank;
+        meta.model_arch                  = model_hint->model_arch;
     } else {
-        meta = inspect_model_meta(backend.model_path);
+        meta = inspect_model_meta(backend.model_path, backend, flags, params.speculative.draft_model_path);
+    }
+
+    const size_t gpu_model_bytes = (meta.model_bytes > meta.cpu_overridden_tensor_bytes)
+        ? (meta.model_bytes - meta.cpu_overridden_tensor_bytes)
+        : 0ULL;
+
+    // Multimodal projector VRAM footprint (--mmproj / --no-mmproj-offload)
+    const bool has_mmproj = (!backend.mmproj_path.empty() || meta.mmproj_bytes > 0) && !backend.no_mmproj;
+    size_t mmproj_vram_reserve = (has_mmproj && backend.mmproj_use_gpu && meta.mmproj_bytes > 0)
+        ? (meta.mmproj_bytes + (256ULL << 20))
+        : 0ULL;
+
+    // Strictly opt-in speculative draft & MTP reservation (0 bytes unless explicitly requested)
+    size_t draft_vram_reserve = 0ULL;
+    const bool has_draft_model = params.speculative.is_enabled() &&
+        (!params.speculative.draft_model_path.empty() || meta.draft_model_bytes > 0);
+
+    // RAM cache cap accounting (--cache-ram)
+    bool cache_ram_clamped = false;
+    if (flags.cache_ram_mib && backend.cache_ram_mib > 0 && sys.free_ram_bytes > 0) {
+        const size_t safe_ram_mib = static_cast<size_t>(
+            (static_cast<double>(sys.free_ram_bytes) * 0.70) / static_cast<double>(1024ULL * 1024ULL));
+        if (static_cast<size_t>(backend.cache_ram_mib) > safe_ram_mib && safe_ram_mib > 0) {
+            backend.cache_ram_mib = static_cast<int32_t>(safe_ram_mib);
+            cache_ram_clamped = true;
+        }
+    }
+
+    // Opt-in MTP synchronization (never enabled automatically)
+    if (backend.enable_mtp || params.enable_mtp) {
+        backend.enable_mtp = true;
+        params.enable_mtp = true;
+        if (meta.nextn_predict_layers > 0) {
+            if (!flags.nextn && backend.nextn <= 0) {
+                backend.nextn = meta.nextn_predict_layers;
+                params.nextn = meta.nextn_predict_layers;
+            } else if (backend.nextn > meta.nextn_predict_layers) {
+                backend.nextn = meta.nextn_predict_layers;
+                params.nextn = meta.nextn_predict_layers;
+            }
+        }
+    } else {
+        backend.enable_mtp = false;
+        params.enable_mtp = false;
+        backend.nextn = 0;
+        params.nextn = 0;
     }
 
     if (meta.key_length == 0 && meta.embd > 0 && meta.n_head > 0) {
@@ -323,15 +476,30 @@ void auto_tune_system_with_profile(
         params.sparse_blocks = (ridge_flops_per_byte >= 240.0) ? 2 : 1;
     }
 
-    // 3. Context Size Tuning
+    // Draft model opt-in accounting: auto-offload to GPU only if residual VRAM permits
+    if (has_draft_model && meta.draft_model_bytes > 0) {
+        const size_t draft_est = meta.draft_model_bytes + (128ULL << 20);
+        if (params.speculative.draft_gpu_layers == 0) {
+            draft_vram_reserve = 0ULL;
+        } else if (usable_vram > gpu_model_bytes + mmproj_vram_reserve + draft_est + (1536ULL << 20)) {
+            draft_vram_reserve = draft_est;
+            if (!flags.draft_gpu_layers) params.speculative.draft_gpu_layers = 999;
+        } else {
+            if (!flags.draft_gpu_layers) params.speculative.draft_gpu_layers = 0;
+            draft_vram_reserve = (flags.draft_gpu_layers && params.speculative.draft_gpu_layers > 0) ? draft_est : 0ULL;
+        }
+    }
+
+    // 3. Context Size Tuning (uses gpu_model_bytes minus CPU-pinned -ot/-ncmoe/-cmoe tensors)
+    const size_t base_gpu_weights = gpu_model_bytes + mmproj_vram_reserve + draft_vram_reserve;
     if (!flags.n_ctx) {
         if (meta.train_ctx_len > 0 && meta.train_ctx_len < 4096) {
             backend.n_ctx = static_cast<int32_t>(meta.train_ctx_len);
-        } else if (usable_vram > meta.model_bytes + (8ULL << 30)) {
+        } else if (usable_vram > base_gpu_weights + (8ULL << 30)) {
             backend.n_ctx = 16384;
-        } else if (usable_vram > meta.model_bytes + (4ULL << 30)) {
+        } else if (usable_vram > base_gpu_weights + (4ULL << 30)) {
             backend.n_ctx = 8192;
-        } else if (usable_vram > meta.model_bytes + (1536ULL << 20)) {
+        } else if (usable_vram > base_gpu_weights + (1536ULL << 20)) {
             backend.n_ctx = 4096;
         } else {
             backend.n_ctx = 2048;
@@ -345,19 +513,22 @@ void auto_tune_system_with_profile(
         ? static_cast<size_t>(recurrent_layers) * h_v * s_v * s_v * sizeof(float) * 4ULL
         : 0ULL;
     const size_t logits_buf_bytes = static_cast<size_t>(meta.n_vocab) * 64ULL * sizeof(float);
+    const size_t mtp_buf_bytes = backend.enable_mtp
+        ? static_cast<size_t>(std::max(64, backend.n_ubatch)) * meta.embd * sizeof(float)
+        : 0ULL;
 
     const int ctx = std::max(128, backend.n_ctx);
-    const size_t kv_bytes_f16  = static_cast<size_t>(ctx * kv_elems_per_token * 2.0);
-    const size_t kv_bytes_q8_0 = static_cast<size_t>(ctx * kv_elems_per_token * 1.0625);
-    const size_t preliminary_scratch = recurrent_state_bytes + logits_buf_bytes + (256ULL << 20);
+    const size_t kv_bytes_f16  = backend.no_kv_offload ? 0ULL : static_cast<size_t>(ctx * kv_elems_per_token * 2.0);
+    const size_t kv_bytes_q8_0 = backend.no_kv_offload ? 0ULL : static_cast<size_t>(ctx * kv_elems_per_token * 1.0625);
+    const size_t preliminary_scratch = recurrent_state_bytes + logits_buf_bytes + mtp_buf_bytes + (256ULL << 20);
 
     // 5. KV Cache Quantization Cascade
     bool kv_auto_quantized = false;
     if (!flags.cache_type_k && !flags.cache_type_v) {
-        if (meta.model_bytes + kv_bytes_f16 + preliminary_scratch <= usable_vram) {
+        if (base_gpu_weights + kv_bytes_f16 + preliminary_scratch <= usable_vram) {
             backend.cache_type_k = "f16";
             backend.cache_type_v = "f16";
-        } else if (meta.model_bytes + kv_bytes_q8_0 + preliminary_scratch <= usable_vram) {
+        } else if (base_gpu_weights + kv_bytes_q8_0 + preliminary_scratch <= usable_vram) {
             backend.cache_type_k = "q8_0";
             backend.cache_type_v = "q8_0";
             backend.flash_attn = true;
@@ -376,10 +547,19 @@ void auto_tune_system_with_profile(
              backend.cache_type_k == "q4_1" || backend.cache_type_v == "q4_1" ||
              backend.cache_type_k == "iq4_nl" || backend.cache_type_v == "iq4_nl") bpe = 0.5625;
     const size_t selected_kv_bytes = static_cast<size_t>(ctx * kv_elems_per_token * bpe);
+    const size_t kv_vram_bytes = backend.no_kv_offload ? 0ULL : selected_kv_bytes;
+
+    // Auto-fallback mmproj to CPU if tight VRAM and user didn't force GPU offload
+    if (mmproj_vram_reserve > 0 && !flags.mmproj_offload &&
+        gpu_model_bytes + kv_vram_bytes + preliminary_scratch + mmproj_vram_reserve > usable_vram) {
+        backend.mmproj_use_gpu = false;
+        mmproj_vram_reserve = 0ULL;
+    }
 
     // Scale n_ubatch and n_batch dynamically from free VRAM headroom & compute TFLOPS
-    const size_t vram_slack = (usable_vram > meta.model_bytes + selected_kv_bytes)
-        ? (usable_vram - meta.model_bytes - selected_kv_bytes)
+    const size_t total_fixed_gpu = gpu_model_bytes + kv_vram_bytes + mmproj_vram_reserve + draft_vram_reserve;
+    const size_t vram_slack = (usable_vram > total_fixed_gpu)
+        ? (usable_vram - total_fixed_gpu)
         : 0ULL;
     const size_t slack_per_gpu = (gpu_count > 0) ? (vram_slack / static_cast<size_t>(gpu_count)) : 0ULL;
 
@@ -403,10 +583,10 @@ void auto_tune_system_with_profile(
     const size_t compute_graph_bytes =
         static_cast<size_t>(std::max(64, backend.n_ubatch)) * static_cast<size_t>(meta.embd) * sizeof(float) * 16ULL +
         (192ULL << 20);
-    const size_t scratch_bytes = recurrent_state_bytes + logits_buf_bytes + compute_graph_bytes;
+    const size_t scratch_bytes = recurrent_state_bytes + logits_buf_bytes + mtp_buf_bytes + compute_graph_bytes;
 
     // 6. GPU Layer Allocation & Overflow Protection
-    const size_t total_vram_needed = meta.model_bytes + selected_kv_bytes + scratch_bytes;
+    const size_t total_vram_needed = gpu_model_bytes + kv_vram_bytes + mmproj_vram_reserve + draft_vram_reserve + scratch_bytes;
     bool layers_clamped = false;
 
     if (gpu_count > 0 && usable_vram > 0) {
@@ -416,11 +596,13 @@ void auto_tune_system_with_profile(
             }
         } else {
             size_t vram_for_weights = 0;
-            if (usable_vram > (selected_kv_bytes + scratch_bytes)) {
-                vram_for_weights = usable_vram - (selected_kv_bytes + scratch_bytes);
+            const size_t fixed_non_layer = kv_vram_bytes + mmproj_vram_reserve + draft_vram_reserve + scratch_bytes;
+            if (usable_vram > fixed_non_layer) {
+                vram_for_weights = usable_vram - fixed_non_layer;
             }
-            const size_t bytes_per_layer = (meta.n_layer_all > 0 && meta.model_bytes > 0)
-                ? (meta.model_bytes / static_cast<size_t>(meta.n_layer_all))
+            const size_t effective_model_bytes = gpu_model_bytes > 0 ? gpu_model_bytes : meta.model_bytes;
+            const size_t bytes_per_layer = (meta.n_layer_all > 0 && effective_model_bytes > 0)
+                ? (effective_model_bytes / static_cast<size_t>(meta.n_layer_all))
                 : (240ULL * 1024 * 1024);
             int safe_layers = static_cast<int>(vram_for_weights / std::max<size_t>(1, bytes_per_layer));
             safe_layers = std::clamp(safe_layers, 0, meta.n_layer_all);
@@ -465,12 +647,12 @@ void auto_tune_system_with_profile(
                 }
             }
 
-            if (can_tensor_split && meta.model_bytes > 0) {
+            if (can_tensor_split && gpu_model_bytes > 0) {
                 // Analytical PCIe/NVLink Bandwidth-vs-Compute Cost Model
                 tp_cost_evaluated = true;
                 const int w_sparse = std::max(1, params.block_size * params.sparse_blocks);
                 const size_t ar_bytes = static_cast<size_t>(w_sparse) * meta.embd * 2ULL; // BF16 wire
-                const double t_weight_1gpu_ms = ((static_cast<double>(meta.model_bytes) / 1e9) /
+                const double t_weight_1gpu_ms = ((static_cast<double>(gpu_model_bytes) / 1e9) /
                                                  std::max(40.0, min_vram_bw_gbps)) * 1000.0;
                 const double t_weight_tp_ms = t_weight_1gpu_ms / static_cast<double>(gpu_count);
                 const double t_ar_ms = (2.0 * meta.n_layer_all) *
@@ -626,6 +808,24 @@ void auto_tune_system_with_profile(
         if (meta.model_bytes > 0) {
             std::cerr << " Model Weights: " << (meta.model_bytes / (1024 * 1024)) << " MB"
                       << " (" << meta.n_layer_all << " layers, " << num_attn_layers << " attn layers)\n";
+            if (meta.cpu_overridden_tensor_bytes > 0) {
+                std::cerr << "  - cpu_override: " << (meta.cpu_overridden_tensor_bytes / (1024 * 1024))
+                          << " MB pinned to CPU (-ot/-cmoe/-ncmoe), GPU weights: "
+                          << (gpu_model_bytes / (1024 * 1024)) << " MB\n";
+            }
+        }
+        if (has_mmproj) {
+            std::cerr << "  - mmproj:       " << (meta.mmproj_bytes / (1024 * 1024)) << " MB ("
+                      << (backend.mmproj_use_gpu ? "GPU" : "CPU")
+                      << (flags.mmproj_offload ? " [user]" : " [auto]") << ")\n";
+        }
+        if (has_draft_model) {
+            std::cerr << "  - draft_model:  " << (meta.draft_model_bytes / (1024 * 1024)) << " MB ("
+                      << "ngld=" << params.speculative.draft_gpu_layers << ")\n";
+        }
+        if (flags.cache_ram_mib) {
+            std::cerr << "  - cache_ram:    " << backend.cache_ram_mib << " MiB"
+                      << (cache_ram_clamped ? " [clamped to free RAM]" : " [user]") << "\n";
         }
         std::cerr << " Context & KV Cache:\n"
                   << "  - n_ctx:        " << backend.n_ctx << (flags.n_ctx ? " [user]" : " [auto]") << "\n"

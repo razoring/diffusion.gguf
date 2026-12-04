@@ -4,17 +4,35 @@
 
 namespace diffusion {
 
+namespace {
+
+static common_reasoning_format parse_reasoning_fmt(const std::string& fmt) {
+    if (fmt == "none")            return COMMON_REASONING_FORMAT_NONE;
+    if (fmt == "deepseek")        return COMMON_REASONING_FORMAT_DEEPSEEK;
+    if (fmt == "deepseek-legacy") return COMMON_REASONING_FORMAT_DEEPSEEK_LEGACY;
+    return COMMON_REASONING_FORMAT_AUTO;
+}
+
+} // namespace
+
 ChatLlama::ChatLlama(const llama_model* model, const std::string& custom_template) {
     try {
         const char* tmpl = custom_template.empty() ? nullptr : custom_template.c_str();
         auto ptr = common_chat_templates_init(model, tmpl ? tmpl : "");
         templates_ = ptr.release();
-    } catch (const std::exception& e) {
-        // Models without templates (like base models) gracefully fall back
-        templates_ = nullptr;
     } catch (...) {
         templates_ = nullptr;
     }
+}
+
+ChatLlama::ChatLlama(const llama_model* model, const BackendConfig& config)
+    : ChatLlama(model, config.custom_chat_template) {
+    default_opts_.use_jinja = config.use_jinja;
+    default_opts_.enable_reasoning = config.enable_reasoning;
+    default_opts_.reasoning_format = config.reasoning_format;
+    default_opts_.reasoning_preserve_set = config.reasoning_preserve_set;
+    default_opts_.reasoning_preserve = config.reasoning_preserve;
+    default_opts_.chat_template_kwargs = config.chat_template_kwargs;
 }
 
 ChatLlama::~ChatLlama() {
@@ -24,9 +42,13 @@ ChatLlama::~ChatLlama() {
     }
 }
 
-std::string ChatLlama::apply(const std::vector<ChatMsg>& msgs, const std::vector<ToolDef>& tools, bool add_generation_prompt) const {
+std::string ChatLlama::apply(
+    const std::vector<ChatMsg>& msgs,
+    const std::vector<ToolDef>& tools,
+    bool add_generation_prompt,
+    const ChatApplyOptions& opts
+) const {
     if (!templates_) {
-        // Fallback for base models
         std::string res;
         for (const auto& m : msgs) {
             res += m.role + ": " + m.content + "\n";
@@ -38,7 +60,24 @@ std::string ChatLlama::apply(const std::vector<ChatMsg>& msgs, const std::vector
     try {
         common_chat_templates_inputs inputs;
         inputs.add_generation_prompt = add_generation_prompt;
-        inputs.use_jinja = true;
+        inputs.use_jinja = opts.use_jinja;
+        inputs.reasoning_format = parse_reasoning_fmt(opts.reasoning_format);
+
+        // Merge configured defaults and per-request template kwargs
+        inputs.chat_template_kwargs = default_opts_.chat_template_kwargs;
+        for (const auto& kv : opts.chat_template_kwargs) {
+            inputs.chat_template_kwargs[kv.first] = kv.second;
+        }
+        if (opts.enable_reasoning == 1) {
+            inputs.enable_thinking = true;
+            inputs.chat_template_kwargs["enable_thinking"] = "true";
+        } else if (opts.enable_reasoning == 0) {
+            inputs.enable_thinking = false;
+            inputs.chat_template_kwargs["enable_thinking"] = "false";
+        }
+        if (opts.reasoning_preserve_set) {
+            inputs.chat_template_kwargs["preserve_reasoning"] = opts.reasoning_preserve ? "true" : "false";
+        }
 
         for (const auto& t : tools) {
             common_chat_tool ct;

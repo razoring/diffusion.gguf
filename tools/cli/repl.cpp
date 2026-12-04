@@ -63,6 +63,12 @@ void run_repl(Engine& engine, CliArgs& args) {
     }
 
     std::vector<int32_t> cached_prompt_tokens;
+    std::vector<MediaInput> pending_images;
+    for (const auto& mp : args.media_paths) {
+        MediaInput mi;
+        mi.path = mp;
+        pending_images.push_back(std::move(mi));
+    }
 
     const char* mode_name = (args.params.mode == DecodeMode::WHOLE) ? "whole" : "block";
 
@@ -98,6 +104,8 @@ void run_repl(Engine& engine, CliArgs& args) {
                       << "  /init <ngram|random|pad> Change initial canvas guess strategy\n"
                       << "  /temp <FLOAT>            Set sampling temperature\n"
                       << "  /stats                   Toggle statistics output\n"
+                      << "  /stats                   Toggle statistics output\n"
+                      << "  /image <PATH>            Attach image for next turn (with --mmproj)\n"
                       << "  /help                    Show this help\n\n";
             continue;
         }
@@ -152,8 +160,26 @@ void run_repl(Engine& engine, CliArgs& args) {
             continue;
         }
 
+        if (input.rfind("/image ", 0) == 0) {
+            std::string path = input.substr(7);
+            if (!path.empty()) {
+                MediaInput mi;
+                mi.path = path;
+                pending_images.push_back(std::move(mi));
+                std::cout << "[Queued image: " << path << "]\n\n";
+            }
+            continue;
+        }
+
         // Add user message to conversation history
-        history.push_back(ChatMsg{"user", input});
+        if (!pending_images.empty() && input.find("<__media__>") == std::string::npos &&
+            input.find("<image>") == std::string::npos) {
+            std::string mm_prefix;
+            for (size_t k = 0; k < pending_images.size(); ++k) mm_prefix += "<__media__>\n";
+            history.push_back(ChatMsg{"user", mm_prefix + input});
+        } else {
+            history.push_back(ChatMsg{"user", input});
+        }
 
         // Format prompt via Jinja chat template
         std::string full_prompt = engine.chat_formatter().apply(history, true);
@@ -171,13 +197,22 @@ void run_repl(Engine& engine, CliArgs& args) {
         g_in_generation.store(true);
 
         GenResult result;
+        auto run_gen = [&](const StepCallback& cb) {
+            if (!pending_images.empty() && engine.has_vision()) {
+                auto imgs = std::move(pending_images);
+                pending_images.clear();
+                return engine.generate_multimodal(full_prompt, imgs, args.params, 0, cb);
+            }
+            pending_images.clear();
+            return engine.generate(prompt_tokens, args.params, reuse_prefix_len, cb);
+        };
         if (args.render_mode == RenderMode::FINAL) {
             RenderFinal renderer(args);
             auto callback = [&](const StepEvent& ev) {
                 if (g_cancel_generation.load()) return false;
                 return renderer.on_step(ev);
             };
-            result = engine.generate(prompt_tokens, args.params, reuse_prefix_len, callback);
+            result = run_gen(callback);
             renderer.finish(result);
         } else {
             RenderLive renderer(args, engine.tokenizer());
@@ -185,7 +220,7 @@ void run_repl(Engine& engine, CliArgs& args) {
                 if (g_cancel_generation.load()) return false;
                 return renderer.on_step(ev);
             };
-            result = engine.generate(prompt_tokens, args.params, reuse_prefix_len, callback);
+            result = run_gen(callback);
             renderer.finish(result);
         }
 

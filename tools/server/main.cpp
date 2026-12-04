@@ -4,6 +4,7 @@
 #include <windows.h>
 #endif
 
+#include "common/diffusion_flags.h"
 #include "engine.h"
 #include "ggml-cpu.h"
 #include "json-schema-to-grammar.h"
@@ -563,6 +564,8 @@ struct ServerConfig {
   std::string api_key;
   int n_parallel = 1;
   std::string numa_mode;
+  bool show_help = false;
+  bool show_version = false;
 };
 
 struct ServerSlot {
@@ -652,370 +655,35 @@ struct ServerMetrics {
 };
 
 static void print_server_help() {
-  std::cout
-      << "Usage: diffusion-server -m <model.gguf> [options]\n\n"
-      << "Server Options:\n"
-      << "  -m, --model PATH                Path to GGUF model file "
-         "(required)\n"
-      << "  --host HOST                     Host address to listen on "
-         "(default: 127.0.0.1)\n"
-      << "  --port PORT                     Port to listen on (default: 4096)\n"
-      << "  -np, --parallel N               Number of concurrent slots / "
-         "sequences (default: 1)\n"
-      << "  --api-key KEY                   Optional Bearer API key "
-         "authentication\n"
-      << "  -c, -ctx, --ctx, --ctx-size N   Context size (default: auto-tuned "
-         "based on VRAM)\n"
-      << "  -b, --batch-size N              Logical batch size (default: "
-         "2048)\n"
-      << "  -ub, --ubatch-size N            Physical micro-batch size "
-         "(default: 512)\n"
-      << "  -t, --threads N                 CPU threads (default: 4 on GPU, or "
-         "hw/2)\n"
-      << "  -tb, --threads-batch N          CPU threads for batch processing\n"
-      << "  -ngl, --n-gpu-layers N          GPU offload layers (default: "
-         "auto)\n"
-      << "  -sm, --split-mode MODE          Multi-GPU split mode: none, layer "
-         "(default), row, tensor\n"
-      << "  -mg, --main-gpu N               Main GPU index (default: 0)\n"
-      << "  -ts, --tensor-split S           Fraction of model per GPU (e.g. "
-         "'50,50')\n"
-      << "  -fa, --flash-attn               Enable Flash Attention (default: "
-         "auto)\n"
-      << "  --no-flash-attn                 Disable Flash Attention\n"
-      << "  -ctk, --cache-type-k TYPE       KV cache data type for K (f16, "
-         "q8_0, q4_0, etc.)\n"
-      << "  -ctv, --cache-type-v TYPE       KV cache data type for V (f16, "
-         "q8_0, q4_0, etc.)\n"
-      << "  --enable-mtp, --mtp             Enable Multi-Token Prediction "
-         "(MTP) layer offload\n"
-      << "  --nextn, -nextn N               Number of next-n prediction "
-         "tokens/layers\n"
-      << "  --no-mmap                       Disable mmap\n"
-      << "  --mlock                         Force lock in RAM\n"
-      << "  --check-tensors                 Validate tensor data integrity\n"
-      << "  --numa MODE                     NUMA optimization\n"
-      << "  --lora PATH                     Load LoRA adapter\n"
-      << "  --lora-scaled PATH SCALE        Load LoRA adapter with scale\n"
-      << "  --control-vector PATH           Apply control vector file\n"
-      << "  --prompt-cache PATH             Prompt KV cache file\n"
-      << "  --prompt-cache-ro               Open prompt cache read-only\n"
-      << "  --prompt-cache-all              Cache all prompt and generated "
-         "tokens\n"
-      << "  --ctx-shift                     Enable rolling context shifting on "
-         "overflow (default: true)\n"
-      << "  --no-ctx-shift                  Disable context shifting\n"
-      << "  -k, --keep, --n-keep N          Number of prompt tokens to "
-         "preserve during shift\n"
-      << "  --discard, --n-discard N        Number of tokens to discard during "
-         "shift\n"
-      << "  --rope-scaling TYPE             RoPE scaling: none, linear, yarn\n"
-      << "  --rope-freq-base FLOAT          RoPE base frequency\n"
-      << "  --rope-freq-scale FLOAT         RoPE frequency scale\n"
-      << "  --yarn-orig-ctx N               YaRN original context size\n"
-      << "  --yarn-ext-factor FLOAT         YaRN extrapolation factor\n"
-      << "  --yarn-attn-factor FLOAT        YaRN attention factor\n"
-      << "  --yarn-beta-fast FLOAT          YaRN beta fast\n"
-      << "  --yarn-beta-slow FLOAT          YaRN beta slow\n\n"
-      << "Default Generation Options:\n"
-      << "  --mode MODE                     Decoding mode: block (default), "
-         "whole\n"
-      << "  --diffusion-steps N             Diffusion steps per horizon window "
-         "(default: 3)\n"
-      << "  --whole-max N                   Max canvas size for whole mode "
-         "(default: 512)\n"
-      << "  --init STRAT                    Initial guess: ngram (default), "
-         "random, pad\n"
-      << "  --ngram-n N                     N-gram context length for init "
-         "guesser\n"
-      << "  --temp FLOAT                    Temperature (default: 0.8)\n"
-      << "  --top-p FLOAT                   Top-p (default: 0.95)\n"
-      << "  --top-k N                       Top-k (default: 40)\n"
-      << "  --min-p FLOAT                   Min-p (default: 0.05)\n"
-      << "  --repeat-penalty FLOAT          Repeat penalty (default: 1.0)\n"
-      << "  --repeat-last-n N               Repeat last n tokens (default: "
-         "64)\n"
-      << "  --presence-penalty FLOAT        Presence penalty (default: 0.0)\n"
-      << "  --frequency-penalty FLOAT       Frequency penalty (default: 0.0)\n"
-      << "  --mirostat N                    Mirostat (0=disabled, 1=v1, 2=v2)\n"
-      << "  -s, --seed N                    RNG seed (default: 42)\n"
-      << "  --no-warmup                     Skip warmup pass\n"
-      << "  --perf                          Enable compute timing logs\n"
-      << "  -v, --version                   Show version\n"
-      << "  -h, --help                      Show help message\n";
+  print_diffusion_help(DiffusionTarget::SERVER);
 }
 
 static ServerConfig parse_server_args(int argc, char **argv,
                                       os::ExplicitFlags &flags) {
   ServerConfig cfg;
-
-  for (int i = 1; i < argc; ++i) {
-    std::string_view arg = argv[i];
-    if (arg == "-v" || arg == "--version") {
-      std::cout << "diffusion-server (diffusion.gguf) version 0.1.0\n";
-      std::exit(0);
-    }
-    if (arg == "-h" || arg == "--help" || arg == "--usage") {
-      print_server_help();
-      std::exit(0);
-    }
-
-    auto next_str = [&](const char *name) -> std::string {
-      if (i + 1 >= argc) {
-        std::cerr << "Error: " << name << " requires an argument\n";
-        std::exit(1);
-      }
-      return argv[++i];
-    };
-    auto next_int = [&](const char *name) -> int {
-      return std::stoi(next_str(name));
-    };
-    auto next_float = [&](const char *name) -> float {
-      return std::stof(next_str(name));
-    };
-
-    if (arg == "-m" || arg == "--model")
-      cfg.backend.model_path = next_str("-m/--model");
-    else if (arg == "--host")
-      cfg.host = next_str("--host");
-    else if (arg == "--port")
-      cfg.port = next_int("--port");
-    else if (arg == "-np" || arg == "--parallel")
-      cfg.n_parallel = next_int("-np/--parallel");
-    else if (arg == "--api-key")
-      cfg.api_key = next_str("--api-key");
-    else if (arg == "-c" || arg == "-ctx" || arg == "--ctx" ||
-             arg == "--ctx-size") {
-      cfg.backend.n_ctx = next_int("-c/--ctx-size");
-      flags.n_ctx = true;
-    } else if (arg == "-b" || arg == "--batch-size") {
-      cfg.backend.n_batch = next_int("-b/--batch-size");
-      flags.n_batch = true;
-    } else if (arg == "-ub" || arg == "--ubatch-size") {
-      cfg.backend.n_ubatch = next_int("-ub/--ubatch-size");
-      flags.n_ubatch = true;
-    } else if (arg == "-t" || arg == "--threads") {
-      cfg.backend.n_threads = next_int("-t/--threads");
-      flags.n_threads = true;
-    } else if (arg == "-tb" || arg == "--threads-batch") {
-      cfg.backend.n_threads_batch = next_int("-tb/--threads-batch");
-      flags.n_threads_batch = true;
-    } else if (arg == "-ngl" || arg == "--n-gpu-layers" ||
-               arg == "--gpu-layers") {
-      cfg.backend.n_gpu_layers = next_int("-ngl/--n-gpu-layers");
-      flags.n_gpu_layers = true;
-    } else if (arg == "-fa" || arg == "--flash-attn") {
-      flags.flash_attn = true;
-      if (i + 1 < argc && (std::string(argv[i + 1]) == "on" ||
-                           std::string(argv[i + 1]) == "off" ||
-                           std::string(argv[i + 1]) == "auto")) {
-        std::string val = argv[++i];
-        cfg.backend.flash_attn = (val == "on" || val == "auto");
-      } else {
-        cfg.backend.flash_attn = true;
-      }
-    } else if (arg == "--no-flash-attn") {
-      cfg.backend.flash_attn = false;
-      flags.flash_attn = true;
-    } else if (arg == "-ctk" || arg == "--cache-type-k") {
-      cfg.backend.cache_type_k = next_str("-ctk/--cache-type-k");
-      flags.cache_type_k = true;
-    } else if (arg == "-ctv" || arg == "--cache-type-v") {
-      cfg.backend.cache_type_v = next_str("-ctv/--cache-type-v");
-      flags.cache_type_v = true;
-    } else if (arg == "--enable-mtp" || arg == "--mtp") {
-      cfg.backend.enable_mtp = true;
-      flags.enable_mtp = true;
-    } else if (arg == "--nextn" || arg == "-nextn") {
-      cfg.backend.nextn = next_int("--nextn");
-      cfg.backend.enable_mtp = true;
-      flags.enable_mtp = true;
-    } else if (arg == "-sm" || arg == "--split-mode") {
-      std::string sm = next_str("-sm/--split-mode");
-      flags.split_mode = true;
-      if (sm == "none")
-        cfg.backend.split_mode = 0;
-      else if (sm == "row")
-        cfg.backend.split_mode = 2;
-      else if (sm == "tensor")
-        cfg.backend.split_mode = 3;
-      else
-        cfg.backend.split_mode = 1; // layer
-    } else if (arg == "-ts" || arg == "--tensor-split") {
-      cfg.backend.tensor_split_str = next_str("-ts/--tensor-split");
-      flags.tensor_split = true;
-    } else if (arg == "-mg" || arg == "--main-gpu") {
-      cfg.backend.main_gpu = next_int("-mg/--main-gpu");
-      flags.main_gpu = true;
-    } else if (arg == "--swa-full")
-      cfg.backend.swa_full = true;
-    else if (arg == "--no-swa-full")
-      cfg.backend.swa_full = false;
-    else if (arg == "--kv-unified")
-      cfg.backend.kv_unified = true;
-    else if (arg == "--no-kv-unified")
-      cfg.backend.kv_unified = false;
-    else if (arg == "--no-mmap")
-      cfg.backend.use_mmap = false;
-    else if (arg == "--mlock")
-      cfg.backend.use_mlock = true;
-    else if (arg == "--check-tensors")
-      cfg.backend.check_tensors = true;
-    else if (arg == "--numa")
-      cfg.numa_mode = next_str("--numa");
-    else if (arg == "--lora")
-      cfg.backend.loras.push_back({next_str("--lora"), 1.0f});
-    else if (arg == "--lora-scaled") {
-      std::string path = next_str("--lora-scaled path");
-      float scale = next_float("--lora-scaled scale");
-      cfg.backend.loras.push_back({path, scale});
-    } else if (arg == "--control-vector")
-      cfg.backend.control_vector_path = next_str("--control-vector");
-    else if (arg == "--prompt-cache") {
-      cfg.backend.prompt_cache_path = next_str("--prompt-cache");
-      cfg.default_params.prompt_cache_path = cfg.backend.prompt_cache_path;
-    } else if (arg == "--prompt-cache-ro") {
-      cfg.backend.prompt_cache_ro = true;
-      cfg.default_params.prompt_cache_ro = true;
-    } else if (arg == "--prompt-cache-all") {
-      cfg.backend.prompt_cache_all = true;
-      cfg.default_params.prompt_cache_all = true;
-    } else if (arg == "--ctx-shift")
-      cfg.default_params.ctx_shift = true;
-    else if (arg == "--no-ctx-shift")
-      cfg.default_params.ctx_shift = false;
-    else if (arg == "-k" || arg == "--keep" || arg == "--n-keep")
-      cfg.default_params.n_keep = next_int("-k/--keep");
-    else if (arg == "--discard" || arg == "--n-discard")
-      cfg.default_params.n_discard = next_int("--discard");
-    else if (arg == "--rope-scaling") {
-      std::string rs = next_str("--rope-scaling");
-      if (rs == "none")
-        cfg.backend.rope_scaling_type = 0;
-      else if (rs == "linear")
-        cfg.backend.rope_scaling_type = 1;
-      else if (rs == "yarn")
-        cfg.backend.rope_scaling_type = 2;
-    } else if (arg == "--rope-freq-base")
-      cfg.backend.rope_freq_base = next_float("--rope-freq-base");
-    else if (arg == "--rope-freq-scale")
-      cfg.backend.rope_freq_scale = next_float("--rope-freq-scale");
-    else if (arg == "--yarn-orig-ctx")
-      cfg.backend.yarn_orig_ctx =
-          static_cast<uint32_t>(next_int("--yarn-orig-ctx"));
-    else if (arg == "--yarn-ext-factor")
-      cfg.backend.yarn_ext_factor = next_float("--yarn-ext-factor");
-    else if (arg == "--yarn-attn-factor")
-      cfg.backend.yarn_attn_factor = next_float("--yarn-attn-factor");
-    else if (arg == "--yarn-beta-fast")
-      cfg.backend.yarn_beta_fast = next_float("--yarn-beta-fast");
-    else if (arg == "--yarn-beta-slow")
-      cfg.backend.yarn_beta_slow = next_float("--yarn-beta-slow");
-    else if (arg == "--no-warmup")
-      cfg.backend.no_warmup = true;
-    else if (arg == "--perf")
-      cfg.backend.no_perf = false;
-    else if (arg == "--reprobe-hw")
-      cfg.backend.reprobe_hw = true;
-    else if (arg == "--no-cuda-graph-loop") {
-      cfg.backend.cond_graph_loop = false;
-      flags.cond_graph = true;
-    } else if (arg == "--deltalog-checkpoints") {
-      cfg.default_params.deltalog_checkpoints = std::max(2, next_int("--deltalog-checkpoints"));
-      flags.deltalog_checkpoints = true;
-    } else if (arg == "--block-size") {
-      cfg.default_params.block_size = std::max(1, std::min(8, next_int("--block-size")));
-      flags.block_size = true;
-    } else if (arg == "--sparse-blocks") {
-      cfg.default_params.sparse_blocks = std::max(1, std::min(4, next_int("--sparse-blocks")));
-      flags.sparse_blocks = true;
-    }
-    else if (arg == "--mode") {
-      std::string m = next_str("--mode");
-      if (m == "ar")
-        throw std::runtime_error(
-            "Autoregressive mode ('ar') has been completely removed. "
-            "diffusion.gguf only supports diffusion generation ('block' or "
-            "'whole').");
-      else if (m == "whole")
-        cfg.default_params.mode = DecodeMode::WHOLE;
-      else
-        cfg.default_params.mode = DecodeMode::BLOCK;
-    } else if (arg == "-n" || arg == "--n-predict" || arg == "--predict")
-      cfg.default_params.n_predict = next_int("-n/--n-predict");
-    else if (arg == "--diffusion-steps" || arg == "--diff-steps") {
-      cfg.default_params.diffusion_steps = next_int("--diffusion-steps");
-      flags.diffusion_steps = true;
-    } else if (arg == "--whole-max")
-      cfg.default_params.whole_max = next_int("--whole-max");
-    else if (arg == "--init") {
-      std::string s = next_str("--init");
-      if (s == "random")
-        cfg.default_params.init_strategy = InitStrategy::RANDOM;
-      else if (s == "pad")
-        cfg.default_params.init_strategy = InitStrategy::PAD;
-      else if (s == "ngram")
-        cfg.default_params.init_strategy = InitStrategy::NGRAM;
-      else
-        cfg.default_params.init_strategy = InitStrategy::ADAPTIVE_ENTROPY;
-    } else if (arg == "--ngram-n")
-      cfg.default_params.ngram_n = next_int("--ngram-n");
-    else if (arg == "--ngram-pool")
-      cfg.default_params.ngram_pool_max = next_int("--ngram-pool");
-    else if (arg == "--max-iters")
-      cfg.default_params.max_iters = next_int("--max-iters");
-    else if (arg == "--rng-mode") {
-      std::string s = next_str("--rng-mode");
-      if (s == "llama-compat")
-        cfg.default_params.sampling.rng_mode = RngMode::LLAMA_COMPAT;
-      else
-        cfg.default_params.sampling.rng_mode = RngMode::POSITIONAL;
-    } else if (arg == "--annealed-attn")
-      cfg.default_params.annealed_attention = true;
-    else if (arg == "--no-annealed-attn")
-      cfg.default_params.annealed_attention = false;
-    else if (arg == "-s" || arg == "--seed")
-      cfg.default_params.sampling.seed =
-          static_cast<uint32_t>(next_int("-s/--seed"));
-    else if (arg == "-temp" || arg == "--temp")
-      cfg.default_params.sampling.temp = next_float("-temp/--temp");
-    else if (arg == "-top-p" || arg == "--top-p")
-      cfg.default_params.sampling.top_p = next_float("-top-p/--top-p");
-    else if (arg == "-top-k" || arg == "--top-k")
-      cfg.default_params.sampling.top_k = next_int("-top-k/--top-k");
-    else if (arg == "-min-p" || arg == "--min-p")
-      cfg.default_params.sampling.min_p = next_float("-min-p/--min-p");
-    else if (arg == "--repeat-penalty")
-      cfg.default_params.sampling.repeat_penalty =
-          next_float("--repeat-penalty");
-    else if (arg == "--repeat-last-n")
-      cfg.default_params.sampling.repeat_last_n = next_int("--repeat-last-n");
-    else if (arg == "--presence-penalty")
-      cfg.default_params.sampling.presence_penalty =
-          next_float("--presence-penalty");
-    else if (arg == "--frequency-penalty")
-      cfg.default_params.sampling.frequency_penalty =
-          next_float("--frequency-penalty");
-    else if (arg == "--mirostat")
-      cfg.default_params.sampling.mirostat = next_int("--mirostat");
-    else if (arg == "-l" || arg == "--logit-bias") {
-      std::string lb_str = next_str("-l/--logit-bias");
-      size_t colon = lb_str.find(':');
-      if (colon != std::string::npos) {
-        int32_t tok_id = std::stoi(lb_str.substr(0, colon));
-        float bias = std::stof(lb_str.substr(colon + 1));
-        cfg.default_params.sampling.logit_bias.push_back({tok_id, bias});
-      }
-    } else if (arg == "--extract-reasoning")
-      cfg.default_params.extract_reasoning = true;
-    else if (arg == "--reasoning-budget") {
-      cfg.default_params.reasoning_budget = next_int("--reasoning-budget");
-      cfg.default_params.extract_reasoning = true;
-    }
+  ServerOptions srv_opts;
+  std::string err;
+  if (!parse_diffusion_args(argc, argv, DiffusionTarget::SERVER,
+                            cfg.backend, cfg.default_params, flags,
+                            nullptr, &srv_opts, err)) {
+    std::cerr << "Error: " << err << "\n";
+    std::exit(1);
   }
+  cfg.host = std::move(srv_opts.host);
+  cfg.port = srv_opts.port;
+  cfg.api_key = std::move(srv_opts.api_key);
+  cfg.n_parallel = srv_opts.n_parallel;
+  cfg.numa_mode = std::move(srv_opts.numa_mode);
+  cfg.show_help = srv_opts.show_help;
+  cfg.show_version = srv_opts.show_version;
 
-  if (cfg.default_params.n_predict <= 128) {
-    cfg.default_params.n_predict = 2048;
+  if (cfg.show_version) {
+    std::cout << "diffusion-server (diffusion.gguf) version 0.1.0\n";
+    std::exit(0);
+  }
+  if (cfg.show_help) {
+    print_server_help();
+    std::exit(0);
   }
 
   cfg.backend.n_seq_max = cfg.n_parallel;
@@ -1150,10 +818,16 @@ static GenParams parse_request_params(const json &body,
     }
   }
 
-  // Reasoning budget
+  // Reasoning options
   if (body.contains("reasoning_budget")) {
     params.reasoning_budget = body["reasoning_budget"].get<int>();
     params.extract_reasoning = true;
+  }
+  if (body.contains("reasoning_budget_message") && body["reasoning_budget_message"].is_string()) {
+    params.reasoning_budget_message = body["reasoning_budget_message"].get<std::string>();
+  }
+  if (body.contains("reasoning_format") && body["reasoning_format"].is_string()) {
+    params.reasoning_format = body["reasoning_format"].get<std::string>();
   }
   if (body.value("extract_reasoning", false)) {
     params.extract_reasoning = true;
@@ -1831,6 +1505,7 @@ int main(int argc, char **argv) {
     }
 
     std::vector<diffusion::ChatMsg> msgs;
+    std::vector<diffusion::MediaInput> request_media;
     if (body.contains("messages") && body["messages"].is_array()) {
       for (const auto &m : body["messages"]) {
         if (!m.is_object() || !m.contains("role"))
@@ -1844,9 +1519,29 @@ int main(int argc, char **argv) {
             for (const auto &part : m["content"]) {
               if (part.is_string()) {
                 msg.content += part.get<std::string>();
-              } else if (part.is_object() && part.contains("text") &&
-                         part["text"].is_string()) {
-                msg.content += part["text"].get<std::string>();
+              } else if (part.is_object()) {
+                std::string ptype = part.value("type", "text");
+                if ((ptype == "image_url" || ptype == "input_image" || ptype == "image") &&
+                    (part.contains("image_url") || part.contains("url"))) {
+                  std::string img_uri;
+                  if (part.contains("image_url")) {
+                    if (part["image_url"].is_string()) {
+                      img_uri = part["image_url"].get<std::string>();
+                    } else if (part["image_url"].is_object()) {
+                      img_uri = part["image_url"].value("url", "");
+                    }
+                  } else if (part.contains("url") && part["url"].is_string()) {
+                    img_uri = part["url"].get<std::string>();
+                  }
+                  if (!img_uri.empty()) {
+                    diffusion::MediaInput mi;
+                    mi.path = img_uri;
+                    request_media.push_back(std::move(mi));
+                    msg.content += "<__media__>";
+                  }
+                } else if (part.contains("text") && part["text"].is_string()) {
+                  msg.content += part["text"].get<std::string>();
+                }
               }
             }
           }
@@ -1884,9 +1579,35 @@ int main(int argc, char **argv) {
       msgs.push_back(diffusion::ChatMsg{"user", "Hello"});
     }
 
-    std::string prompt = engine->chat_formatter().apply(msgs, tool_defs, true);
+    diffusion::ChatApplyOptions chat_opts;
+    chat_opts.use_jinja = config.backend.use_jinja;
+    chat_opts.enable_reasoning = config.backend.enable_reasoning;
+    chat_opts.reasoning_format = config.backend.reasoning_format;
+    chat_opts.reasoning_preserve_set = config.backend.reasoning_preserve_set;
+    chat_opts.reasoning_preserve = config.backend.reasoning_preserve;
+    chat_opts.chat_template_kwargs = config.backend.chat_template_kwargs;
+    if (body.contains("enable_thinking") && body["enable_thinking"].is_boolean()) {
+      chat_opts.enable_reasoning = body["enable_thinking"].get<bool>() ? 1 : 0;
+    }
+    if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
+      std::string eff = body["reasoning_effort"].get<std::string>();
+      if (eff == "none" || eff == "off") chat_opts.enable_reasoning = 0;
+      else chat_opts.enable_reasoning = 1;
+      chat_opts.chat_template_kwargs["reasoning_effort"] = eff;
+    }
+    if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
+      for (auto &kv : body["chat_template_kwargs"].items()) {
+        chat_opts.chat_template_kwargs[kv.key()] =
+            kv.value().is_string() ? kv.value().get<std::string>() : kv.value().dump();
+      }
+    }
+
+    std::string prompt = engine->chat_formatter().apply(msgs, tool_defs, true, chat_opts);
     diffusion::GenParams params =
         diffusion::parse_request_params(body, config.default_params);
+    if (params.reasoning_format == "auto" && chat_opts.enable_reasoning == 1) {
+      params.extract_reasoning = true;
+    }
     bool stream = body.value("stream", false);
 
     auto *slot = slot_manager.acquire_slot(300000);
@@ -1913,7 +1634,11 @@ int main(int argc, char **argv) {
       {
         std::lock_guard<std::mutex> lock(engine_mutex);
         prompt_tokens = engine->tokenizer().tokenize(prompt, true, true);
-        result = engine->generate(prompt, params);
+        if (!request_media.empty()) {
+          result = engine->generate_multimodal(prompt, request_media, params);
+        } else {
+          result = engine->generate(prompt, params);
+        }
         engine->backend().kv_clear(slot->id);
       }
       slot_manager.release_slot(slot);
@@ -1926,13 +1651,25 @@ int main(int argc, char **argv) {
       auto items = filter.process(result.text, true);
       std::string final_content;
       std::string final_reasoning = result.reasoning_content;
+      const bool rfmt_none = (params.reasoning_format == "none");
+      const bool rfmt_legacy = (params.reasoning_format == "deepseek-legacy");
+      if (rfmt_none) {
+        final_reasoning.clear();
+      }
       json tool_calls = json::array();
       int tool_idx = 0;
       for (const auto &it : items) {
         if (it.type == diffusion::StreamFilter::OutputItem::CONTENT) {
           final_content += it.text;
         } else if (it.type == diffusion::StreamFilter::OutputItem::REASONING) {
-          final_reasoning += it.text;
+          if (rfmt_none) {
+            final_content += "<think>" + it.text + "</think>";
+          } else {
+            final_reasoning += it.text;
+            if (rfmt_legacy) {
+              final_content += "<think>" + it.text + "</think>";
+            }
+          }
         } else if (it.type == diffusion::StreamFilter::OutputItem::TOOL_CALL) {
           tool_calls.push_back(
               {{"id", "call_" +
@@ -1994,7 +1731,7 @@ int main(int argc, char **argv) {
       res.set_chunked_content_provider(
           "text/event-stream",
           [&, prompt, params, id, created, slot,
-           tool_defs](size_t, httplib::DataSink &sink) {
+           tool_defs, request_media](size_t, httplib::DataSink &sink) {
             // Initial role announcement chunk
             json init_chunk = {
                 {"id", id},
@@ -2029,7 +1766,14 @@ int main(int argc, char **argv) {
                            diffusion::StreamFilter::OutputItem::REASONING) {
                   if (it.text.empty())
                     continue;
-                  delta_obj["reasoning_content"] = it.text;
+                  if (params.reasoning_format == "none") {
+                    delta_obj["content"] = "<think>" + it.text + "</think>";
+                  } else {
+                    delta_obj["reasoning_content"] = it.text;
+                    if (params.reasoning_format == "deepseek-legacy") {
+                      delta_obj["content"] = "<think>" + it.text + "</think>";
+                    }
+                  }
                 } else if (it.type ==
                            diffusion::StreamFilter::OutputItem::TOOL_CALL) {
                   delta_obj["tool_calls"] = json::array(
@@ -2105,7 +1849,8 @@ int main(int argc, char **argv) {
 
             try {
               std::cout << "[Request] stream=true prompt_len=" << prompt.size()
-                        << " tools=" << tool_defs.size() << "\n";
+                        << " tools=" << tool_defs.size()
+                        << " images=" << request_media.size() << "\n";
               std::cout.flush();
 
               diffusion::GenResult result;
@@ -2114,7 +1859,11 @@ int main(int argc, char **argv) {
                 std::lock_guard<std::mutex> lock(engine_mutex);
                 prompt_tokens =
                     engine->tokenizer().tokenize(prompt, true, true);
-                result = engine->generate(prompt, params, callback);
+                if (!request_media.empty()) {
+                  result = engine->generate_multimodal(prompt, request_media, params, 0, callback);
+                } else {
+                  result = engine->generate(prompt, params, callback);
+                }
                 engine->backend().kv_clear(slot->id);
               }
               slot_manager.release_slot(slot);
