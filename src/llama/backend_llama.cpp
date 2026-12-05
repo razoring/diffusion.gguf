@@ -554,6 +554,14 @@ void BackendLlama::deltalog_invalidate_from(int32_t canvas_pos) {
     if (ctx_) llama_deltalog_invalidate_from(ctx_, canvas_pos);
 }
 
+int32_t BackendLlama::deltalog_max_tokens() const {
+    return ctx_ ? llama_deltalog_max_tokens(ctx_) : 0;
+}
+
+bool BackendLlama::deltalog_advance_anchor(int32_t advance_tokens) {
+    return ctx_ ? llama_deltalog_advance_anchor(ctx_, advance_tokens) : false;
+}
+
 void BackendLlama::kv_set_min_n_kv(uint32_t min_n_kv) {
     if (ctx_) llama_kv_set_min_n_kv(ctx_, min_n_kv);
 }

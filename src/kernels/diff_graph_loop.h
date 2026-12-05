@@ -40,6 +40,9 @@ struct CudaGraphLoopParams {
     int32_t  fallback_tok      = 0;
     int32_t  seq_id            = 0;
     int32_t  deltalog_ok       = 0;
+    int32_t  dl_max_tokens     = 0;
+    int32_t  dl_base_pos       = 0;
+    int32_t  min_mutable_block = 0;
     int32_t  canvas_eog_trim   = 1;
 
     float    boltzmann_beta    = 3.0f;

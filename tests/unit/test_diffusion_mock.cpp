@@ -4,6 +4,9 @@
 #include "diffusion/tokenizer.h"
 #include "scheduler_diffusion.h"
 #include <algorithm>
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <iostream>
 #include <vector>
@@ -250,6 +253,73 @@ int main() {
         assert(r_bad.tokens == r_base.tokens);
         std::cout << "[Test 4: Opt-In Speculative Diffusion] base_iters=" << r_base.iterations
                   << " spec_iters=" << r_spec.iterations << " Passed!\n";
+    }
+
+    // Test 5: Sliding-Anchor DeltaLog for Hybrid/Recurrent Models exceeding dl_max_tokens
+    {
+        class MockHybridBackend : public MockBackend {
+        public:
+            int32_t capped_dl_max = 64;
+            int32_t tracked_anchor = 0;
+            int advance_calls = 0;
+            std::vector<int32_t> last_rel_starts;
+            int last_block_len = 0;
+
+            bool is_recurrent_or_hybrid() const override { return true; }
+            bool deltalog_configure(int32_t, int32_t) override {
+                tracked_anchor = 0;
+                return true;
+            }
+            int32_t deltalog_max_tokens() const override { return capped_dl_max; }
+            void deltalog_prepare_blocks(const int32_t* block_starts, int32_t n_blocks, int32_t block_len) override {
+                last_rel_starts.assign(block_starts, block_starts + n_blocks);
+                last_block_len = block_len;
+                for (int j = 0; j < n_blocks; ++j) {
+                    assert(block_starts[j] >= 0);
+                    assert(block_starts[j] + block_len <= capped_dl_max);
+                }
+            }
+            bool deltalog_advance_anchor(int32_t advance_tokens) override {
+                assert(advance_tokens > 0 && advance_tokens < capped_dl_max);
+                tracked_anchor += advance_tokens;
+                advance_calls++;
+                return true;
+            }
+            LogitsView eval_custom_pos(const int32_t* toks, int n, const int32_t* custom_pos, bool want_all = true, int32_t seq_id = 0) override {
+                if (!last_rel_starts.empty() && custom_pos && last_block_len > 0) {
+                    // Verify pos[0] (prompt_len=1 + p0) matches tracked_anchor + rel_block_starts[0]
+                    assert(custom_pos[0] - 1 == tracked_anchor + last_rel_starts[0]);
+                }
+                return MockBackend::eval_custom_pos(toks, n, custom_pos, want_all, seq_id);
+            }
+        };
+
+        MockHybridBackend hybrid_backend;
+        hybrid_backend.target.clear();
+        hybrid_backend.target.push_back(1); // BOS prompt
+        for (int i = 0; i < 199; ++i) {
+            hybrid_backend.target.push_back(10 + (i % 500));
+        }
+        hybrid_backend.target.push_back(999); // EOG at token 200
+
+        MockSampler sampler5;
+        SchedulerDiffusion sched_hybrid(hybrid_backend, tokenizer, sampler5, 4);
+        GenParams p_hyb;
+        p_hyb.n_predict = 220;
+        p_hyb.block_size = 4;
+        p_hyb.sparse_blocks = 1;
+        GenResult r_hyb = sched_hybrid.run({1}, p_hyb);
+
+        assert(hybrid_backend.advance_calls >= 3);
+        assert(r_hyb.tokens.size() == 200);
+        assert(r_hyb.stop_reason == StopReason::EOG);
+        for (int i = 0; i < 199; ++i) {
+            assert(r_hyb.tokens[i] == 10 + (i % 500));
+        }
+        assert(r_hyb.tokens[199] == 999);
+        std::cout << "[Test 5: Sliding-Anchor DeltaLog] Generated " << r_hyb.tokens.size()
+                  << " tokens with dl_max=64, anchor_advances=" << hybrid_backend.advance_calls
+                  << " final_anchor=" << hybrid_backend.tracked_anchor << " Passed!\n";
     }
 
     std::cout << "[test_diffusion_mock] ALL TESTS PASSED!\n";

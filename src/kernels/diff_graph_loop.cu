@@ -68,6 +68,9 @@ struct DevGraphState {
     int32_t  burst_limit;
     int32_t  fallback_tok;
     int32_t  deltalog_ok;
+    int32_t  dl_max_tokens;
+    int32_t  dl_base_pos;
+    int32_t  min_mutable_block;
     int32_t  canvas_eog_trim;
     int32_t  n_vocab;
     int32_t  logits_vocab_off;
@@ -130,6 +133,8 @@ struct DevGraphState {
     int32_t  cur_k;
     int32_t  sel_blocks[MAX_K];
     int32_t  block_starts[MAX_K];
+    int32_t  dl_rel_block_starts[MAX_K];
+    int32_t  dl_rel_earliest_dirty;
     int32_t  red_tok[MAX_W * 4];
     float    red_prob[MAX_W * 4];
     float    red_ent[MAX_W];
@@ -199,7 +204,7 @@ __device__ __forceinline__ bool is_masked_swa_dev(int32_t n_swa, int32_t swa_typ
 }
 
 __device__ __forceinline__ void compute_soft_weights_dev(
-    const GraphSlotData& slot, float block_staleness, int32_t fallback_tok,
+    const GraphSlotData& slot, bool slot_is_agreed, float block_staleness, int32_t fallback_tok,
     int32_t out_tok[4], float out_w[4]
 ) {
     const int32_t t0 = (slot.tok[0] >= 0) ? slot.tok[0] : fallback_tok;
@@ -208,7 +213,8 @@ __device__ __forceinline__ void compute_soft_weights_dev(
     out_tok[2] = (slot.tok[2] >= 0) ? slot.tok[2] : t0;
     out_tok[3] = (slot.tok[3] >= 0) ? slot.tok[3] : t0;
 
-    if (slot.visits == 0 ||
+    if (slot_is_agreed ||
+        slot.visits == 0 ||
         slot.prob[0] >= 0.45f ||
         slot.entropy <= 0.45f ||
         (slot.stable_streak >= 1 && block_staleness < 0.35f) ||
@@ -260,11 +266,12 @@ __global__ void diff_graph_prepare_pass_kernel(DevGraphState* st, TpGraphSync* t
 
     const int b = st->block_size;
     const int M_active = st->M_active;
-    const int k = min(M_active, st->k_req);
+    const int m_min = min(max(0, st->min_mutable_block), max(0, M_active - 1));
+    const int k = min(max(1, M_active - m_min), st->k_req);
     st->cur_k = k;
 
     int earliest = M_active;
-    for (int m = 0; m < M_active; ++m) {
+    for (int m = m_min; m < M_active; ++m) {
         const auto& blk = st->d_blocks[m];
         if (blk.visits == 0 || blk.fp_resid > 0.05f || blk.staleness > 0.15f) {
             earliest = m;
@@ -277,7 +284,7 @@ __global__ void diff_graph_prepare_pass_kernel(DevGraphState* st, TpGraphSync* t
     int32_t best_m[MAX_K];
     for (int j = 0; j < k; ++j) {
         best_keys[j] = -1e30f;
-        best_m[j] = j;
+        best_m[j] = min(M_active - 1, m_min + j);
     }
 
     const float w_H   = 0.20f;
@@ -289,14 +296,15 @@ __global__ void diff_graph_prepare_pass_kernel(DevGraphState* st, TpGraphSync* t
     const float eps_floor = fmaxf(1e-4f, st->boltzmann_floor);
     const int cur_iter = st->total_passes + 1;
 
-    for (int m = 0; m < M_active; ++m) {
+    for (int m = m_min; m < M_active; ++m) {
         const auto& blk = st->d_blocks[m];
         const float unvisited = (blk.visits == 0) ? 1.0f : 0.0f;
         const float age = fminf(1.0f, static_cast<float>(cur_iter - static_cast<int>(blk.last_pass)) /
-                                       static_cast<float>(max(1, M_active)));
+                                       static_cast<float>(max(1, M_active - m_min)));
         float F_m = w_V * unvisited + w_FP * blk.fp_resid + w_S * blk.staleness
                   + w_H * blk.mean_entropy * (blk.fp_resid > 0.0f || blk.staleness > 0.05f ? 1.0f : 0.15f)
                   + w_age * age;
+        float eff_floor = eps_floor;
 
         if (m >= earliest) {
             const int dist = m - earliest;
@@ -307,9 +315,13 @@ __global__ void diff_graph_prepare_pass_kernel(DevGraphState* st, TpGraphSync* t
             } else {
                 F_m *= expf(-1.1f * static_cast<float>(dist - k + 1));
             }
+        } else if (blk.fp_resid == 0.0f && blk.staleness <= 0.05f && (earliest - m) > 16) {
+            const float damp = 1.0f / (1.0f + 0.25f * static_cast<float>(earliest - m - 16));
+            F_m *= damp;
+            eff_floor *= damp;
         }
 
-        const float score = expf(fminf(12.0f, beta * F_m)) + eps_floor;
+        const float score = expf(fminf(12.0f, beta * F_m)) + eff_floor;
         const float u = next_unit_dev(st->rng_state);
         const float gumbel = -logf(-logf(u));
         const float key = logf(score) + gumbel;
@@ -344,7 +356,7 @@ __global__ void diff_graph_prepare_pass_kernel(DevGraphState* st, TpGraphSync* t
         if (m == earliest && st->d_blocks[m].staleness <= 0.15f) {
             int first_unagreed = -1;
             const int scan_end = M_active * b;
-            for (int p = max(1, st->d_blocks[m].start_pos); p < scan_end; ++p) {
+            for (int p = max(max(1, st->dl_base_pos), st->d_blocks[m].start_pos); p < scan_end; ++p) {
                 if (!st->d_slot_agreed[p]) {
                     first_unagreed = p;
                     break;
@@ -355,10 +367,11 @@ __global__ void diff_graph_prepare_pass_kernel(DevGraphState* st, TpGraphSync* t
                 if (j + 1 < k) {
                     max_p0 = min(max_p0, st->d_blocks[best_m[j + 1]].start_pos - b);
                 }
-                p0 = max(0, min(first_unagreed - 1, max_p0));
+                p0 = max(st->dl_base_pos, min(first_unagreed - 1, max_p0));
             }
         }
         st->block_starts[j] = p0;
+        st->dl_rel_block_starts[j] = max(0, p0 - st->dl_base_pos);
         if (tp_sync) tp_sync->block_starts[j] = p0;
 
         for (int r = 0; r < b; ++r) {
@@ -377,7 +390,7 @@ __global__ void diff_graph_prepare_pass_kernel(DevGraphState* st, TpGraphSync* t
             const int m_owner = min(st->M_total - 1, p / b);
             int32_t st_tok[4];
             float   st_w[4];
-            compute_soft_weights_dev(st->d_canvas[p], st->d_blocks[m_owner].staleness, st->fallback_tok, st_tok, st_w);
+            compute_soft_weights_dev(st->d_canvas[p], st->d_slot_agreed[p] != 0, st->d_blocks[m_owner].staleness, st->fallback_tok, st_tok, st_w);
             st->d_inp_tokens[idx] = st_tok[0];
             if (st->d_inp_tokens2)  st->d_inp_tokens2[idx]  = st_tok[1];
             if (st->d_inp_tokens_m) st->d_inp_tokens_m[idx] = st_tok[2];
@@ -448,6 +461,7 @@ __global__ void diff_graph_tp_rank1_prepare_kernel(DevGraphState* st, TpGraphSyn
         const int p0 = tp_sync->block_starts[j];
         const int W_cur = k * b;
         st->block_starts[j] = p0;
+        st->dl_rel_block_starts[j] = max(0, p0 - st->dl_base_pos);
         for (int r = 0; r < b; ++r) {
             const int idx = j * b + r;
             const int p   = p0 + r;
@@ -903,6 +917,9 @@ __device__ void update_state_common_dev(DevGraphState* st) {
 
         for (int r = 0; r < b; ++r) {
             const int row = j * b + r;
+            if (st->d_inp_w1 && st->d_inp_w1[row] < 0.9999f) {
+                upstream_flipped_in_blk = true;
+            }
             const int target_p = p0 + r + 1;
             if (target_p >= st->L_padded) continue;
 
@@ -975,15 +992,21 @@ __device__ void update_state_common_dev(DevGraphState* st) {
                 if (ripple > 0.08f) st->d_blocks[m_dn].staleness += ripple;
             }
         }
-        if (st->d_blocks[m].visits <= 2 && st->d_blocks[m].mean_entropy > 0.85f && st->d_blocks[m].mean_err > 0.88f && m > 0) {
+        if (st->d_blocks[m].visits <= 2 && st->d_blocks[m].mean_entropy > 0.85f && st->d_blocks[m].mean_err > 0.88f && m > st->min_mutable_block) {
             st->d_blocks[m - 1].staleness += 0.30f * (st->d_blocks[m].mean_entropy - 0.85f);
         }
     }
 
     st->earliest_dirty_pos = earliest_dirty;
+    st->dl_rel_earliest_dirty = (earliest_dirty == 0x7fffffff)
+        ? 0x7fffffff
+        : max(0, earliest_dirty - st->dl_base_pos);
     st->last_pass_flips = pass_flips;
 
     int confirmed_eog_blk = -1;
+    const int dl_M_lim = (st->deltalog_ok && st->dl_max_tokens > 2 * b)
+        ? min(st->M_total, (st->dl_base_pos + st->dl_max_tokens - b) / b)
+        : st->M_total;
     if (st->canvas_eog_trim) {
         for (int m = 0; m < M_active; ++m) {
             if (st->d_blocks[m].has_eog && st->d_blocks[m].visits >= 1 && st->d_blocks[m].fp_resid <= 0.05f) {
@@ -991,18 +1014,18 @@ __device__ void update_state_common_dev(DevGraphState* st) {
                 break;
             }
         }
-        if (confirmed_eog_blk >= 0) {
-            M_active = min(st->M_total, max(st->k_req, confirmed_eog_blk + 1));
-        } else if (M_active < st->M_total) {
-            int unsettled_prefix = 0;
-            const int check_end = max(1, M_active - st->k_req);
-            for (int m = 0; m < check_end; ++m) {
-                const auto& blk = st->d_blocks[m];
-                if (blk.visits == 0 || blk.fp_resid > 0.05f || blk.staleness > 0.15f) unsettled_prefix++;
-            }
-            if (unsettled_prefix == 0) {
-                M_active = min(st->M_total, M_active + max(st->k_req * 2, 2));
-            }
+    }
+    if (confirmed_eog_blk >= 0) {
+        M_active = min(dl_M_lim, max(st->k_req, confirmed_eog_blk + 1));
+    } else if ((st->canvas_eog_trim || dl_M_lim < st->M_total) && M_active < dl_M_lim) {
+        int unsettled_prefix = 0;
+        const int check_end = max(max(1, st->min_mutable_block), M_active - st->k_req);
+        for (int m = st->min_mutable_block; m < check_end; ++m) {
+            const auto& blk = st->d_blocks[m];
+            if (blk.visits == 0 || blk.fp_resid > 0.05f || blk.staleness > 0.15f) unsettled_prefix++;
+        }
+        if (unsettled_prefix == 0) {
+            M_active = min(dl_M_lim, M_active + max(st->k_req * 2, 2));
         }
     }
     st->M_active = M_active;
@@ -1103,10 +1126,20 @@ __global__ void diff_graph_check_cond_kernel(DevGraphState* st, TpGraphSync* tp_
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
     const int32_t max_active_kv_tokens = static_cast<int32_t>(st->n_kv) - st->prompt_len;
     const bool kv_window_ok = (st->n_kv <= 0) || (st->M_active * st->block_size <= max_active_kv_tokens);
+    bool dl_window_ok = true;
+    if (st->deltalog_ok && st->dl_max_tokens > 4 * st->block_size &&
+        st->M_total * st->block_size > st->dl_base_pos + st->dl_max_tokens - 2 * st->block_size) {
+        const int32_t active_rel = st->M_active * st->block_size - st->dl_base_pos;
+        const int32_t trigger = max(4 * st->block_size, st->dl_max_tokens - max(8 * st->block_size, st->dl_max_tokens / 4));
+        if (active_rel >= trigger && st->earliest_unsettled > st->min_mutable_block + 8) {
+            dl_window_ok = false;
+        }
+    }
     const bool keep_going = (!st->equilibrium_reached) &&
                             (st->burst_iter < st->burst_limit) &&
                             (st->total_passes < st->max_iters) &&
-                            kv_window_ok;
+                            kv_window_ok &&
+                            dl_window_ok;
 
     if (tp_sync) {
         const int32_t cur_ep = st->tp_cur_epoch;
@@ -1133,6 +1166,9 @@ __global__ void diff_graph_tp_rank1_wait_decision_kernel(DevGraphState* st, TpGr
     }
     __threadfence_system();
     st->earliest_dirty_pos = tp_sync->earliest_dirty_pos;
+    st->dl_rel_earliest_dirty = (st->earliest_dirty_pos == 0x7fffffff)
+        ? 0x7fffffff
+        : max(0, st->earliest_dirty_pos - st->dl_base_pos);
     if (g > 0) {
         st->tp_cur_epoch = g;
         cudaGraphSetConditional(st->h_while, 1u);
@@ -1301,6 +1337,9 @@ bool Cuda13GraphLoopRunner::prepare(
         hs.burst_limit        = std::max(1, params.burst_limit);
         hs.fallback_tok       = params.fallback_tok;
         hs.deltalog_ok        = params.deltalog_ok;
+        hs.dl_max_tokens      = params.dl_max_tokens;
+        hs.dl_base_pos        = params.dl_base_pos;
+        hs.min_mutable_block  = params.min_mutable_block;
         hs.canvas_eog_trim    = params.canvas_eog_trim;
         hs.n_vocab            = io.n_vocab;
         hs.logits_vocab_off   = io.logits_vocab_off[r];
@@ -1400,7 +1439,7 @@ bool Cuda13GraphLoopRunner::prepare(
         }
         if (params.deltalog_ok) {
             auto* d_blk_starts = reinterpret_cast<const int32_t*>(
-                reinterpret_cast<const char*>(impl_->d_states[r]) + offsetof(DevGraphState, block_starts));
+                reinterpret_cast<const char*>(impl_->d_states[r]) + offsetof(DevGraphState, dl_rel_block_starts));
             llama_diffusion_deltalog_emit_graph_step(
                 raw_ctx, io.dev_ids[r], d_blk_starts, params.k_req, params.block_size, stream);
         }
@@ -1424,7 +1463,7 @@ bool Cuda13GraphLoopRunner::prepare(
         }
 
         auto* d_earliest_dirty = reinterpret_cast<const int32_t*>(
-            reinterpret_cast<const char*>(impl_->d_states[r]) + offsetof(DevGraphState, earliest_dirty_pos));
+            reinterpret_cast<const char*>(impl_->d_states[r]) + offsetof(DevGraphState, dl_rel_earliest_dirty));
 
         if (n_devs == 1) {
             diff_graph_reduce_sample_kernel<<<static_cast<uint32_t>(io.n_tokens), 256, 0, stream>>>(impl_->d_states[0]);
@@ -1649,6 +1688,9 @@ bool Cuda13GraphLoopRunner::run_burst(
         cudaStream_t stream = static_cast<cudaStream_t>(impl_->io.dev_cuda_streams[r]);
         auto& hs = impl_->h_states[r];
         hs.M_active            = io_M_active;
+        hs.dl_max_tokens       = params.dl_max_tokens;
+        hs.dl_base_pos         = params.dl_base_pos;
+        hs.min_mutable_block   = params.min_mutable_block;
         hs.burst_iter          = 0;
         hs.burst_limit         = std::max(1, params.burst_limit);
         hs.total_passes        = io_total_passes;

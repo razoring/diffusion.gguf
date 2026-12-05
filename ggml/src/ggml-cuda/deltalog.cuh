@@ -74,6 +74,13 @@ void ggml_cuda_deltalog_set_active(bool active);
 
 void ggml_cuda_deltalog_invalidate_from(int32_t canvas_pos);
 
+int32_t ggml_cuda_deltalog_max_tokens();
+
+bool ggml_cuda_deltalog_advance_anchor(
+    int32_t        advance_tokens,
+    void * const * streams_by_dev,
+    int32_t        n_devs);
+
 // CUDA 13 graph-loop helpers: sync host LRU <-> device, append prepare/replay/gather kernels
 // onto `cuda_stream` during capture, and invalidate device checkpoints after a token flip.
 bool ggml_cuda_deltalog_sync_host_to_device(int32_t device_id, void * cuda_stream);

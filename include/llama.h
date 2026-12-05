@@ -1038,6 +1038,8 @@ extern "C" {
     LLAMA_API void          llama_deltalog_prepare_blocks(struct llama_context * ctx, const int32_t * block_starts, int32_t n_blocks, int32_t block_len);
     LLAMA_API void          llama_deltalog_end_blocks(struct llama_context * ctx);
     LLAMA_API void          llama_deltalog_invalidate_from(struct llama_context * ctx, int32_t canvas_pos);
+    LLAMA_API int32_t       llama_deltalog_max_tokens(struct llama_context * ctx);
+    LLAMA_API bool          llama_deltalog_advance_anchor(struct llama_context * ctx, int32_t advance_tokens);
     LLAMA_API void          llama_kv_set_min_n_kv(struct llama_context * ctx, uint32_t min_n_kv);
 
     struct llama_diffusion_graph_io {

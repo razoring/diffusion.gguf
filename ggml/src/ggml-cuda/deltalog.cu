@@ -677,6 +677,128 @@ void ggml_cuda_deltalog_invalidate_from(int32_t canvas_pos) {
     }
 }
 
+int32_t ggml_cuda_deltalog_max_tokens() {
+    auto & g = dl_global();
+    std::lock_guard<std::mutex> lk(g.mutex);
+    return g.configured ? g.max_tokens : 0;
+}
+
+bool ggml_cuda_deltalog_advance_anchor(
+        int32_t        advance_tokens,
+        void * const * streams_by_dev,
+        int32_t        n_devs) {
+    auto & g = dl_global();
+    std::lock_guard<std::mutex> lk(g.mutex);
+    if (!g.configured || advance_tokens <= 0 || advance_tokens >= g.max_tokens) {
+        return false;
+    }
+
+    int32_t best_c   = -1;
+    int32_t best_pos = 0;
+    for (int c = 0; c < g.n_chk; ++c) {
+        if (!g.chk_dirty[c] && g.chk_pos[c] >= 0 && g.chk_pos[c] <= advance_tokens && g.chk_pos[c] >= best_pos) {
+            best_pos = g.chk_pos[c];
+            best_c   = c;
+        }
+    }
+
+    DeltaLogDevCtrl ctrl_tmp{};
+    ctrl_tmp.pass.n_blocks        = 1;
+    ctrl_tmp.pass.block_len       = 1;
+    ctrl_tmp.pass.max_tokens      = g.max_tokens;
+    ctrl_tmp.pass.block_starts[0] = advance_tokens;
+    ctrl_tmp.pass.out_chk_slot[0] = -1;
+    ctrl_tmp.plans[0].start_chk   = best_c;
+    ctrl_tmp.plans[0].from_pos    = best_pos;
+    ctrl_tmp.plans[0].to_pos      = advance_tokens;
+    ctrl_tmp.plans[0].cache_slot  = -1;
+
+    for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES; ++dev) {
+        auto & grp = g.dev_groups[dev];
+        if (grp.device_id < 0 || grp.n_layers <= 0) continue;
+
+        ggml_cuda_set_device(dev);
+        cudaStream_t stream = (streams_by_dev && dev < n_devs)
+                              ? (cudaStream_t) streams_by_dev[dev]
+                              : nullptr;
+
+        *grp.h_ctrl_pinned = ctrl_tmp;
+        cudaMemcpyAsync(grp.d_ctrl, grp.h_ctrl_pinned, sizeof(DeltaLogDevCtrl), cudaMemcpyHostToDevice, stream);
+
+        switch (grp.max_S_v) {
+            case 32:  launch_batched_replay_sv<32>(grp, 1, stream);  break;
+            case 64:  launch_batched_replay_sv<64>(grp, 1, stream);  break;
+            case 128: launch_batched_replay_sv<128>(grp, 1, stream); break;
+            default:  return false;
+        }
+
+        dim3 cgrid(1u, (uint32_t) ((grp.max_conv_dim + 255) / 256), (uint32_t) grp.n_layers);
+        deltalog_gather_conv_batched_kernel<<<cgrid, 256, 0, stream>>>(grp.d_layer_descs, grp.n_layers, grp.d_ctrl);
+    }
+
+    const int32_t keep = g.max_tokens - advance_tokens;
+    auto shift_buf = [](void * base, size_t elem_bytes, int32_t adv, int32_t keep_cnt, int32_t total_cnt, cudaStream_t s) {
+        char * p = static_cast<char *>(base);
+        int32_t moved = 0;
+        while (moved < keep_cnt) {
+            const int32_t chunk = std::min(adv, keep_cnt - moved);
+            cudaMemcpyAsync(
+                p + (size_t) moved * elem_bytes,
+                p + (size_t) (moved + adv) * elem_bytes,
+                (size_t) chunk * elem_bytes,
+                cudaMemcpyDeviceToDevice, s);
+            moved += chunk;
+        }
+        cudaMemsetAsync(
+            p + (size_t) keep_cnt * elem_bytes,
+            0,
+            (size_t) (total_cnt - keep_cnt) * elem_bytes, s);
+    };
+
+    for (auto & st : g.layers) {
+        const auto & d = st.desc;
+        ggml_cuda_set_device(d.device_id);
+        cudaStream_t stream = (streams_by_dev && d.device_id < n_devs)
+                              ? (cudaStream_t) streams_by_dev[d.device_id]
+                              : nullptr;
+
+        const size_t s_bytes = (size_t) d.S_v * d.S_v * d.H_v * sizeof(float);
+        const size_t r_bytes = (size_t) d.d_conv_m1 * d.conv_dim * sizeof(float);
+        cudaMemcpyAsync(st.d_s_prompt, d.s_base, s_bytes, cudaMemcpyDeviceToDevice, stream);
+        cudaMemcpyAsync(st.d_r_prompt, d.r_base, r_bytes, cudaMemcpyDeviceToDevice, stream);
+
+        const size_t n_blk_s = (size_t) d.S_v / 32;
+        const size_t n_blk_c = ((size_t) d.conv_dim + 31) / 32;
+        shift_buf(st.d_log_k,     d.H_k * n_blk_s * sizeof(block_q8_0_dl),       advance_tokens, keep, st.max_tokens, stream);
+        shift_buf(st.d_log_delta, d.H_v * n_blk_s * sizeof(block_q8_0_dl),       advance_tokens, keep, st.max_tokens, stream);
+        shift_buf(st.d_log_g,     d.H_v * (d.is_kda ? d.S_v : 1) * sizeof(half), advance_tokens, keep, st.max_tokens, stream);
+        shift_buf(st.d_log_conv,  n_blk_c * sizeof(block_q8_0_dl),               advance_tokens, keep, st.max_tokens, stream);
+        shift_buf(st.d_log_valid, sizeof(uint8_t),                               advance_tokens, keep, st.max_tokens, stream);
+    }
+
+    for (int dev = 0; dev < GGML_CUDA_MAX_DEVICES; ++dev) {
+        auto & grp = g.dev_groups[dev];
+        if (grp.device_id < 0 || grp.n_layers <= 0) continue;
+        ggml_cuda_set_device(dev);
+        cudaStream_t stream = (streams_by_dev && dev < n_devs)
+                              ? (cudaStream_t) streams_by_dev[dev]
+                              : nullptr;
+        cudaStreamSynchronize(stream);
+    }
+
+    for (int c = 0; c < g.n_chk; ++c) {
+        if (!g.chk_dirty[c] && g.chk_pos[c] >= advance_tokens) {
+            g.chk_pos[c] -= advance_tokens;
+        } else {
+            g.chk_pos[c]   = -1;
+            g.chk_dirty[c] = 1;
+            g.chk_lru[c]   = 0;
+        }
+    }
+    g.pass_active = false;
+    return true;
+}
+
 static void fill_layer_view(const DeltaLogGlobal & g, const DeltaLogLayerState & st, ggml_cuda_deltalog_layer_view * out) {
     out->active          = g.pass_active;
     out->n_blocks        = g.cur_n_blocks;

@@ -4038,6 +4038,28 @@ void llama_context::deltalog_invalidate_from(int32_t canvas_pos) {
     if (fn) fn(canvas_pos);
 }
 
+int32_t llama_context::deltalog_max_tokens() const {
+    auto * mem_recr = get_mem_recr_from_memory(memory.get());
+    if (!mem_recr || !mem_recr->deltalog_enabled) return 0;
+    ggml_backend_reg_t reg = find_cuda_reg();
+    if (!reg) return 0;
+    using fn_t = int32_t (*)();
+    auto fn = (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_max_tokens");
+    return fn ? fn() : 0;
+}
+
+bool llama_context::deltalog_advance_anchor(int32_t advance_tokens) {
+    auto * mem_recr = get_mem_recr_from_memory(memory.get());
+    if (!mem_recr || !mem_recr->deltalog_enabled || advance_tokens <= 0) return false;
+    ggml_backend_reg_t reg = find_cuda_reg();
+    if (!reg) return false;
+    using fn_t = bool (*)(int32_t, void * const *, int32_t);
+    auto fn = (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_advance_anchor");
+    if (!fn) return false;
+    cparams.deltalog_cur_blocks = 0;
+    return fn(advance_tokens, deltalog_streams_by_dev.data(), (int32_t) deltalog_streams_by_dev.size());
+}
+
 void llama_context::kv_set_min_n_kv(uint32_t min_n_kv) {
     llama_kv_cache * kv_base = nullptr;
     llama_kv_cache * kv_swa  = nullptr;
@@ -4497,6 +4519,12 @@ void llama_deltalog_end_blocks(llama_context * ctx) {
 }
 void llama_deltalog_invalidate_from(llama_context * ctx, int32_t canvas_pos) {
     if (ctx) ctx->deltalog_invalidate_from(canvas_pos);
+}
+int32_t llama_deltalog_max_tokens(llama_context * ctx) {
+    return ctx ? ctx->deltalog_max_tokens() : 0;
+}
+bool llama_deltalog_advance_anchor(llama_context * ctx, int32_t advance_tokens) {
+    return ctx ? ctx->deltalog_advance_anchor(advance_tokens) : false;
 }
 void llama_kv_set_min_n_kv(llama_context * ctx, uint32_t min_n_kv) {
     if (ctx) ctx->kv_set_min_n_kv(min_n_kv);

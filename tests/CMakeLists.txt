@@ -86,3 +86,10 @@ add_executable(test_mtmd_clip
 target_include_directories(test_mtmd_clip PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(test_mtmd_clip PRIVATE diffusion_core)
 add_test(NAME test_mtmd_clip COMMAND test_mtmd_clip)
+
+add_executable(test_chat_template
+    unit/test_chat_template.cpp
+)
+target_include_directories(test_chat_template PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(test_chat_template PRIVATE diffusion_core)
+add_test(NAME test_chat_template COMMAND test_chat_template)

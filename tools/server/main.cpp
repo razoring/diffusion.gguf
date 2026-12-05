@@ -30,8 +30,35 @@ using json = nlohmann::json;
 
 namespace diffusion {
 
+inline bool is_string_tool_param(const std::vector<ToolDef> *tool_defs,
+                                 const std::string &fn_name,
+                                 const std::string &param_name) {
+  if (!tool_defs)
+    return false;
+  for (const auto &td : *tool_defs) {
+    if (td.name != fn_name || td.parameters.empty())
+      continue;
+    try {
+      json schema = json::parse(td.parameters);
+      if (schema.is_object() && schema.contains("properties") &&
+          schema["properties"].is_object() &&
+          schema["properties"].contains(param_name) &&
+          schema["properties"][param_name].is_object()) {
+        const auto &prop = schema["properties"][param_name];
+        if (prop.contains("type") && prop["type"].is_string()) {
+          return prop["type"].get<std::string>() == "string";
+        }
+      }
+    } catch (...) {
+    }
+    break;
+  }
+  return false;
+}
+
 inline bool parse_tool_call(const std::string &raw, std::string &name,
-                            std::string &args_json) {
+                            std::string &args_json,
+                            const std::vector<ToolDef> *tool_defs = nullptr) {
   std::string s = raw;
   while (!s.empty() && (s.front() == ' ' || s.front() == '\n' ||
                         s.front() == '\r' || s.front() == '\t'))
@@ -109,15 +136,23 @@ inline bool parse_tool_call(const std::string &raw, std::string &name,
           val_end = s.size();
 
         std::string val = s.substr(val_start, val_end - val_start);
-        while (!val.empty() && (val.front() == '\n' || val.front() == '\r'))
+        if (!val.empty() && val.front() == '\r')
           val.erase(0, 1);
-        while (!val.empty() && (val.back() == '\n' || val.back() == '\r'))
+        if (!val.empty() && val.front() == '\n')
+          val.erase(0, 1);
+        if (!val.empty() && val.back() == '\n')
+          val.pop_back();
+        if (!val.empty() && val.back() == '\r')
           val.pop_back();
 
-        try {
-          j_args[p_name] = json::parse(val);
-        } catch (...) {
+        if (is_string_tool_param(tool_defs, name, p_name)) {
           j_args[p_name] = val;
+        } else {
+          try {
+            j_args[p_name] = json::parse(val);
+          } catch (...) {
+            j_args[p_name] = val;
+          }
         }
 
         p_pos = val_end + (s.substr(val_end, 12) == "</parameter>" ? 12 : 0);
@@ -312,6 +347,7 @@ struct StreamFilter {
   std::string tool_call_buf;
   std::string carry_buf_;
   bool had_tool_call = false;
+  const std::vector<ToolDef> *tool_defs = nullptr;
 
   struct OutputItem {
     enum Type { CONTENT, REASONING, TOOL_CALL } type;
@@ -422,7 +458,7 @@ struct StreamFilter {
           text.erase(0, end_pos + end_len);
 
           std::string fn_name, fn_args;
-          if (parse_tool_call(tool_call_buf, fn_name, fn_args)) {
+          if (parse_tool_call(tool_call_buf, fn_name, fn_args, tool_defs)) {
             had_tool_call = true;
             out.push_back({OutputItem::TOOL_CALL, "", fn_name, fn_args});
           }
@@ -544,7 +580,7 @@ struct StreamFilter {
 
     if (is_done && in_tool_call && !tool_call_buf.empty()) {
       std::string fn_name, fn_args;
-      if (parse_tool_call(tool_call_buf, fn_name, fn_args)) {
+      if (parse_tool_call(tool_call_buf, fn_name, fn_args, tool_defs)) {
         had_tool_call = true;
         out.push_back({OutputItem::TOOL_CALL, "", fn_name, fn_args});
       }
@@ -1493,11 +1529,14 @@ int main(int argc, char **argv) {
           diffusion::ToolDef td;
           td.name = fn.value("name", "");
           td.description = fn.value("description", "");
-          if (fn.contains("parameters")) {
+          if (fn.contains("parameters") && !fn["parameters"].is_null()) {
             if (fn["parameters"].is_string())
               td.parameters = fn["parameters"].get<std::string>();
             else
               td.parameters = fn["parameters"].dump();
+          }
+          if (td.parameters.empty()) {
+            td.parameters = "{}";
           }
           tool_defs.push_back(std::move(td));
         }
@@ -1553,6 +1592,9 @@ int main(int argc, char **argv) {
         if (m.contains("tool_call_id") && m["tool_call_id"].is_string()) {
           msg.tool_call_id = m["tool_call_id"].get<std::string>();
         }
+        if (m.contains("name") && m["name"].is_string()) {
+          msg.tool_name = m["name"].get<std::string>();
+        }
         if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
           for (const auto &tc : m["tool_calls"]) {
             if (!tc.is_object())
@@ -1561,13 +1603,17 @@ int main(int argc, char **argv) {
             call.id = tc.value("id", "");
             if (tc.contains("function") && tc["function"].is_object()) {
               call.name = tc["function"].value("name", "");
-              if (tc["function"].contains("arguments")) {
+              if (tc["function"].contains("arguments") &&
+                  !tc["function"]["arguments"].is_null()) {
                 if (tc["function"]["arguments"].is_string())
                   call.arguments =
                       tc["function"]["arguments"].get<std::string>();
                 else
                   call.arguments = tc["function"]["arguments"].dump();
               }
+            }
+            if (call.arguments.empty()) {
+              call.arguments = "{}";
             }
             msg.tool_calls.push_back(std::move(call));
           }
@@ -1593,12 +1639,11 @@ int main(int argc, char **argv) {
       std::string eff = body["reasoning_effort"].get<std::string>();
       if (eff == "none" || eff == "off") chat_opts.enable_reasoning = 0;
       else chat_opts.enable_reasoning = 1;
-      chat_opts.chat_template_kwargs["reasoning_effort"] = eff;
+      chat_opts.chat_template_kwargs["reasoning_effort"] = json(eff).dump();
     }
     if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
       for (auto &kv : body["chat_template_kwargs"].items()) {
-        chat_opts.chat_template_kwargs[kv.key()] =
-            kv.value().is_string() ? kv.value().get<std::string>() : kv.value().dump();
+        chat_opts.chat_template_kwargs[kv.key()] = kv.value().dump();
       }
     }
 
@@ -1648,6 +1693,7 @@ int main(int argc, char **argv) {
 
       diffusion::StreamFilter filter;
       filter.in_thinking = diffusion::prompt_ends_with_thinking(prompt);
+      filter.tool_defs = &tool_defs;
       auto items = filter.process(result.text, true);
       std::string final_content;
       std::string final_reasoning = result.reasoning_content;
@@ -1749,6 +1795,7 @@ int main(int argc, char **argv) {
             std::string pending_text;
             diffusion::StreamFilter filter;
             filter.in_thinking = diffusion::prompt_ends_with_thinking(prompt);
+            filter.tool_defs = &tool_defs;
             int tool_call_idx = 0;
 
             auto emit_items =

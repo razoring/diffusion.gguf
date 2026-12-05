@@ -115,6 +115,8 @@ public:
     }
     virtual void deltalog_end_blocks() {}
     virtual void deltalog_invalidate_from(int32_t canvas_pos) { (void)canvas_pos; }
+    virtual int32_t deltalog_max_tokens() const { return 0; }
+    virtual bool deltalog_advance_anchor(int32_t advance_tokens) { (void)advance_tokens; return false; }
     virtual void kv_set_min_n_kv(uint32_t min_n_kv) { (void)min_n_kv; }
     virtual void* raw_llama_context() const { return nullptr; }
     virtual int cond_graph_loop_mode() const { return 0; }

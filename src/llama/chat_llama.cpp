@@ -1,5 +1,6 @@
 #include "chat_llama.h"
 #include "chat.h"
+#include <nlohmann/json.hpp>
 #include <iostream>
 
 namespace diffusion {
@@ -11,6 +12,13 @@ static common_reasoning_format parse_reasoning_fmt(const std::string& fmt) {
     if (fmt == "deepseek")        return COMMON_REASONING_FORMAT_DEEPSEEK;
     if (fmt == "deepseek-legacy") return COMMON_REASONING_FORMAT_DEEPSEEK_LEGACY;
     return COMMON_REASONING_FORMAT_AUTO;
+}
+
+static std::string ensure_json_value(const std::string& val) {
+    if (nlohmann::json::accept(val)) {
+        return val;
+    }
+    return nlohmann::json(val).dump();
 }
 
 } // namespace
@@ -64,9 +72,11 @@ std::string ChatLlama::apply(
         inputs.reasoning_format = parse_reasoning_fmt(opts.reasoning_format);
 
         // Merge configured defaults and per-request template kwargs
-        inputs.chat_template_kwargs = default_opts_.chat_template_kwargs;
+        for (const auto& kv : default_opts_.chat_template_kwargs) {
+            inputs.chat_template_kwargs[kv.first] = ensure_json_value(kv.second);
+        }
         for (const auto& kv : opts.chat_template_kwargs) {
-            inputs.chat_template_kwargs[kv.first] = kv.second;
+            inputs.chat_template_kwargs[kv.first] = ensure_json_value(kv.second);
         }
         if (opts.enable_reasoning == 1) {
             inputs.enable_thinking = true;
@@ -83,7 +93,7 @@ std::string ChatLlama::apply(
             common_chat_tool ct;
             ct.name = t.name;
             ct.description = t.description;
-            ct.parameters = t.parameters;
+            ct.parameters = t.parameters.empty() ? "{}" : t.parameters;
             inputs.tools.push_back(std::move(ct));
         }
 
@@ -93,18 +103,29 @@ std::string ChatLlama::apply(
             msg.content = m.content;
             msg.reasoning_content = m.reasoning_content;
             msg.tool_call_id = m.tool_call_id;
+            msg.tool_name = m.tool_name;
             for (const auto& tc : m.tool_calls) {
                 common_chat_tool_call ctc;
                 ctc.id = tc.id;
                 ctc.name = tc.name;
-                ctc.arguments = tc.arguments;
+                ctc.arguments = tc.arguments.empty() ? "{}" : tc.arguments;
                 msg.tool_calls.push_back(std::move(ctc));
             }
             inputs.messages.push_back(std::move(msg));
         }
 
-        common_chat_params params = common_chat_templates_apply(templates_, inputs);
-        return params.prompt;
+        try {
+            common_chat_params params = common_chat_templates_apply(templates_, inputs);
+            return params.prompt;
+        } catch (const std::exception& e) {
+            if (inputs.use_jinja) {
+                std::cerr << "Warning: jinja chat template apply failed: " << e.what() << ", retrying legacy template\n";
+                inputs.use_jinja = false;
+                common_chat_params params = common_chat_templates_apply(templates_, inputs);
+                return params.prompt;
+            }
+            throw;
+        }
     } catch (const std::exception& e) {
         std::cerr << "Warning: chat template apply failed: " << e.what() << ", using fallback formatting\n";
         std::string res;

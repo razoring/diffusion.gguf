@@ -24,6 +24,7 @@ struct ChatMsg {
     std::string content;
     std::string reasoning_content;
     std::string tool_call_id;
+    std::string tool_name;
     std::vector<ToolCall> tool_calls;
 };
 

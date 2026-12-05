@@ -98,6 +98,7 @@ static inline uint64_t hash_triple(int32_t a, int32_t b, int32_t c) {
 // Compute on-manifold Soft-Thinking Top-4 continuous superposition weights (NO mask token, NO hard lock)
 static inline void compute_soft_thinking_weights(
     const AsyncCanvasSlot& slot,
+    bool slot_is_agreed,
     float block_staleness,
     int32_t fallback_tok,
     int32_t out_tok[4],
@@ -109,10 +110,9 @@ static inline void compute_soft_thinking_weights(
     out_tok[2] = (slot.tok[2] >= 0) ? slot.tok[2] : t0;
     out_tok[3] = (slot.tok[3] >= 0) ? slot.tok[3] : t0;
 
-    // Virgin slot, or confident/stable posterior -> discrete on-manifold top-1 (100% overwritable!)
-    // Only blend via Soft-Thinking when slot itself is genuinely uncertain/high-entropy so we never
-    // blur an already-exact neural prediction and cause redundant un-blur passes.
-    if (slot.visits == 0 ||
+    // Agreed slot, virgin slot, or confident/stable posterior -> discrete on-manifold top-1 (100% overwritable!)
+    if (slot_is_agreed ||
+        slot.visits == 0 ||
         slot.prob[0] >= 0.45f ||
         slot.entropy <= 0.45f ||
         (slot.stable_streak >= 1 && block_staleness < 0.35f) ||
@@ -445,11 +445,16 @@ GenResult SchedulerDiffusion::run(
 
     // Configure Async Sparse DeltaLog for recurrent/hybrid models (zero n_rs_seq snapshots!)
     bool deltalog_ok = false;
+    int dl_max_tokens = 0;
+    int dl_base_pos = 0;
+    int min_mutable_block = 0;
     if (backend_.is_recurrent_or_hybrid()) {
         const int n_chk = (params.deltalog_checkpoints > 0) ? params.deltalog_checkpoints : 6;
-        deltalog_ok = backend_.deltalog_configure(L_padded + b, n_chk);
+        const int req_dl_toks = std::min(L_padded + b, 2048);
+        deltalog_ok = backend_.deltalog_configure(req_dl_toks, n_chk);
         if (deltalog_ok) {
             backend_.deltalog_capture_prompt();
+            dl_max_tokens = backend_.deltalog_max_tokens();
         }
     }
 
@@ -582,8 +587,11 @@ GenResult SchedulerDiffusion::run(
         speculator_->observe(effective_prompt);
     }
 
-    int M_active = params.canvas_eog_trim
-        ? std::min(M, std::max(k_req, k_req * 2))
+    const int init_dl_M_lim = (deltalog_ok && dl_max_tokens > 2 * b)
+        ? std::max(1, (dl_max_tokens - b) / b)
+        : M;
+    int M_active = (params.canvas_eog_trim || init_dl_M_lim < M)
+        ? std::min({M, init_dl_M_lim, std::max(k_req, k_req * 2)})
         : M;
     int ngram_indexed_upto = 0;
     seed_virgin_range(1, M_active * b);
@@ -639,12 +647,14 @@ GenResult SchedulerDiffusion::run(
     // Reusable per-pass host buffers (zero heap allocation inside loop!)
     std::vector<int32_t> sel_blocks;
     std::vector<int32_t> block_starts;
+    std::vector<int32_t> rel_block_starts;
     std::vector<int32_t> custom_pos;
     std::vector<int32_t> tok1, tok2, tok3, tok4;
     std::vector<float>   w1, w2, w3, w4;
     std::vector<std::pair<float, int32_t>> gumbel_keys;
     sel_blocks.reserve(4);
     block_starts.reserve(4);
+    rel_block_starts.reserve(4);
     gumbel_keys.reserve(static_cast<size_t>(M));
 
     // CUDA 13 Conditional WHILE Graph Loop State (Phase 4A Single-GPU)
@@ -689,6 +699,9 @@ GenResult SchedulerDiffusion::run(
         cg_params.fallback_tok      = fallback_tok;
         cg_params.seq_id            = params.seq_id;
         cg_params.deltalog_ok       = deltalog_ok ? 1 : 0;
+        cg_params.dl_max_tokens     = dl_max_tokens;
+        cg_params.dl_base_pos       = dl_base_pos;
+        cg_params.min_mutable_block = min_mutable_block;
         cg_params.canvas_eog_trim   = params.canvas_eog_trim ? 1 : 0;
         cg_params.boltzmann_beta    = beta;
         cg_params.boltzmann_floor   = eps_floor;
@@ -708,9 +721,41 @@ GenResult SchedulerDiffusion::run(
 
     // 3. Main Lock-Free Asynchronous Sparse Random-Block Diffusion Loop
     for (int iter = 1; iter <= max_iters; ++iter) {
+        // Advance sliding DeltaLog anchor once agreed prefix moves sufficiently ahead of dl_base_pos
+        if (deltalog_ok && dl_max_tokens > 4 * b && M * b > dl_base_pos + dl_max_tokens - 2 * b) {
+            const int active_rel_toks = M_active * b - dl_base_pos;
+            const int trigger_toks = std::max(4 * b, dl_max_tokens - std::max(8 * b, dl_max_tokens / 4));
+            if (active_rel_toks >= trigger_toks) {
+                const int cushion_blocks = std::max(k_req + 2, 8);
+                const int max_anchor_blk = std::max(min_mutable_block, M_active - cushion_blocks);
+                int safe_blk = min_mutable_block;
+                while (safe_blk < max_anchor_blk) {
+                    const auto& blk = blocks[safe_blk];
+                    if (blk.visits == 0 || blk.fp_resid > 0.0f || blk.staleness > 0.05f) break;
+                    bool slots_ok = true;
+                    const int p0 = safe_blk * b;
+                    for (int r = 0; r < b; ++r) {
+                        if (!slot_agreed[p0 + r] || !slot_in_kv[p0 + r]) { slots_ok = false; break; }
+                    }
+                    if (!slots_ok || !slot_agreed[p0 + b]) break;
+                    safe_blk++;
+                }
+                const int adv = (safe_blk - min_mutable_block) * b;
+                const int min_adv = std::max(2 * b, std::min(64, dl_max_tokens / 4));
+                if (adv >= min_adv && adv < dl_max_tokens) {
+                    if (backend_.deltalog_advance_anchor(adv)) {
+                        dl_base_pos += adv;
+                        min_mutable_block = dl_base_pos / b;
+                        cg_params.dl_base_pos = dl_base_pos;
+                        cg_params.min_mutable_block = min_mutable_block;
+                    }
+                }
+            }
+        }
+
         // Grow static padded KV window in 256-token increments only when active canvas crosses boundary
         const uint32_t needed_kv = static_cast<uint32_t>(std::min(backend_.n_ctx(), ((P_0 + M_active * b + 255) / 256) * 256));
-        const int cur_W_sparse = std::min(M_active, k_req) * b;
+        const int cur_W_sparse = std::min(std::max(1, M_active - min_mutable_block), k_req) * b;
         if (needed_kv > cur_min_n_kv || (last_graph_W_sparse > 0 && cur_W_sparse != last_graph_W_sparse)) {
             if (needed_kv > cur_min_n_kv) {
                 cur_min_n_kv = needed_kv;
@@ -834,13 +879,14 @@ GenResult SchedulerDiffusion::run(
             }
         }
 
-        const int k = std::min(M_active, k_req);
+        const int m_min = std::min(std::max(0, min_mutable_block), std::max(0, M_active - 1));
+        const int k = std::min(std::max(1, M_active - m_min), k_req);
         const int W_sparse = k * b;
 
         // 3a. Boltzmann / Gibbs Free-Energy Weighted Random Block Sampling (Gumbel-top-k without replacement)
         // Find earliest unsettled block (for causal-wave energy shaping; NEVER locks any earlier block!)
         int earliest_unsettled = M_active;
-        for (int m = 0; m < M_active; ++m) {
+        for (int m = m_min; m < M_active; ++m) {
             if (blocks[m].visits == 0 || blocks[m].fp_resid > 0.05f || blocks[m].staleness > 0.15f) {
                 earliest_unsettled = m;
                 break;
@@ -849,14 +895,15 @@ GenResult SchedulerDiffusion::run(
 
         gumbel_keys.clear();
         float sum_free_energy = 0.0f;
-        for (int m = 0; m < M_active; ++m) {
+        for (int m = m_min; m < M_active; ++m) {
             const auto& blk = blocks[m];
             const float unvisited = (blk.visits == 0) ? 1.0f : 0.0f;
-            const float age = std::min(1.0f, static_cast<float>(iter - static_cast<int>(blk.last_pass)) / static_cast<float>(std::max(1, M_active)));
+            const float age = std::min(1.0f, static_cast<float>(iter - static_cast<int>(blk.last_pass)) / static_cast<float>(std::max(1, M_active - m_min)));
 
             float F_m = w_V * unvisited + w_FP * blk.fp_resid + w_S * blk.staleness
                       + w_H * blk.mean_entropy * (blk.fp_resid > 0.0f || blk.staleness > 0.05f ? 1.0f : 0.15f)
                       + w_age * age;
+            float eff_floor = eps_floor;
 
             if (m >= earliest_unsettled) {
                 const int dist = m - earliest_unsettled;
@@ -869,16 +916,20 @@ GenResult SchedulerDiffusion::run(
                     // (remains strictly > 0 + eps_floor so any block can still be sampled!)
                     F_m *= std::exp(-1.1f * static_cast<float>(dist - k + 1));
                 }
+            } else if (blk.fp_resid == 0.0f && blk.staleness <= 0.05f && (earliest_unsettled - m) > 16) {
+                const float damp = 1.0f / (1.0f + 0.25f * static_cast<float>(earliest_unsettled - m - 16));
+                F_m *= damp;
+                eff_floor *= damp;
             }
             sum_free_energy += F_m;
 
-            const float score = std::exp(std::min(12.0f, beta * F_m)) + eps_floor;
+            const float score = std::exp(std::min(12.0f, beta * F_m)) + eff_floor;
             const float u = rng.next_unit();
             const float gumbel = -std::log(-std::log(u));
             const float key = std::log(score) + gumbel;
             gumbel_keys.emplace_back(key, m);
         }
-        const float mean_F = sum_free_energy / static_cast<float>(std::max(1, M_active));
+        const float mean_F = sum_free_energy / static_cast<float>(std::max(1, M_active - m_min));
 
         std::nth_element(gumbel_keys.begin(), gumbel_keys.begin() + k, gumbel_keys.end(),
                          [](const auto& a, const auto& b_item) { return a.first > b_item.first; });
@@ -891,6 +942,7 @@ GenResult SchedulerDiffusion::run(
 
         // 3b. Prepare dKV-Cache (selective per-block refresh) & Async Sparse DeltaLog
         block_starts.clear();
+        rel_block_starts.clear();
         custom_pos.resize(static_cast<size_t>(W_sparse));
         tok1.resize(static_cast<size_t>(W_sparse));
         tok2.resize(static_cast<size_t>(W_sparse));
@@ -915,7 +967,7 @@ GenResult SchedulerDiffusion::run(
             if (m == earliest_unsettled && blocks[m].staleness <= 0.15f) {
                 int first_unagreed = -1;
                 const int scan_end = M_active * b;
-                for (int p = std::max(1, blocks[m].start_pos); p < scan_end; ++p) {
+                for (int p = std::max({1, dl_base_pos, blocks[m].start_pos}); p < scan_end; ++p) {
                     if (!slot_agreed[p]) {
                         first_unagreed = p;
                         break;
@@ -926,10 +978,11 @@ GenResult SchedulerDiffusion::run(
                     if (j + 1 < k) {
                         max_p0 = std::min(max_p0, blocks[sel_blocks[j + 1]].start_pos - b);
                     }
-                    p0 = std::max(0, std::min(first_unagreed - 1, max_p0));
+                    p0 = std::max(dl_base_pos, std::min(first_unagreed - 1, max_p0));
                 }
             }
             block_starts.push_back(p0);
+            rel_block_starts.push_back(std::max(0, p0 - dl_base_pos));
 
             // dKV-Cache: remove ONLY previously populated KV cells inside [p0, p0 + b)
             bool any_in_kv = false;
@@ -947,7 +1000,7 @@ GenResult SchedulerDiffusion::run(
                 const int m_owner = std::min(M - 1, p / b);
                 int32_t st_tok[4];
                 float   st_w[4];
-                compute_soft_thinking_weights(canvas[p], blocks[m_owner].staleness, fallback_tok, st_tok, st_w);
+                compute_soft_thinking_weights(canvas[p], slot_agreed[p] != 0, blocks[m_owner].staleness, fallback_tok, st_tok, st_w);
                 tok1[idx] = st_tok[0]; tok2[idx] = st_tok[1]; tok3[idx] = st_tok[2]; tok4[idx] = st_tok[3];
                 w1[idx]   = st_w[0];   w2[idx]   = st_w[1];   w3[idx]   = st_w[2];   w4[idx]   = st_w[3];
                 if (st_w[0] < 0.9999f) all_discrete = false;
@@ -956,7 +1009,7 @@ GenResult SchedulerDiffusion::run(
         const auto tp1 = std::chrono::steady_clock::now();
 
         if (deltalog_ok) {
-            backend_.deltalog_prepare_blocks(block_starts.data(), k, b);
+            backend_.deltalog_prepare_blocks(rel_block_starts.data(), k, b);
         }
         const auto tp2 = std::chrono::steady_clock::now();
 
@@ -1021,6 +1074,9 @@ GenResult SchedulerDiffusion::run(
 
             for (int r = 0; r < b; ++r) {
                 const int row = j * b + r;
+                if (w1[static_cast<size_t>(row)] < 0.9999f) {
+                    upstream_flipped_in_blk = true;
+                }
                 const int target_p = p0 + r + 1;
                 if (target_p >= L_padded) continue;
 
@@ -1137,7 +1193,7 @@ GenResult SchedulerDiffusion::run(
             }
 
             // Backward continuation ripple: if block m exhibits extreme perplexity spike on a fresh pass, nudge m-1!
-            if (blocks[m].visits <= 2 && blocks[m].mean_entropy > 0.85f && blocks[m].mean_err > 0.88f && m > 0) {
+            if (blocks[m].visits <= 2 && blocks[m].mean_entropy > 0.85f && blocks[m].mean_err > 0.88f && m > min_mutable_block) {
                 blocks[m - 1].staleness += 0.30f * (blocks[m].mean_entropy - 0.85f);
             }
         }
@@ -1169,11 +1225,14 @@ GenResult SchedulerDiffusion::run(
 
         // Lazy DeltaLog checkpoint invalidation downstream of earliest flipped position
         if (deltalog_ok && earliest_dirty_pos < INT32_MAX) {
-            backend_.deltalog_invalidate_from(earliest_dirty_pos);
+            backend_.deltalog_invalidate_from(std::max(0, earliest_dirty_pos - dl_base_pos));
         }
 
         // 3e. Dynamic Soft EOG Horizon Management (100% Overwritable!)
         int confirmed_eog_blk = -1;
+        const int cur_dl_M_lim = (deltalog_ok && dl_max_tokens > 2 * b)
+            ? std::min(M, (dl_base_pos + dl_max_tokens - b) / b)
+            : M;
         if (params.canvas_eog_trim) {
             for (int m = 0; m < M_active; ++m) {
                 if (blocks[m].has_eog && blocks[m].visits >= 1 && blocks[m].fp_resid <= 0.05f) {
@@ -1181,27 +1240,27 @@ GenResult SchedulerDiffusion::run(
                     break;
                 }
             }
-            if (confirmed_eog_blk >= 0) {
-                // Trim active horizon right at the EOG block (still 100% mutable/overwritable!)
-                M_active = std::min(M, std::max(k_req, confirmed_eog_blk + 1));
-            } else if (M_active < M) {
-                // Expand active span smoothly once prefix up to M_active - k_req is settled
-                int unsettled_prefix = 0;
-                const int check_end = std::max(1, M_active - k_req);
-                for (int m = 0; m < check_end; ++m) {
-                    if (blocks[m].visits == 0 || blocks[m].fp_resid > 0.05f || blocks[m].staleness > 0.15f) {
-                        unsettled_prefix++;
-                    }
+        }
+        if (confirmed_eog_blk >= 0) {
+            // Trim active horizon right at the EOG block (still 100% mutable/overwritable!)
+            M_active = std::min(cur_dl_M_lim, std::max(k_req, confirmed_eog_blk + 1));
+        } else if ((params.canvas_eog_trim || cur_dl_M_lim < M) && M_active < cur_dl_M_lim) {
+            // Expand active span smoothly once prefix up to M_active - k_req is settled
+            int unsettled_prefix = 0;
+            const int check_end = std::max(std::max(1, min_mutable_block), M_active - k_req);
+            for (int m = min_mutable_block; m < check_end; ++m) {
+                if (blocks[m].visits == 0 || blocks[m].fp_resid > 0.05f || blocks[m].staleness > 0.15f) {
+                    unsettled_prefix++;
                 }
-                if (unsettled_prefix == 0) {
-                    const int old_active = M_active;
-                    M_active = std::min(M, M_active + std::max(k_req * 2, 2));
-                    seed_virgin_range(old_active * b, M_active * b);
-                    if (use_speculator || use_mtp) {
-                        seed_speculative_frontier(old_active * b);
-                    }
-                    for (int m = old_active; m < M_active; ++m) recompute_block_stats(m);
+            }
+            if (unsettled_prefix == 0) {
+                const int old_active = M_active;
+                M_active = std::min(cur_dl_M_lim, M_active + std::max(k_req * 2, 2));
+                seed_virgin_range(old_active * b, M_active * b);
+                if (use_speculator || use_mtp) {
+                    seed_speculative_frontier(old_active * b);
                 }
+                for (int m = old_active; m < M_active; ++m) recompute_block_stats(m);
             }
         }
 
@@ -1269,7 +1328,12 @@ GenResult SchedulerDiffusion::run(
     }
 
     // 4. Finalize Converged Canvas (trim at earliest EOG or stop string or n_predict)
-    const int final_limit = std::min(n_predict, M_active * b);
+    int final_limit = std::min(n_predict, M_active * b);
+    if (stop_reason == StopReason::MAX_TOKENS) {
+        while (final_limit > 1 && canvas[final_limit - 1].visits == 0) {
+            final_limit--;
+        }
+    }
     result.tokens.reserve(static_cast<size_t>(final_limit));
     for (int p = 0; p < final_limit; ++p) {
         const int32_t tok = (canvas[p].tok[0] >= 0) ? canvas[p].tok[0] : fallback_tok;

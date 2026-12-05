@@ -158,6 +158,8 @@ public:
     void deltalog_prepare_blocks(const int32_t* block_starts, int32_t n_blocks, int32_t block_len) override;
     void deltalog_end_blocks() override;
     void deltalog_invalidate_from(int32_t canvas_pos) override;
+    int32_t deltalog_max_tokens() const override;
+    bool deltalog_advance_anchor(int32_t advance_tokens) override;
     void kv_set_min_n_kv(uint32_t min_n_kv) override;
     void* raw_llama_context() const override { return ctx_; }
     int cond_graph_loop_mode() const override { return cond_graph_loop_mode_; }

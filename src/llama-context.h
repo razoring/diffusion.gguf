@@ -100,6 +100,8 @@ struct llama_context {
     void deltalog_prepare_blocks(const int32_t * block_starts, int32_t n_blocks, int32_t block_len);
     void deltalog_end_blocks();
     void deltalog_invalidate_from(int32_t canvas_pos);
+    int32_t deltalog_max_tokens() const;
+    bool deltalog_advance_anchor(int32_t advance_tokens);
     void kv_set_min_n_kv(uint32_t min_n_kv);
     bool diffusion_graph_inspect(llama_diffusion_graph_io * out);
     bool diffusion_graph_inspect_tp(const int32_t * const * d_epoch_ptrs, int32_t n_devs, llama_diffusion_graph_io * out);
