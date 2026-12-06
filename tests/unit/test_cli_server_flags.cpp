@@ -183,6 +183,57 @@ int main() {
         CHECK(!ok && !err.empty());
     }
 
-    std::cout << "test_cli_server_flags PASSED (all 4 cases)\n";
+    // 5. New DFlash2/DiffuSpec/Prophet speculative flags & non-activating toggle guard
+    {
+        // Passing --no-spec-adl / --no-spec-cps alone MUST NOT enable speculative decoding!
+        std::vector<std::string> s0;
+        std::vector<char*> argv0;
+        make_argv({"diffusion-cli", "-m", "dummy.gguf", "--no-spec-adl", "--no-spec-cps"}, s0, argv0);
+        BackendConfig b0;
+        GenParams p0;
+        os::ExplicitFlags f0;
+        CliOptions c0;
+        std::string err0;
+        CHECK(parse_diffusion_args(static_cast<int>(argv0.size()), argv0.data(), DiffusionTarget::CLI,
+                                   b0, p0, f0, &c0, nullptr, err0));
+        CHECK(p0.speculative.is_enabled() == false);
+        CHECK(b0.enable_mtp == false);
+        CHECK(p0.speculative.adaptive_draft_len == false && f0.spec_adl);
+        CHECK(p0.speculative.candidate_path_search == false && f0.spec_cps);
+
+        // Full opt-in DFlash2 + Prophet margin + draft KV types
+        std::vector<std::string> s1;
+        std::vector<char*> argv1;
+        make_argv({
+            "diffusion-cli", "-m", "target.gguf",
+            "-md", "dflash2.gguf",
+            "--spec-type", "draft-dflash",
+            "--draft-max", "11",
+            "--draft-min", "2",
+            "--draft-p-min", "0.08",
+            "--draft-margin-min", "0.05",
+            "-ctkd", "q8_0",
+            "-ctvd", "q8_0",
+            "--spec-adl",
+            "--spec-cps"
+        }, s1, argv1);
+        BackendConfig b1;
+        GenParams p1;
+        os::ExplicitFlags f1;
+        CliOptions c1;
+        std::string err1;
+        CHECK(parse_diffusion_args(static_cast<int>(argv1.size()), argv1.data(), DiffusionTarget::CLI,
+                                   b1, p1, f1, &c1, nullptr, err1));
+        CHECK(p1.speculative.is_enabled() == true);
+        CHECK(p1.speculative.spec_type == "draft-dflash" && f1.spec_type);
+        CHECK(p1.speculative.draft_max == 11 && f1.draft_max);
+        CHECK(p1.speculative.draft_min == 2 && f1.draft_min);
+        CHECK(p1.speculative.draft_margin_min > 0.04f && p1.speculative.draft_margin_min < 0.06f && f1.draft_margin_min);
+        CHECK(p1.speculative.draft_cache_type_k == "q8_0" && f1.draft_cache_type_k);
+        CHECK(p1.speculative.draft_cache_type_v == "q8_0" && f1.draft_cache_type_v);
+        CHECK(b1.enable_mtp == false);
+    }
+
+    std::cout << "test_cli_server_flags PASSED (all 5 cases)\n";
     return 0;
 }

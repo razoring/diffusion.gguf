@@ -2,9 +2,11 @@
 
 #include "diffusion/backend.h"
 #include "ggml-cuda.h"
+#include "kernels/reduce_logits.h"
 #include "llama.h"
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace diffusion {
@@ -197,12 +199,29 @@ public:
 
     bool has_mtp() const override;
     int nextn_layers() const override;
+    bool is_mtp_chained() const override { return mtp_chain_heads_; }
+    void mtp_reset(int32_t seq_id = 0) override;
+    bool mtp_sync_prefix(
+        const int32_t* toks,
+        const int32_t* pos,
+        int n_tokens,
+        int32_t seq_id = 0
+    ) override;
     bool predict_nextn(
         int32_t last_token,
         int32_t pos,
         int k_steps,
         std::vector<int32_t>& out_tokens,
         std::vector<float>& out_probs,
+        int32_t seq_id = 0
+    ) override;
+    bool predict_nextn_lattice(
+        int32_t last_token,
+        int32_t pos,
+        int k_steps,
+        float p_min,
+        float margin_min,
+        std::vector<DraftSlotCandidate>& out_lattice,
         int32_t seq_id = 0
     ) override;
 
@@ -215,7 +234,22 @@ private:
     llama_context* ctx_ = nullptr;
     llama_context* mtp_ctx_ = nullptr;
     bool mtp_enabled_ = false;
+    bool mtp_mem_shared_ = false;
+    bool mtp_chain_heads_ = false;
+    int32_t mtp_model_layers_ = 0;
     int32_t mtp_nextn_ = 0;
+    llama_batch mtp_batch_{};
+    int mtp_batch_cap_ = 0;
+    bool mtp_batch_initialized_ = false;
+    std::unordered_map<int32_t, std::vector<float>> mtp_pending_h_;
+    std::unordered_map<int32_t, bool> mtp_pending_valid_;
+    std::unordered_map<int32_t, int32_t> mtp_kv_synced_pos_;
+    std::vector<float> mtp_cur_h_;
+    std::vector<float> mtp_chain_h_;
+    uint32_t mtp_min_n_kv_ = 0;
+#if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
+    kernels::ReduceLogitsCudaWorkspace* mtp_logits_cuda_ws_ = nullptr;
+#endif
     int n_vocab_ = 0;
     int n_ctx_ = 0;
     int n_embd_ = 0;

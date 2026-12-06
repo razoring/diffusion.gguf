@@ -319,6 +319,118 @@ int main() {
         }
     }
 
-    std::cout << "test_system_tuner PASSED (all 9 cases)\n";
+    // 10. Opt-in Speculative Decoding & MTP Autotuning (NEVER auto-enabled; multi-vendor NVIDIA/AMD/Apple)
+    {
+        // 10a. Model WITH nextn_predict_layers=1 and NO user opt-in -> MUST stay OFF!
+        SystemProfile sys_nv;
+        sys_nv.os_name = "Linux";
+        sys_nv.cpu_threads = 32;
+        sys_nv.gpus.push_back(make_gpu(0, "Blackwell 32GB", 12, 0, 32, 170, 2400, 1792.0, 1670.0, 96, 64, 52.0, 3.0, false));
+        sys_nv.gpu_count = 1;
+
+        auto m_qwen_mtp = make_27b_hybrid_model();
+        m_qwen_mtp.nextn_predict_layers = 1;
+        {
+            BackendConfig b;
+            GenParams p;
+            ExplicitFlags f;
+            auto_tune_system_with_profile(sys_nv, b, p, f, false, &m_qwen_mtp);
+            assert(b.enable_mtp == false);
+            assert(p.enable_mtp == false);
+            assert(b.nextn == 0 && p.nextn == 0);
+            assert(p.speculative.is_enabled() == false);
+            assert(p.speculative.draft_max == 0);
+        }
+
+        // 10b. User opts into --enable-mtp on 1-head iterative MTP model -> autotuner chooses iterative rollout 3..4!
+        {
+            BackendConfig b;
+            GenParams p;
+            ExplicitFlags f;
+            b.enable_mtp = true;
+            p.enable_mtp = true;
+            f.enable_mtp = true;
+            auto_tune_system_with_profile(sys_nv, b, p, f, false, &m_qwen_mtp);
+            assert(b.enable_mtp == true && p.enable_mtp == true);
+            assert(b.nextn >= 3 && b.nextn <= 4); // Single-head iterative rollout unlocked!
+            assert(p.nextn == b.nextn);
+            assert(p.speculative.is_enabled() == false); // MUST NOT accidentally enable external speculator!
+            assert(p.speculative.draft_margin_min > 0.0f);
+        }
+
+        // 10c. User explicitly sets --nextn 2 -> autotuner MUST NOT overwrite explicit user value!
+        {
+            BackendConfig b;
+            GenParams p;
+            ExplicitFlags f;
+            b.enable_mtp = true; p.enable_mtp = true; f.enable_mtp = true;
+            b.nextn = 2; p.nextn = 2; f.nextn = true;
+            auto_tune_system_with_profile(sys_nv, b, p, f, false, &m_qwen_mtp);
+            assert(b.nextn == 2 && p.nextn == 2);
+        }
+
+        // 10d. AMD ROCm / Vulkan GPU with opt-in DFlash2 draft model -> auto-detects draft-dflash, widens draft_max & wave!
+        {
+            SystemProfile sys_amd;
+            sys_amd.os_name = "Linux";
+            sys_amd.cpu_threads = 24;
+            GpuDeviceSpec g = make_gpu(0, "AMD Radeon RX 7900 XTX", 0, 0, 24, 96, 2500, 960.0, 123.0, 96, 0, 24.0, 8.0, false);
+            g.vendor = GpuVendor::AMD;
+            sys_amd.gpus.push_back(g);
+            sys_amd.gpu_count = 1;
+
+            auto m_df2 = make_8b_model();
+            m_df2.draft_model_bytes = 600ULL << 20;
+            m_df2.draft_arch = "dflash";
+            m_df2.draft_block_size = 16;
+            m_df2.draft_n_extract_layers = 5;
+            m_df2.draft_has_dflash2_conv = true;
+            m_df2.draft_has_dflash2_selector = true;
+
+            BackendConfig b;
+            GenParams p;
+            ExplicitFlags f;
+            p.speculative.draft_model_path = "qwen_dflash2.gguf";
+            auto_tune_system_with_profile(sys_amd, b, p, f, false, &m_df2);
+            assert(p.speculative.is_enabled() == true);
+            assert(p.speculative.spec_type == "draft-dflash");
+            assert(p.speculative.draft_gpu_layers == 999);
+            assert(p.speculative.draft_max >= 11 && p.speculative.draft_max <= 15);
+            assert(p.speculative.draft_ctx_size == b.n_ctx);
+            assert(p.speculative.draft_margin_min > 0.0f);
+            assert(b.enable_mtp == false); // Never auto-enables MTP!
+        }
+
+        // 10e. Apple Silicon Metal with DMTP hybrid (user enables BOTH --enable-mtp AND -md DFlash2) + explicit draft_max guard
+        {
+            SystemProfile sys_apple;
+            sys_apple.os_name = "macOS";
+            sys_apple.cpu_threads = 16;
+            GpuDeviceSpec g = make_gpu(0, "Apple M3 Max", 0, 0, 48, 40, 1400, 400.0, 28.0, 16, 0, 400.0, 4.0, false);
+            g.vendor = GpuVendor::APPLE;
+            sys_apple.gpus.push_back(g);
+            sys_apple.gpu_count = 1;
+
+            auto m_dmtp = make_8b_model();
+            m_dmtp.nextn_predict_layers = 1;
+            m_dmtp.draft_model_bytes = 500ULL << 20;
+            m_dmtp.draft_arch = "dflash";
+            m_dmtp.draft_block_size = 16;
+
+            BackendConfig b;
+            GenParams p;
+            ExplicitFlags f;
+            b.enable_mtp = true; p.enable_mtp = true; f.enable_mtp = true;
+            p.speculative.draft_model_path = "dflash.gguf";
+            p.speculative.draft_max = 9;
+            f.draft_max = true; // User explicitly pinned draft_max=9!
+            auto_tune_system_with_profile(sys_apple, b, p, f, false, &m_dmtp);
+            assert(b.nextn == 1 && p.nextn == 1);      // DMTP tunes MTP to fast 1-step anchor!
+            assert(p.speculative.draft_max == 9);      // Explicit user draft_max preserved!
+            assert(p.speculative.spec_type == "draft-dflash");
+        }
+    }
+
+    std::cout << "test_system_tuner PASSED (all 10 cases)\n";
     return 0;
 }

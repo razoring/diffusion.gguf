@@ -44,6 +44,7 @@ struct CudaGraphLoopParams {
     int32_t  dl_base_pos       = 0;
     int32_t  min_mutable_block = 0;
     int32_t  canvas_eog_trim   = 1;
+    int32_t  exit_on_frontier_expand = 0; // Exit burst early when M_active grows (for opt-in DFlash/MTP frontier seeding)
 
     float    boltzmann_beta    = 3.0f;
     float    boltzmann_floor   = 0.02f;

@@ -208,6 +208,9 @@ __global__ void reduce_logits_splitk_stage1_kernel(
             dst.sum_z_exp = bS;
         }
     }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
 }
 
 __global__ void reduce_logits_splitk_merge_top4_kernel(
@@ -216,6 +219,9 @@ __global__ void reduce_logits_splitk_merge_top4_kernel(
     size_t n_vocab_entropy,
     LogitsReduction4* __restrict__ out
 ) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    cudaGridDependencySynchronize();
+#endif
     const size_t b = blockIdx.x;
     const int lane = threadIdx.x;
 
@@ -324,8 +330,49 @@ struct ReduceLogitsCudaWorkspace {
         size_t pinned_cap = 0;
         cudaEvent_t done_event = nullptr;
         bool event_created = false;
+        int cc_major = -1; // Cached compute capability for sm_90+ CUDA 13 PDL launch guard
     } devs[MAX_DEVS];
 };
+
+static inline void launch_splitk_merge_top4(
+    ReduceLogitsCudaWorkspace::DevSlot& slot,
+    int dev,
+    size_t batch_size,
+    int split_k,
+    size_t n_vocab_entropy,
+    cudaStream_t stream
+) {
+    if (slot.cc_major < 0) {
+        int maj = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            slot.cc_major = maj;
+        } else {
+            slot.cc_major = 0;
+        }
+    }
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    if (slot.cc_major >= 9) {
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim  = dim3(static_cast<unsigned int>(batch_size), 1, 1);
+        cfg.blockDim = dim3(32, 1, 1);
+        cfg.dynamicSmemBytes = 0;
+        cfg.stream = stream;
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+        if (cudaLaunchKernelEx(&cfg, reduce_logits_splitk_merge_top4_kernel,
+                               slot.d_partials, split_k, n_vocab_entropy, slot.d_out) == cudaSuccess) {
+            return;
+        }
+        cudaGetLastError();
+    }
+#endif
+    reduce_logits_splitk_merge_top4_kernel<<<static_cast<unsigned int>(batch_size), 32, 0, stream>>>(
+        slot.d_partials, split_k, n_vocab_entropy, slot.d_out
+    );
+}
 
 ReduceLogitsCudaWorkspace* reduce_logits_cuda_workspace_create() {
     return new ReduceLogitsCudaWorkspace();
@@ -420,9 +467,7 @@ void reduce_logits_cuda_top4_to_host(
     reduce_logits_splitk_stage1_kernel<<<grid1, block1, 0, stream>>>(
         d_logits, n_vocab, 0, split_k, slot.d_partials
     );
-    reduce_logits_splitk_merge_top4_kernel<<<static_cast<unsigned int>(batch_size), 32, 0, stream>>>(
-        slot.d_partials, split_k, n_vocab, slot.d_out
-    );
+    launch_splitk_merge_top4(slot, dev, batch_size, split_k, n_vocab, stream);
 
     cudaMemcpyAsync(slot.h_pinned, slot.d_out, batch_size * sizeof(LogitsReduction4), cudaMemcpyDeviceToHost, stream);
     if (slot.event_created) {
@@ -474,9 +519,7 @@ void reduce_logits_cuda_shards_to_host(
         reduce_logits_splitk_stage1_kernel<<<grid1, 256, 0, stream>>>(
             sh.d_logits, sh.n_vocab_shard, sh.vocab_offset, split_k, slot.d_partials
         );
-        reduce_logits_splitk_merge_top4_kernel<<<static_cast<unsigned int>(batch_size), 32, 0, stream>>>(
-            slot.d_partials, split_k, total_vocab > 0 ? total_vocab : sh.n_vocab_shard, slot.d_out
-        );
+        launch_splitk_merge_top4(slot, dev, batch_size, split_k, total_vocab > 0 ? total_vocab : sh.n_vocab_shard, stream);
         cudaMemcpyAsync(slot.h_pinned, slot.d_out, batch_size * sizeof(LogitsReduction4), cudaMemcpyDeviceToHost, stream);
         if (slot.event_created) {
             cudaEventRecord(slot.done_event, stream);

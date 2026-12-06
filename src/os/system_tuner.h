@@ -121,6 +121,15 @@ struct ExplicitFlags {
     bool mmproj_offload = false;
     bool draft_gpu_layers = false;
     bool draft_ctx_size = false;
+    bool draft_cache_type_k = false;
+    bool draft_cache_type_v = false;
+    bool draft_max = false;
+    bool draft_min = false;
+    bool draft_p_min = false;
+    bool draft_margin_min = false;
+    bool spec_type = false;
+    bool spec_adl = false;
+    bool spec_cps = false;
     bool jinja = false;
     bool reasoning = false;
     bool reasoning_format = false;
@@ -144,6 +153,16 @@ struct ModelMetaHint {
     size_t   draft_model_bytes = 0;
     int      nextn_predict_layers = 0;
     std::string model_arch;
+
+    // Optional draft GGUF metadata (only inspected when speculative decoding is explicitly opted in)
+    std::string draft_arch;
+    int      draft_n_layer = 0;
+    int      draft_n_head_kv = 0;
+    int      draft_key_length = 0;
+    int      draft_block_size = 0;
+    int      draft_n_extract_layers = 0;
+    bool     draft_has_dflash2_conv = false;
+    bool     draft_has_dflash2_selector = false;
 };
 
 // Inspect GGUF metadata (or model_hint) to tune BackendConfig, GenParams, and CUDA runtime config.

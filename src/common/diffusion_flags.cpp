@@ -150,6 +150,14 @@ static void record_explicit_flag(const std::string& arg, const std::vector<std::
         flags.mmproj_offload = true;
     } else if (arg == "-ngld" || arg == "--gpu-layers-draft" || arg == "--n-gpu-layers-draft" || arg == "--spec-draft-ngl") {
         flags.draft_gpu_layers = true;
+    } else if (arg == "--spec-draft-n-max") {
+        flags.draft_max = true;
+    } else if (arg == "--spec-draft-n-min") {
+        flags.draft_min = true;
+    } else if (arg == "--draft-p-min" || arg == "--spec-draft-p-min") {
+        flags.draft_p_min = true;
+    } else if (arg == "--spec-type") {
+        flags.spec_type = true;
     } else if (arg == "--jinja" || arg == "--no-jinja") {
         flags.jinja = true;
     } else if (arg == "-rea" || arg == "--reasoning") {
@@ -585,6 +593,51 @@ bool parse_diffusion_args(
             out_flags.draft_ctx_size = true;
             continue;
         }
+        if (arg == "--spec-type") {
+            std::string st = to_lower_copy(need_val("--spec-type"));
+            if (st == "none" || st == "off") {
+                out_params.speculative.spec_type.clear();
+            } else {
+                out_params.speculative.spec_type = st;
+            }
+            out_flags.spec_type = true;
+            continue;
+        }
+        if (arg == "--draft-margin-min" || arg == "--spec-margin-min") {
+            out_params.speculative.draft_margin_min = std::clamp(need_float(arg), 0.0f, 1.0f);
+            out_flags.draft_margin_min = true;
+            continue;
+        }
+        if (arg == "--cache-type-k-draft" || arg == "-ctkd") {
+            out_params.speculative.draft_cache_type_k = need_val(arg);
+            out_flags.draft_cache_type_k = true;
+            continue;
+        }
+        if (arg == "--cache-type-v-draft" || arg == "-ctvd") {
+            out_params.speculative.draft_cache_type_v = need_val(arg);
+            out_flags.draft_cache_type_v = true;
+            continue;
+        }
+        if (arg == "--spec-adl") {
+            out_params.speculative.adaptive_draft_len = true;
+            out_flags.spec_adl = true;
+            continue;
+        }
+        if (arg == "--no-spec-adl") {
+            out_params.speculative.adaptive_draft_len = false;
+            out_flags.spec_adl = true;
+            continue;
+        }
+        if (arg == "--spec-cps") {
+            out_params.speculative.candidate_path_search = true;
+            out_flags.spec_cps = true;
+            continue;
+        }
+        if (arg == "--no-spec-cps") {
+            out_params.speculative.candidate_path_search = false;
+            out_flags.spec_cps = true;
+            continue;
+        }
         if (arg == "--reasoning-preserve" || arg == "--no-reasoning-preserve") {
             cli_reasoning_preserve_val = (arg == "--reasoning-preserve");
             cli_reasoning_preserve_set = true;
@@ -837,6 +890,7 @@ bool parse_diffusion_args(
     }
     if (user_set_draft_max) {
         out_params.speculative.draft_max = cp.speculative.draft.n_max;
+        out_flags.draft_max = true;
     } else if (!out_params.speculative.draft_model_path.empty() ||
                !cp.speculative.ngram_cache.lookup_cache_static.empty() ||
                !cp.speculative.ngram_cache.lookup_cache_dynamic.empty()) {
@@ -847,7 +901,7 @@ bool parse_diffusion_args(
     out_params.speculative.draft_p_split = cp.speculative.draft.p_split;
     out_params.speculative.lookup_cache_static = cp.speculative.ngram_cache.lookup_cache_static;
     out_params.speculative.lookup_cache_dynamic = cp.speculative.ngram_cache.lookup_cache_dynamic;
-    if (!cp.speculative.types.empty() && cp.speculative.types[0] != COMMON_SPECULATIVE_TYPE_NONE) {
+    if (!out_flags.spec_type && !cp.speculative.types.empty() && cp.speculative.types[0] != COMMON_SPECULATIVE_TYPE_NONE) {
         out_params.speculative.spec_type = common_speculative_type_name_str(cp.speculative.types);
     }
     if (user_set_spec_ngram) {
@@ -949,10 +1003,15 @@ void print_diffusion_help(DiffusionTarget target) {
               << "  --enable-mtp, --mtp             Enable Multi-Token Prediction (NextN) layers\n"
               << "  --nextn N                       Number of NextN prediction steps/layers\n"
               << "  -md, --model-draft PATH         Draft model GGUF for speculative diffusion\n"
-              << "  -ngld, --gpu-layers-draft N     GPU layers for draft model\n"
+              << "  -ngld, --gpu-layers-draft N     GPU layers for draft model (auto when enabled)\n"
+              << "  --ctx-size-draft N              Draft model context size (auto when enabled)\n"
+              << "  -ctkd / -ctvd TYPE              Draft KV cache K/V type (auto when enabled)\n"
               << "  --draft-max N / --draft-min N   Max/min tokens drafted per block\n"
               << "  --draft-p-min FLOAT             Draft stopping probability threshold\n"
-              << "  --spec-type TYPE                Speculative method (ngram-simple, ngram-map-k, ...)\n"
+              << "  --draft-margin-min FLOAT        Prophet top-2 confidence margin cutoff\n"
+              << "  --spec-adl / --no-spec-adl      Toggle DiffuSpec adaptive draft length (default: on when spec/MTP enabled)\n"
+              << "  --spec-cps / --no-spec-cps      Toggle DFlash2/DiffuSpec candidate path search (default: on when spec/MTP enabled)\n"
+              << "  --spec-type TYPE                Speculative method (draft-dflash, draft-eagle3, draft-simple, ngram-*)\n"
               << "  -ng, --spec-ngram-size-n N      N-gram lookup size\n"
               << "  -lcs / -lcd PATH                Static/dynamic lookup cache files\n\n"
               << "Diffusion Engine & Sampling Options:\n"

@@ -128,8 +128,9 @@ GenResult Engine::generate(
         if (!speculator_ ||
             speculator_->config().draft_model_path != params.speculative.draft_model_path ||
             speculator_->config().lookup_cache_static != params.speculative.lookup_cache_static ||
-            speculator_->config().lookup_cache_dynamic != params.speculative.lookup_cache_dynamic) {
-            speculator_ = std::make_unique<DiffusionSpeculator>(params.speculative, config_);
+            speculator_->config().lookup_cache_dynamic != params.speculative.lookup_cache_dynamic ||
+            speculator_->config().spec_type != params.speculative.spec_type) {
+            speculator_ = std::make_unique<DiffusionSpeculator>(params.speculative, config_, backend_.get());
         } else {
             speculator_->reset_sequence(params.seq_id);
         }

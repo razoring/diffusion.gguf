@@ -72,6 +72,8 @@ struct DevGraphState {
     int32_t  dl_base_pos;
     int32_t  min_mutable_block;
     int32_t  canvas_eog_trim;
+    int32_t  exit_on_frontier_expand;
+    int32_t  burst_start_M_active;
     int32_t  n_vocab;
     int32_t  logits_vocab_off;
     int32_t  logits_vocab_cnt;
@@ -1135,11 +1137,13 @@ __global__ void diff_graph_check_cond_kernel(DevGraphState* st, TpGraphSync* tp_
             dl_window_ok = false;
         }
     }
+    const bool frontier_ok = (!st->exit_on_frontier_expand) || (st->M_active <= st->burst_start_M_active);
     const bool keep_going = (!st->equilibrium_reached) &&
                             (st->burst_iter < st->burst_limit) &&
                             (st->total_passes < st->max_iters) &&
                             kv_window_ok &&
-                            dl_window_ok;
+                            dl_window_ok &&
+                            frontier_ok;
 
     if (tp_sync) {
         const int32_t cur_ep = st->tp_cur_epoch;
@@ -1688,6 +1692,8 @@ bool Cuda13GraphLoopRunner::run_burst(
         cudaStream_t stream = static_cast<cudaStream_t>(impl_->io.dev_cuda_streams[r]);
         auto& hs = impl_->h_states[r];
         hs.M_active            = io_M_active;
+        hs.burst_start_M_active = io_M_active;
+        hs.exit_on_frontier_expand = params.exit_on_frontier_expand;
         hs.dl_max_tokens       = params.dl_max_tokens;
         hs.dl_base_pos         = params.dl_base_pos;
         hs.min_mutable_block   = params.min_mutable_block;

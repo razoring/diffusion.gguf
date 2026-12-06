@@ -478,6 +478,16 @@ struct llama_layer {
     struct ggml_tensor * attn_comp_wgate = nullptr;
     struct ggml_tensor * attn_comp_ape   = nullptr;
     struct ggml_tensor * attn_comp_norm  = nullptr;
+
+    // DFlash2 optional grouped 2-tap dynamic depthwise convolutions
+    struct ggml_tensor * dflash_conv_pre_attn_base  = nullptr;
+    struct ggml_tensor * dflash_conv_pre_attn_proj  = nullptr;
+    struct ggml_tensor * dflash_conv_post_attn_base = nullptr;
+    struct ggml_tensor * dflash_conv_post_attn_proj = nullptr;
+    struct ggml_tensor * dflash_conv_pre_ffn_base   = nullptr;
+    struct ggml_tensor * dflash_conv_pre_ffn_proj   = nullptr;
+    struct ggml_tensor * dflash_conv_post_ffn_base  = nullptr;
+    struct ggml_tensor * dflash_conv_post_ffn_proj  = nullptr;
     struct ggml_tensor * indexer_comp_wkv   = nullptr;
     struct ggml_tensor * indexer_comp_wgate = nullptr;
     struct ggml_tensor * indexer_comp_ape   = nullptr;
@@ -595,9 +605,12 @@ struct llama_model {
     struct ggml_tensor * per_layer_model_proj = nullptr;
     struct ggml_tensor * per_layer_proj_norm  = nullptr;
 
-    // eagle3
+    // eagle3 / dflash / dflash2
     struct ggml_tensor * fc  = nullptr;  // feature fusion layer
     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
+    struct ggml_tensor * dflash_sel_pred = nullptr; // [rank, n_vocab] predecessor codebook A
+    struct ggml_tensor * dflash_sel_succ = nullptr; // [rank, n_vocab] successor codebook B
+    struct ggml_tensor * dflash_sel_ctx  = nullptr; // [n_embd, rank]  context gate H(h_t)
 
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
     std::vector<int32_t> target_layer_ids;

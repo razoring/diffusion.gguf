@@ -25,6 +25,13 @@ struct LogitsView {
     }
 };
 
+struct DraftSlotCandidate {
+    int32_t tok[4]  = {-1, -1, -1, -1};
+    float   prob[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float   entropy = 1.0f;
+    float   margin  = 0.0f; // Prophet top-2 confidence margin (prob[0] - prob[1])
+};
+
 class IDiffusionSpeculator {
 public:
     virtual ~IDiffusionSpeculator() = default;
@@ -35,6 +42,51 @@ public:
         std::vector<int32_t>& out_tokens,
         std::vector<float>& out_probs
     ) = 0;
+
+    // Full Top-4 candidate lattice proposal (supports Soft-Thinking superposition + CPS + Prophet margin)
+    virtual int propose_lattice(
+        const std::vector<int32_t>& prefix,
+        int n_max,
+        std::vector<DraftSlotCandidate>& out_lattice,
+        int32_t seq_id = 0
+    ) {
+        (void)seq_id;
+        out_lattice.clear();
+        std::vector<int32_t> toks;
+        std::vector<float> probs;
+        int n = propose(prefix, n_max, toks, probs);
+        out_lattice.reserve(static_cast<size_t>(std::max(0, n)));
+        for (int i = 0; i < n && i < static_cast<int>(toks.size()); ++i) {
+            DraftSlotCandidate c;
+            c.tok[0] = toks[i];
+            c.prob[0] = (i < static_cast<int>(probs.size())) ? probs[i] : 0.75f;
+            c.margin = c.prob[0];
+            c.entropy = 1.0f - c.prob[0];
+            out_lattice.push_back(c);
+        }
+        return static_cast<int>(out_lattice.size());
+    }
+
+    // Target evaluation hook for feature-conditioned drafters (DFlash/DFlash2/EAGLE3)
+    virtual void on_target_eval(
+        const int32_t* toks,
+        const int32_t* pos,
+        int n_tokens,
+        int32_t seq_id = 0
+    ) {
+        (void)toks; (void)pos; (void)n_tokens; (void)seq_id;
+    }
+
+    // Online verification feedback for acceptance-aware adaptation (DiffuSpec ADL)
+    virtual void on_feedback(int drafted, int accepted, int32_t seq_id = 0) {
+        (void)drafted; (void)accepted; (void)seq_id;
+    }
+
+    // True for parallel block-diffusion drafters (DFlash/DFlash2) where drafting n_max costs 1 pass
+    virtual bool is_block_parallel() const { return false; }
+
+    // True if the drafter requires per-layer target features extracted during prefill/agreed passes
+    virtual bool needs_target_features() const { return false; }
 };
 
 class IModelBackend {
@@ -176,6 +228,17 @@ public:
     // Opt-in MTP / NextN hooks (inactive unless enable_mtp == true)
     virtual bool has_mtp() const { return false; }
     virtual int nextn_layers() const { return 0; }
+    virtual bool is_mtp_chained() const { return false; }
+    virtual void mtp_reset(int32_t seq_id = 0) { (void)seq_id; }
+    virtual bool mtp_sync_prefix(
+        const int32_t* toks,
+        const int32_t* pos,
+        int n_tokens,
+        int32_t seq_id = 0
+    ) {
+        (void)toks; (void)pos; (void)n_tokens; (void)seq_id;
+        return false;
+    }
     virtual bool predict_nextn(
         int32_t last_token,
         int32_t pos,
@@ -186,6 +249,31 @@ public:
     ) {
         (void)last_token; (void)pos; (void)k_steps; (void)out_tokens; (void)out_probs; (void)seq_id;
         return false;
+    }
+    virtual bool predict_nextn_lattice(
+        int32_t last_token,
+        int32_t pos,
+        int k_steps,
+        float p_min,
+        float margin_min,
+        std::vector<DraftSlotCandidate>& out_lattice,
+        int32_t seq_id = 0
+    ) {
+        (void)p_min; (void)margin_min;
+        out_lattice.clear();
+        std::vector<int32_t> toks;
+        std::vector<float> probs;
+        if (!predict_nextn(last_token, pos, k_steps, toks, probs, seq_id)) return false;
+        out_lattice.reserve(toks.size());
+        for (size_t i = 0; i < toks.size(); ++i) {
+            DraftSlotCandidate c;
+            c.tok[0] = toks[i];
+            c.prob[0] = (i < probs.size()) ? probs[i] : 0.75f;
+            c.margin = c.prob[0];
+            c.entropy = 1.0f - c.prob[0];
+            out_lattice.push_back(c);
+        }
+        return !out_lattice.empty();
     }
 };
 

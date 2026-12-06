@@ -85,13 +85,18 @@ struct TokenLogprobs {
 struct SpeculativeConfig {
     std::string draft_model_path;       // -md / --model-draft
     int32_t draft_gpu_layers = -1;      // -ngld / --gpu-layers-draft (-1 = auto if draft enabled)
-    int32_t draft_ctx_size = 0;         // --ctx-size-draft
-    int32_t draft_max = 0;              // --draft / --draft-max / --draft-n (0 = OFF by default)
+    int32_t draft_ctx_size = 0;         // --ctx-size-draft (0 = auto if draft enabled)
+    std::string draft_cache_type_k;     // --cache-type-k-draft (empty = auto if draft enabled)
+    std::string draft_cache_type_v;     // --cache-type-v-draft (empty = auto if draft enabled)
+    int32_t draft_max = 0;              // --draft / --draft-max / --draft-n (0 = OFF unless other spec flag set)
     int32_t draft_min = 0;              // --draft-min
     float   draft_p_min = 0.0f;         // --draft-p-min
     float   draft_p_split = 0.0f;       // --draft-p-split
+    float   draft_margin_min = 0.0f;    // --draft-margin-min (Prophet top-2 margin cutoff; 0 = auto if enabled)
+    bool    adaptive_draft_len = true;  // --spec-adl / --no-spec-adl (DiffuSpec ADL; only active when spec/MTP enabled)
+    bool    candidate_path_search = true; // --spec-cps / --no-spec-cps (DFlash2/DiffuSpec Top-K path selection)
     std::string draft_split_mode;
-    std::string spec_type;              // --spec-type (none|ngram-simple|ngram-map-k|...)
+    std::string spec_type;              // --spec-type (none|draft-simple|draft-dflash|draft-eagle3|ngram-*)
     int32_t spec_ngram_size_n = 12;     // -ng / --spec-ngram-size-n
     int32_t spec_ngram_size_m = 48;     // --spec-ngram-size-m
     int32_t spec_ngram_min_hits = 1;    // --spec-ngram-min-hits
@@ -193,6 +198,12 @@ struct GenResult {
     double avg_active_tokens_per_pass = 0.0;
     int total_blocks = 0;
     double avg_passes_per_block = 0.0;
+
+    // Opt-in speculative decoding / MTP telemetry (0 when disabled)
+    int spec_drafted_tokens = 0;
+    int spec_accepted_tokens = 0;
+    double spec_accept_rate = 0.0;
+    double spec_avg_draft_len = 0.0;
 };
 
 } // namespace diffusion

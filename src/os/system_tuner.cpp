@@ -1,4 +1,5 @@
 #include "system_tuner.h"
+#include "ggml-backend.h"
 #include "gguf.h"
 #include "llama.h"
 #include <algorithm>
@@ -27,7 +28,93 @@ namespace diffusion {
 namespace os {
 
 // Defined in system_tuner_cuda.cu when CUDA enabled
+#if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
 void query_cuda_specs(SystemProfile& profile, bool force_reprobe);
+#endif
+
+// Vendor-neutral GPU probing via ggml backend device registry (ROCm/HIP, Metal, Vulkan, SYCL, OpenCL)
+static void query_ggml_gpu_specs(SystemProfile& profile) {
+    if (profile.gpu_count > 0) return;
+
+    if (ggml_backend_dev_count() == 0) {
+        ggml_backend_load_all();
+    }
+
+    auto to_upper = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return s;
+    };
+
+    const size_t n_dev = ggml_backend_dev_count();
+    int gpu_idx = 0;
+    for (size_t i = 0; i < n_dev; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!dev) continue;
+        const auto dtype = ggml_backend_dev_type(dev);
+        if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+
+        size_t free_b = 0, total_b = 0;
+        ggml_backend_dev_memory(dev, &free_b, &total_b);
+        if (total_b == 0 && free_b == 0) continue;
+        if (free_b == 0) free_b = total_b;
+
+        const char* dname = ggml_backend_dev_name(dev);
+        const char* ddesc = ggml_backend_dev_description(dev);
+        std::string name_s = ddesc && ddesc[0] ? ddesc : (dname ? dname : "Generic GPU");
+        std::string up = to_upper(std::string(dname ? dname : "") + " " + name_s);
+
+        GpuDeviceSpec spec{};
+        spec.device_index = gpu_idx++;
+        spec.name = name_s;
+        spec.total_vram_bytes = total_b;
+        spec.free_vram_bytes  = free_b;
+
+        if (up.find("APPLE") != std::string::npos || up.find("METAL") != std::string::npos) {
+            spec.vendor = GpuVendor::APPLE;
+            spec.peak_vram_bw_gbps = (total_b >= (32ULL << 30)) ? 400.0 : 150.0;
+            spec.peak_fp16_tflops  = (total_b >= (32ULL << 30)) ? 32.0  : 14.0;
+            spec.is_display_gpu    = true;
+        } else if (up.find("AMD") != std::string::npos || up.find("RADEON") != std::string::npos ||
+                   up.find("ROCM") != std::string::npos || up.find("HIP") != std::string::npos ||
+                   up.find("INSTINCT") != std::string::npos) {
+            spec.vendor = GpuVendor::AMD;
+            spec.peak_vram_bw_gbps = (total_b >= (20ULL << 30)) ? 800.0 : 380.0;
+            spec.peak_fp16_tflops  = (total_b >= (20ULL << 30)) ? 110.0 : 45.0;
+        } else if (up.find("INTEL") != std::string::npos || up.find("ARC") != std::string::npos ||
+                   up.find("SYCL") != std::string::npos) {
+            spec.vendor = GpuVendor::INTEL;
+            spec.peak_vram_bw_gbps = (dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) ? 90.0 : 400.0;
+            spec.peak_fp16_tflops  = (dtype == GGML_BACKEND_DEVICE_TYPE_IGPU) ? 12.0 : 40.0;
+        } else if (up.find("NVIDIA") != std::string::npos || up.find("CUDA") != std::string::npos) {
+            spec.vendor = GpuVendor::NVIDIA;
+            spec.peak_vram_bw_gbps = 400.0;
+            spec.peak_fp16_tflops  = 60.0;
+        } else {
+            spec.vendor = GpuVendor::OTHER;
+            spec.peak_vram_bw_gbps = 250.0;
+            spec.peak_fp16_tflops  = 30.0;
+        }
+        spec.sm_count = 32;
+        spec.h2d_bw_gbps = 12.0;
+        spec.d2h_bw_gbps = 12.0;
+        spec.host_latency_us = 12.0;
+        spec.is_wddm = (profile.os_name == "Windows" && spec.vendor != GpuVendor::APPLE);
+
+        if (spec.device_index == 0) {
+            profile.primary_gpu_name = spec.name;
+            profile.primary_gpu_vram_bytes = spec.total_vram_bytes;
+            profile.primary_gpu_free_vram_bytes = spec.free_vram_bytes;
+        }
+        profile.total_vram_bytes += spec.total_vram_bytes;
+        profile.free_vram_bytes  += spec.free_vram_bytes;
+        profile.gpu_total_vram_bytes.push_back(spec.total_vram_bytes);
+        profile.gpu_free_vram_bytes.push_back(spec.free_vram_bytes);
+        profile.gpus.push_back(std::move(spec));
+    }
+    profile.gpu_count = gpu_idx;
+}
 
 std::string get_hw_probe_cache_path() {
 #if defined(_WIN32)
@@ -81,7 +168,12 @@ SystemProfile detect_system_profile(bool force_reprobe) {
     unsigned int hw = std::thread::hardware_concurrency();
     p.cpu_threads = (hw > 0) ? static_cast<int>(hw) : 4;
 
+#if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
     query_cuda_specs(p, force_reprobe);
+#else
+    (void)force_reprobe;
+#endif
+    query_ggml_gpu_specs(p);
 
     return p;
 }
@@ -158,6 +250,16 @@ struct ModelMeta {
     uint32_t ssm_state_size = 0;
     uint32_t ssm_time_step_rank = 0;
     std::string model_arch;
+
+    // Draft model metadata (populated strictly when speculative decoding is opted in)
+    std::string draft_arch;
+    int      draft_n_layer = 0;
+    int      draft_n_head_kv = 0;
+    int      draft_key_length = 0;
+    int      draft_block_size = 0;
+    int      draft_n_extract_layers = 0;
+    bool     draft_has_dflash2_conv = false;
+    bool     draft_has_dflash2_selector = false;
 };
 
 static bool is_cpu_buffer_type_name(const std::string& buft_name) {
@@ -254,6 +356,40 @@ static ModelMeta inspect_model_meta(
         try {
             if (std::filesystem::exists(draft_path)) {
                 m.draft_model_bytes = std::filesystem::file_size(draft_path);
+                struct gguf_init_params dp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+                struct gguf_context* dgctx = gguf_init_from_file(draft_path.c_str(), dp);
+                if (dgctx) {
+                    const int64_t dn_kv = gguf_get_n_kv(dgctx);
+                    for (int64_t i = 0; i < dn_kv; ++i) {
+                        const char* k = gguf_get_key(dgctx, i);
+                        if (!k) continue;
+                        std::string key(k);
+                        if (key == "general.architecture") {
+                            const char* av = gguf_get_val_str(dgctx, i);
+                            if (av) m.draft_arch = av;
+                        } else if (str_ends_with(key, ".block_count") && m.draft_n_layer == 0) {
+                            m.draft_n_layer = static_cast<int>(gguf_get_val_u32(dgctx, i));
+                        } else if (str_ends_with(key, ".attention.head_count_kv") && m.draft_n_head_kv == 0) {
+                            m.draft_n_head_kv = static_cast<int>(gguf_get_val_u32(dgctx, i));
+                        } else if (str_ends_with(key, ".attention.key_length") && m.draft_key_length == 0) {
+                            m.draft_key_length = static_cast<int>(gguf_get_val_u32(dgctx, i));
+                        } else if (key == "dflash.block_size") {
+                            if (gguf_get_kv_type(dgctx, i) == GGUF_TYPE_UINT32) {
+                                m.draft_block_size = static_cast<int>(gguf_get_val_u32(dgctx, i));
+                            } else if (gguf_get_kv_type(dgctx, i) == GGUF_TYPE_STRING) {
+                                const char* sv = gguf_get_val_str(dgctx, i);
+                                if (sv) m.draft_block_size = std::atoi(sv);
+                            }
+                        } else if (str_ends_with(key, ".target_layers")) {
+                            m.draft_n_extract_layers = static_cast<int>(gguf_get_arr_n(dgctx, i));
+                        } else if (str_ends_with(key, ".conv_kernel_size")) {
+                            if (gguf_get_val_u32(dgctx, i) >= 2) m.draft_has_dflash2_conv = true;
+                        } else if (str_ends_with(key, ".selector_rank")) {
+                            if (gguf_get_val_u32(dgctx, i) > 0) m.draft_has_dflash2_selector = true;
+                        }
+                    }
+                    gguf_free(dgctx);
+                }
             }
         } catch (...) {}
     }
@@ -331,8 +467,18 @@ void auto_tune_system_with_profile(
         meta.ssm_state_size              = model_hint->ssm_state_size;
         meta.ssm_time_step_rank          = model_hint->ssm_time_step_rank;
         meta.model_arch                  = model_hint->model_arch;
+        meta.draft_arch                  = model_hint->draft_arch;
+        meta.draft_n_layer               = model_hint->draft_n_layer;
+        meta.draft_n_head_kv             = model_hint->draft_n_head_kv;
+        meta.draft_key_length            = model_hint->draft_key_length;
+        meta.draft_block_size            = model_hint->draft_block_size;
+        meta.draft_n_extract_layers      = model_hint->draft_n_extract_layers;
+        meta.draft_has_dflash2_conv      = model_hint->draft_has_dflash2_conv;
+        meta.draft_has_dflash2_selector  = model_hint->draft_has_dflash2_selector;
     } else {
-        meta = inspect_model_meta(backend.model_path, backend, flags, params.speculative.draft_model_path);
+        meta = inspect_model_meta(
+            backend.model_path, backend, flags,
+            params.speculative.is_enabled() ? params.speculative.draft_model_path : std::string());
     }
 
     const size_t gpu_model_bytes = (meta.model_bytes > meta.cpu_overridden_tensor_bytes)
@@ -345,9 +491,11 @@ void auto_tune_system_with_profile(
         ? (meta.mmproj_bytes + (256ULL << 20))
         : 0ULL;
 
-    // Strictly opt-in speculative draft & MTP reservation (0 bytes unless explicitly requested)
+    // Strictly opt-in speculative draft & MTP flags (NEVER enabled automatically by autotuner!)
+    const bool user_enabled_spec = params.speculative.is_enabled();
+    const bool user_enabled_mtp  = (backend.enable_mtp || params.enable_mtp);
     size_t draft_vram_reserve = 0ULL;
-    const bool has_draft_model = params.speculative.is_enabled() &&
+    const bool has_draft_model = user_enabled_spec &&
         (!params.speculative.draft_model_path.empty() || meta.draft_model_bytes > 0);
 
     // RAM cache cap accounting (--cache-ram)
@@ -361,18 +509,15 @@ void auto_tune_system_with_profile(
         }
     }
 
-    // Opt-in MTP synchronization (never enabled automatically)
-    if (backend.enable_mtp || params.enable_mtp) {
+    // Opt-in MTP synchronization (NEVER enabled automatically even if model has nextn_predict_layers > 0)
+    if (user_enabled_mtp) {
         backend.enable_mtp = true;
         params.enable_mtp = true;
-        if (meta.nextn_predict_layers > 0) {
-            if (!flags.nextn && backend.nextn <= 0) {
-                backend.nextn = meta.nextn_predict_layers;
-                params.nextn = meta.nextn_predict_layers;
-            } else if (backend.nextn > meta.nextn_predict_layers) {
-                backend.nextn = meta.nextn_predict_layers;
-                params.nextn = meta.nextn_predict_layers;
-            }
+        // Clamp only multi-head chained models when user passed > available heads;
+        // single-head iterative MTP (nextn_predict_layers == 1, e.g. Qwen3.5/3.6) rolls out arbitrarily!
+        if (meta.nextn_predict_layers > 1 && backend.nextn > meta.nextn_predict_layers) {
+            backend.nextn = meta.nextn_predict_layers;
+            params.nextn = meta.nextn_predict_layers;
         }
     } else {
         backend.enable_mtp = false;
@@ -476,12 +621,34 @@ void auto_tune_system_with_profile(
         params.sparse_blocks = (ridge_flops_per_byte >= 240.0) ? 2 : 1;
     }
 
-    // Draft model opt-in accounting: auto-offload to GPU only if residual VRAM permits
+    // Draft model opt-in accounting: auto-detect arch, KV/extraction overhead & GPU offload ONLY if user opted in
+    const bool draft_is_dflash = user_enabled_spec &&
+        (meta.draft_arch == "dflash" || params.speculative.spec_type == "draft-dflash");
+    const bool draft_is_eagle3 = user_enabled_spec &&
+        (meta.draft_arch == "eagle3" || params.speculative.spec_type == "draft-eagle3");
+    const bool draft_is_dflash2 = draft_is_dflash &&
+        (meta.draft_has_dflash2_conv || meta.draft_has_dflash2_selector);
+
+    if (user_enabled_spec && !flags.spec_type && params.speculative.spec_type.empty()) {
+        if (draft_is_dflash) {
+            params.speculative.spec_type = "draft-dflash";
+        } else if (draft_is_eagle3) {
+            params.speculative.spec_type = "draft-eagle3";
+        } else if (has_draft_model) {
+            params.speculative.spec_type = "draft-simple";
+        } else if (!params.speculative.lookup_cache_static.empty() || !params.speculative.lookup_cache_dynamic.empty()) {
+            params.speculative.spec_type = "ngram-cache";
+        }
+    }
+
     if (has_draft_model && meta.draft_model_bytes > 0) {
-        const size_t draft_est = meta.draft_model_bytes + (128ULL << 20);
+        const size_t extract_scratch = (draft_is_dflash || draft_is_eagle3)
+            ? static_cast<size_t>(std::max(1, meta.draft_n_extract_layers)) * 512ULL * meta.embd * sizeof(float)
+            : 0ULL;
+        const size_t draft_est = meta.draft_model_bytes + extract_scratch + (128ULL << 20);
         if (params.speculative.draft_gpu_layers == 0) {
             draft_vram_reserve = 0ULL;
-        } else if (usable_vram > gpu_model_bytes + mmproj_vram_reserve + draft_est + (1536ULL << 20)) {
+        } else if (usable_vram > gpu_model_bytes + mmproj_vram_reserve + draft_est + (1024ULL << 20)) {
             draft_vram_reserve = draft_est;
             if (!flags.draft_gpu_layers) params.speculative.draft_gpu_layers = 999;
         } else {
@@ -513,8 +680,12 @@ void auto_tune_system_with_profile(
         ? static_cast<size_t>(recurrent_layers) * h_v * s_v * s_v * sizeof(float) * 4ULL
         : 0ULL;
     const size_t logits_buf_bytes = static_cast<size_t>(meta.n_vocab) * 64ULL * sizeof(float);
-    const size_t mtp_buf_bytes = backend.enable_mtp
-        ? static_cast<size_t>(std::max(64, backend.n_ubatch)) * meta.embd * sizeof(float)
+    const size_t mtp_kv_elems_per_tok = user_enabled_mtp
+        ? static_cast<size_t>(std::max(1, meta.nextn_predict_layers)) * 2ULL * meta.n_head_kv * meta.key_length * static_cast<size_t>(seq_count)
+        : 0ULL;
+    const size_t mtp_buf_bytes = user_enabled_mtp
+        ? (static_cast<size_t>(std::max(64, backend.n_ubatch)) * meta.embd * sizeof(float) +
+           static_cast<size_t>(std::max(128, backend.n_ctx)) * mtp_kv_elems_per_tok * 2ULL)
         : 0ULL;
 
     const int ctx = std::max(128, backend.n_ctx);
@@ -624,6 +795,91 @@ void auto_tune_system_with_profile(
     // 7. Flash Attention
     if (!flags.flash_attn) {
         backend.flash_attn = (gpu_count > 0 && backend.n_gpu_layers > 0);
+    }
+
+    // 7b. Opt-In Speculative Decoding & MTP Parameter Autotuning (strictly NEVER auto-enabled!)
+    if (user_enabled_spec) {
+        if (!flags.draft_ctx_size && params.speculative.draft_ctx_size <= 0) {
+            params.speculative.draft_ctx_size = backend.n_ctx;
+        }
+        if (!flags.draft_cache_type_k && params.speculative.draft_cache_type_k.empty()) {
+            params.speculative.draft_cache_type_k = (slack_per_gpu < (2ULL << 30)) ? "q8_0" : backend.cache_type_k;
+        }
+        if (!flags.draft_cache_type_v && params.speculative.draft_cache_type_v.empty()) {
+            params.speculative.draft_cache_type_v = (slack_per_gpu < (2ULL << 30)) ? "q8_0" : backend.cache_type_v;
+        }
+
+        if (!flags.draft_max) {
+            if (draft_is_dflash) {
+                const int blk_cap = (meta.draft_block_size > 1) ? (meta.draft_block_size - 1) : 15;
+                const int target_dmax = draft_is_dflash2
+                    ? ((ridge_flops_per_byte >= 200.0) ? 15 : 11)
+                    : ((ridge_flops_per_byte >= 200.0) ? 11 : 7);
+                params.speculative.draft_max = std::clamp(std::min(blk_cap, target_dmax), 1, 31);
+            } else if (has_draft_model) {
+                const bool draft_on_gpu = (gpu_count > 0 && params.speculative.draft_gpu_layers != 0);
+                const double ratio = (meta.model_bytes > 0)
+                    ? (static_cast<double>(meta.draft_model_bytes) / static_cast<double>(meta.model_bytes))
+                    : 0.10;
+                if (draft_is_eagle3 && draft_on_gpu) {
+                    params.speculative.draft_max = (ridge_flops_per_byte >= 200.0) ? 8 : 6;
+                } else if (draft_on_gpu && ratio < 0.08) {
+                    params.speculative.draft_max = (ridge_flops_per_byte >= 200.0) ? 8 : 6;
+                } else if (draft_on_gpu && ratio < 0.20) {
+                    params.speculative.draft_max = 5;
+                } else {
+                    params.speculative.draft_max = 3;
+                }
+            } else {
+                // N-gram lookup cache drafting (zero GPU cost)
+                params.speculative.draft_max = 8;
+            }
+        }
+        if (!flags.draft_min && params.speculative.draft_min <= 0) {
+            params.speculative.draft_min = 1;
+        }
+        if (!flags.draft_p_min && params.speculative.draft_p_min <= 0.0f) {
+            params.speculative.draft_p_min = draft_is_dflash ? 0.05f : (has_draft_model ? 0.15f : 0.0f);
+        }
+        if (!flags.draft_margin_min && params.speculative.draft_margin_min <= 0.0f) {
+            params.speculative.draft_margin_min = draft_is_dflash ? 0.03f : (has_draft_model ? 0.08f : 0.0f);
+        }
+
+        // Diffusion wave alignment: widen verification window to absorb DFlash parallel block in 1 pass
+        if (!flags.block_size && !flags.sparse_blocks && gpu_count > 0 && draft_is_dflash &&
+            params.speculative.draft_max >= 7 && ridge_flops_per_byte >= 180.0) {
+            params.block_size = 4;
+            params.sparse_blocks = 2;
+        }
+    }
+
+    if (user_enabled_mtp) {
+        if (!flags.nextn) {
+            if (user_enabled_spec) {
+                // DMTP hybrid mode: use fast 1-step MTP anchor for slot 0 while draft extends the block
+                backend.nextn = 1;
+                params.nextn  = 1;
+            } else if (meta.nextn_predict_layers > 1) {
+                // Multi-head chained MTP (e.g. Step3.5 / HY-V3)
+                backend.nextn = meta.nextn_predict_layers;
+                params.nextn  = meta.nextn_predict_layers;
+            } else {
+                // Single-head iterative MTP (e.g. Qwen3.5 / Qwen3.6): auto iterative rollout depth
+                const int roll = (gpu_count > 0 && backend.n_gpu_layers >= 999)
+                    ? ((ridge_flops_per_byte >= 200.0) ? 4 : 3)
+                    : 2;
+                backend.nextn = roll;
+                params.nextn  = roll;
+            }
+        }
+        if (!user_enabled_spec) {
+            if (!flags.draft_p_min && params.speculative.draft_p_min <= 0.0f) {
+                params.speculative.draft_p_min = 0.12f;
+            }
+            if (!flags.draft_margin_min && params.speculative.draft_margin_min <= 0.0f) {
+                params.speculative.draft_margin_min = 0.06f;
+            }
+        }
     }
 
     // 8. Analytical Multi-GPU Split Mode & General N-GPU Layer Balancing
@@ -856,8 +1112,18 @@ void auto_tune_system_with_profile(
                   << ", ar_copy=" << (ct.ar_copy_threshold_bytes / 1024) << "KB"
                   << ", l2_persist=" << (gpu_count > 0 ? (ct.l2_persist_target_bytes[0] / 1024) : 0) << "KB"
                   << ", cond_graph=" << ct.enable_cond_graph_loop << "\n";
+        if (user_enabled_spec) {
+            std::cerr << "  - speculative:  " << (params.speculative.spec_type.empty() ? "on" : params.speculative.spec_type)
+                      << " [user] (draft_max=" << params.speculative.draft_max
+                      << ", min=" << params.speculative.draft_min
+                      << ", p_min=" << std::fixed << std::setprecision(2) << params.speculative.draft_p_min
+                      << ", margin=" << params.speculative.draft_margin_min
+                      << ", adl=" << (params.speculative.adaptive_draft_len ? "on" : "off")
+                      << ", cps=" << (params.speculative.candidate_path_search ? "on" : "off") << ")\n";
+        }
         if (backend.enable_mtp) {
-            std::cerr << "  - enable_mtp:   on [user]\n";
+            std::cerr << "  - enable_mtp:   on [user] (nextn=" << backend.nextn
+                      << (flags.nextn ? " [user]" : " [auto]") << ")\n";
         }
         std::cerr << "================================================================================\n\n";
         std::cerr.flush();

@@ -2,6 +2,7 @@
 #include "init_guess.h"
 #include "fast_math.h"
 #include "kernels/diff_graph_loop.h"
+#include "spec/diffusion_speculator.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -342,6 +343,28 @@ GenResult SchedulerDiffusion::run(
         guesser_->update_ngram(effective_prompt);
     }
 
+    // Opt-in MTP & feature-conditioned speculator (DFlash/DFlash2/EAGLE3) prompt KV synchronization
+    const bool use_speculator = (speculator_ != nullptr && params.speculative.is_enabled());
+    const bool use_mtp = (params.enable_mtp && backend_.has_mtp());
+    if ((use_mtp || (use_speculator && speculator_->needs_target_features())) &&
+        params.prefilled_pos_end <= 0 && !effective_prompt.empty()) {
+        const int sync_start = (reuse_prefix_len == 0)
+            ? 0
+            : ((prompt_len > reuse_prefix_len) ? reuse_prefix_len : (prompt_len - 1));
+        const int sync_len = prompt_len - sync_start;
+        if (sync_len > 0) {
+            std::vector<int32_t> prompt_pos(static_cast<size_t>(sync_len));
+            for (int i = 0; i < sync_len; ++i) prompt_pos[static_cast<size_t>(i)] = sync_start + i;
+            if (use_mtp) {
+                if (reuse_prefix_len == 0) backend_.mtp_reset(params.seq_id);
+                backend_.mtp_sync_prefix(effective_prompt.data() + sync_start, prompt_pos.data(), sync_len, params.seq_id);
+            }
+            if (use_speculator && speculator_->needs_target_features()) {
+                speculator_->on_target_eval(effective_prompt.data() + sync_start, prompt_pos.data(), sync_len, params.seq_id);
+            }
+        }
+    }
+
     // In-context neural transition tables (strictly for seeding virgin visits==0 slots; NEVER overwrites visited slots!)
     std::unordered_map<int32_t, ModelTransition> unigram_table;
     std::unordered_map<uint64_t, ModelTransition> bigram_table;
@@ -548,18 +571,54 @@ GenResult SchedulerDiffusion::run(
     };
 
     // Dynamic Soft EOG-Bounded Active Span M_active (100% Overwritable!)
-    const bool use_speculator = (speculator_ != nullptr && params.speculative.is_enabled());
-    const bool use_mtp = (params.enable_mtp && backend_.has_mtp());
-    const int draft_span = use_speculator
+    // Opt-in Speculative / MTP Adaptive Draft-Length (DiffuSpec ADL), Top-4 Lattice Seeding,
+    // DFlash2/DiffuSpec Causal-Consistency Path Search (CPS), Prophet Margin & DMTP Anchor.
+    const bool spec_block_parallel = use_speculator && speculator_->is_block_parallel();
+    const bool spec_needs_features = use_speculator && speculator_->needs_target_features();
+    const int draft_span_max = use_speculator
         ? std::max(1, params.speculative.draft_max > 0 ? params.speculative.draft_max : 4)
         : (use_mtp ? std::max(1, params.nextn > 0 ? params.nextn : backend_.nextn_layers()) : 0);
+    const int draft_span_min = (use_speculator || use_mtp)
+        ? std::clamp(params.speculative.draft_min > 0 ? params.speculative.draft_min : 1, 1, std::max(1, draft_span_max))
+        : 0;
+    const float draft_p_min = params.speculative.draft_p_min;
+    const float draft_margin_min = params.speculative.draft_margin_min;
+    const bool adl_enabled = (use_speculator || use_mtp) && params.speculative.adaptive_draft_len;
+    const bool cps_enabled = (use_speculator || use_mtp) && params.speculative.candidate_path_search;
+
+    int cur_draft_span = draft_span_max;
+    float accept_ewma = 0.65f;
+    int adl_cooldown = 0;
+    int total_spec_drafted = 0;
+    int total_spec_accepted = 0;
+    int total_spec_calls = 0;
+    int last_reseed_iter = -10;
+    int feature_synced_upto = 0;
+
+    std::vector<uint8_t> slot_drafted(static_cast<size_t>(L_padded + 1), 0);
+    std::vector<float>   slot_draft_margin(static_cast<size_t>(L_padded + 1), 0.0f);
 
     auto seed_speculative_frontier = [&](int start_p) {
-        if ((!use_speculator && !use_mtp) || draft_span <= 0) return;
+        if ((!use_speculator && !use_mtp) || cur_draft_span <= 0) return;
+        if (adl_cooldown > 0) {
+            adl_cooldown--;
+            return;
+        }
         if (start_p <= 0 || start_p >= L_padded || canvas[start_p].visits > 0) return;
 
-        std::vector<int32_t> draft_toks;
-        std::vector<float> draft_probs;
+        const int32_t anchor_tok = (canvas[start_p - 1].tok[0] >= 0) ? canvas[start_p - 1].tok[0] : fallback_tok;
+        std::vector<DraftSlotCandidate> lattice;
+        std::vector<DraftSlotCandidate> mtp_anchor_lat;
+
+        // DMTP first-token anchor: when BOTH MTP and external speculator are opted in,
+        // obtain target MTP head-0 distribution for the critical first frontier position start_p.
+        bool have_mtp_anchor = false;
+        if (use_mtp && use_speculator && anchor_tok >= 0) {
+            have_mtp_anchor = backend_.predict_nextn_lattice(
+                anchor_tok, P_0 + start_p - 1, 1, 0.0f, 0.0f, mtp_anchor_lat, params.seq_id) &&
+                !mtp_anchor_lat.empty();
+        }
+
         bool drafted = false;
         if (use_speculator) {
             std::vector<int32_t> full_prefix = effective_prompt;
@@ -567,19 +626,72 @@ GenResult SchedulerDiffusion::run(
             for (int i = 0; i < start_p && i < L_padded; ++i) {
                 full_prefix.push_back(canvas[i].tok[0] >= 0 ? canvas[i].tok[0] : fallback_tok);
             }
-            drafted = speculator_->propose(full_prefix, draft_span, draft_toks, draft_probs) > 0;
+            drafted = speculator_->propose_lattice(full_prefix, cur_draft_span, lattice, params.seq_id) > 0;
         }
-        if (!drafted && use_mtp && canvas[start_p - 1].tok[0] >= 0) {
-            drafted = backend_.predict_nextn(
-                canvas[start_p - 1].tok[0], P_0 + start_p, draft_span, draft_toks, draft_probs, params.seq_id
-            );
+        if (!drafted && use_mtp && anchor_tok >= 0) {
+            drafted = backend_.predict_nextn_lattice(
+                anchor_tok, P_0 + start_p - 1, cur_draft_span, draft_p_min, draft_margin_min, lattice, params.seq_id);
         }
-        if (!drafted) return;
-        for (size_t d = 0; d < draft_toks.size(); ++d) {
+        if (!drafted || lattice.empty()) return;
+
+        // Apply DMTP Product-of-Experts fusion at slot 0 if both MTP anchor and draft lattice exist
+        if (have_mtp_anchor && use_speculator && !lattice.empty()) {
+            const auto& ma = mtp_anchor_lat[0];
+            auto& d0 = lattice[0];
+            if (ma.margin >= 0.45f && ma.tok[0] >= 0 && ma.tok[0] != d0.tok[0]) {
+                // MTP has high Prophet margin on slot 0 -> promote MTP anchor as primary candidate, keep draft as runner-up
+                DraftSlotCandidate fused = ma;
+                bool dup = false;
+                for (int c = 0; c < 4; ++c) {
+                    if (fused.tok[c] == d0.tok[0]) { dup = true; break; }
+                }
+                if (!dup) {
+                    fused.tok[3]  = d0.tok[0];
+                    fused.prob[3] = d0.prob[0] * 0.5f;
+                }
+                d0 = fused;
+            }
+        }
+
+        // Training-free DiffuSpec / DFlash2 Causal-Consistency Path Search (CPS) using live neural transitions
+        if (cps_enabled && lattice.size() >= 2) {
+            auto neural_pair_bonus = [&](int /*pos_idx*/, int32_t a, int32_t b_tok) -> float {
+                auto it_bi = bigram_table.find(hash_pair(a, b_tok));
+                if (it_bi != bigram_table.end() && it_bi->second.count >= 2) {
+                    return 0.35f;
+                }
+                auto it_uni = unigram_table.find(a);
+                if (it_uni != unigram_table.end()) {
+                    for (int c = 0; c < 4; ++c) {
+                        if (it_uni->second.tok[c] == b_tok) {
+                            return 0.30f * it_uni->second.prob[c];
+                        }
+                    }
+                }
+                return 0.0f;
+            };
+            DiffusionSpeculator::select_coherent_candidate_path(anchor_tok, lattice, neural_pair_bonus);
+        }
+
+        int written = 0;
+        for (size_t d = 0; d < lattice.size(); ++d) {
             const int p = start_p + static_cast<int>(d);
-            if (p >= L_padded || canvas[p].visits > 0) break; // Never overwrite visited neural slots
-            canvas[p].tok[0] = draft_toks[d];
-            canvas[p].prob[0] = (d < draft_probs.size()) ? std::clamp(draft_probs[d], 0.1f, 0.99f) : 0.75f;
+            if (p >= L_padded || canvas[p].visits > 0) break; // Zero locking: NEVER overwrite visited neural slots
+            const auto& cand = lattice[d];
+            if (cand.tok[0] < 0) break;
+            for (int c = 0; c < 4; ++c) {
+                canvas[p].tok[c]  = (cand.tok[c] >= 0) ? cand.tok[c] : cand.tok[0];
+                canvas[p].prob[c] = std::clamp(cand.prob[c], 0.0f, 0.99f);
+            }
+            if (canvas[p].prob[0] < 0.1f) canvas[p].prob[0] = 0.75f;
+            canvas[p].entropy = std::clamp(cand.entropy, 0.0f, 1.0f);
+            slot_drafted[p] = 1;
+            slot_draft_margin[p] = cand.margin;
+            written++;
+        }
+        if (written > 0) {
+            total_spec_drafted += written;
+            total_spec_calls++;
         }
     };
 
@@ -657,14 +769,14 @@ GenResult SchedulerDiffusion::run(
     rel_block_starts.reserve(4);
     gumbel_keys.reserve(static_cast<size_t>(M));
 
-    // CUDA 13 Conditional WHILE Graph Loop State (Phase 4A Single-GPU)
+    // CUDA 13 Conditional WHILE Graph Loop State (Phase 4A Single-GPU & Phase 4B Multi-GPU TP)
+    // Enabled for opt-in AR/n-gram speculators directly via burst-boundary frontier seeding,
+    // and for feature-conditioned DFlash/EAGLE3/MTP once active horizon has finished expanding!
     llama_context* raw_ctx = static_cast<llama_context*>(backend_.raw_llama_context());
     const int cg_mode = backend_.cond_graph_loop_mode();
     const bool graph_loop_eligible =
         (raw_ctx != nullptr) &&
         (cg_mode > 0) &&
-        !use_speculator &&
-        !use_mtp &&
         !params.debug_ar_oracle &&
         !params.logprobs &&
         params.sampling.grammar.empty() &&
@@ -703,6 +815,10 @@ GenResult SchedulerDiffusion::run(
         cg_params.dl_base_pos       = dl_base_pos;
         cg_params.min_mutable_block = min_mutable_block;
         cg_params.canvas_eog_trim   = params.canvas_eog_trim ? 1 : 0;
+        cg_params.exit_on_frontier_expand = (use_speculator || use_mtp) ? 1 : 0;
+        if (use_speculator || use_mtp) {
+            cg_params.burst_limit = std::clamp(std::max(1, draft_span_max / std::max(1, b)) + 1, 2, std::max(2, backend_.graph_burst_iters()));
+        }
         cg_params.boltzmann_beta    = beta;
         cg_params.boltzmann_floor   = eps_floor;
         cg_params.eq_err_thresh     = params.eq_err_thresh;
@@ -766,8 +882,15 @@ GenResult SchedulerDiffusion::run(
         }
         last_graph_W_sparse = cur_W_sparse;
 
-        // Phase 4A/4B: Launch GPU-resident Conditional WHILE Graph Burst (Single-GPU or Multi-GPU TP)
-        if (graph_loop_eligible && !graph_loop_failed && warmup_passes_since_kv_change >= 2) {
+        // Phase 4A/4B: Launch GPU-resident Conditional WHILE Graph Burst (Single-GPU or Multi-GPU TP).
+        // For AR/n-gram speculators (no per-token hidden-state extraction), run directly with exit_on_frontier_expand=1;
+        // for feature-conditioned DFlash/EAGLE3/separate-KV MTP, engage once horizon is fully expanded (M_active == M).
+        const bool burst_allowed_for_spec =
+            (!spec_needs_features && !use_mtp) || (M_active >= M);
+        if (graph_loop_eligible && !graph_loop_failed && burst_allowed_for_spec && warmup_passes_since_kv_change >= 2) {
+            if (use_speculator || use_mtp) {
+                cg_params.burst_limit = std::clamp(std::max(1, cur_draft_span / std::max(1, b)) + 1, 2, std::max(2, backend_.graph_burst_iters()));
+            }
             if (cg_runner.prepare_any(raw_ctx, cg_mode, cg_params, need_graph_reinspect)) {
                 need_graph_reinspect = false;
                 for (size_t i = 0; i < canvas.size(); ++i) {
@@ -827,7 +950,7 @@ GenResult SchedulerDiffusion::run(
                         dst.has_eog      = (src.has_eog != 0);
                         dst.in_kv        = (src.visits > 0);
                     }
-                    if (guesser_) {
+                    if (guesser_ || use_speculator) {
                         int agreed_toks = 0;
                         const int span_lim = M_active * b;
                         while (agreed_toks < span_lim && slot_agreed[agreed_toks]) agreed_toks++;
@@ -837,12 +960,38 @@ GenResult SchedulerDiffusion::run(
                             for (int p = ngram_indexed_upto; p < agreed_toks && p < L_padded; ++p) {
                                 if (canvas[p].tok[0] >= 0) chunk.push_back(canvas[p].tok[0]);
                             }
-                            if (!chunk.empty()) guesser_->update_ngram(chunk);
+                            if (!chunk.empty()) {
+                                if (guesser_) guesser_->update_ngram(chunk);
+                                if (use_speculator) speculator_->observe(chunk);
+                            }
                             ngram_indexed_upto = agreed_toks;
                         }
                     }
                     if (M_active > prev_M_active) {
                         seed_virgin_range(1, M_active * b);
+                        if (use_speculator || use_mtp) {
+                            // Track burst acceptance on previously drafted slots before seeding fresh frontier
+                            int b_ver = 0, b_acc = 0;
+                            for (int p = 1; p < prev_M_active * b && p < L_padded; ++p) {
+                                if (slot_drafted[p] && canvas[p].visits > 0) {
+                                    slot_drafted[p] = 0;
+                                    b_ver++;
+                                    if (slot_agreed[p]) b_acc++;
+                                }
+                            }
+                            if (b_ver > 0) {
+                                total_spec_accepted += b_acc;
+                                const float ratio = static_cast<float>(b_acc) / static_cast<float>(b_ver);
+                                accept_ewma = 0.70f * accept_ewma + 0.30f * ratio;
+                                if (use_speculator) speculator_->on_feedback(b_ver, b_acc, params.seq_id);
+                                if (adl_enabled) {
+                                    if (accept_ewma >= 0.70f) cur_draft_span = std::min(draft_span_max, cur_draft_span + 2);
+                                    else if (accept_ewma >= 0.55f) cur_draft_span = std::min(draft_span_max, cur_draft_span + 1);
+                                    else if (accept_ewma < 0.35f) cur_draft_span = std::max(draft_span_min, cur_draft_span - 1);
+                                }
+                            }
+                            seed_speculative_frontier(prev_M_active * b);
+                        }
                         for (int m = prev_M_active; m < M_active; ++m) {
                             if (blocks[m].visits == 0) recompute_block_stats(m);
                         }
@@ -920,6 +1069,26 @@ GenResult SchedulerDiffusion::run(
                 const float damp = 1.0f / (1.0f + 0.25f * static_cast<float>(earliest_unsettled - m - 16));
                 F_m *= damp;
                 eff_floor *= damp;
+            }
+            // Prophet top-2 margin shaping: high-margin drafted unvisited blocks beyond primary wavefront
+            // yield priority to uncertain frontier blocks while remaining strictly overwritable!
+            if ((use_speculator || use_mtp) && blk.visits == 0 && m > earliest_unsettled) {
+                float margin_sum = 0.0f;
+                int drafted_cnt = 0;
+                const int p0_m = blk.start_pos;
+                const int p1_m = std::min(L_padded, p0_m + blk.len);
+                for (int pp = p0_m; pp < p1_m; ++pp) {
+                    if (slot_drafted[pp]) {
+                        margin_sum += slot_draft_margin[pp];
+                        drafted_cnt++;
+                    }
+                }
+                if (drafted_cnt > 0) {
+                    const float mean_margin = margin_sum / static_cast<float>(drafted_cnt);
+                    if (mean_margin >= 0.55f) {
+                        F_m *= 0.85f;
+                    }
+                }
             }
             sum_free_energy += F_m;
 
@@ -1061,6 +1230,9 @@ GenResult SchedulerDiffusion::run(
         std::vector<TokenDiff> step_diffs;
         int pass_flips = 0;
         int earliest_dirty_pos = INT32_MAX;
+        int verified_drafts_pass = 0;
+        int accepted_drafts_pass = 0;
+        int synced_block0_ok = 0;
 
         for (int j = 0; j < k; ++j) {
             const int m = sel_blocks[j];
@@ -1121,10 +1293,22 @@ GenResult SchedulerDiffusion::run(
                 const bool tok_changed = (old_tok != red.tok[0]);
                 const bool flipped = (dst.visits == 0) || tok_changed;
 
+                // Track draft verification outcome for DiffuSpec ADL & telemetry
+                if (slot_drafted[target_p]) {
+                    slot_drafted[target_p] = 0;
+                    verified_drafts_pass++;
+                    if (!tok_changed) {
+                        accepted_drafts_pass++;
+                    }
+                }
+
                 // Causally consistent prediction: target_p now holds the exact neural prediction
                 // from an agreed prefix! (Still 100% overwritable — NO locking!)
                 if (base_consistent && !upstream_flipped_in_blk) {
                     slot_agreed[target_p] = 1;
+                    if (j == 0 && p0 == feature_synced_upto && r == synced_block0_ok) {
+                        synced_block0_ok++;
+                    }
                 } else {
                     slot_agreed[target_p] = 0;
                 }
@@ -1198,6 +1382,50 @@ GenResult SchedulerDiffusion::run(
             }
         }
 
+        // Sync live target hidden states into MTP / DFlash / EAGLE3 KV cache when wavefront block 0
+        // advanced contiguously from feature_synced_upto (zero extra target forward pass!).
+        if ((use_mtp || spec_needs_features) && synced_block0_ok > 0 && block_starts[0] == feature_synced_upto) {
+            if (use_mtp) {
+                backend_.mtp_sync_prefix(tok1.data(), custom_pos.data(), synced_block0_ok, params.seq_id);
+            }
+            if (spec_needs_features) {
+                speculator_->on_target_eval(tok1.data(), custom_pos.data(), synced_block0_ok, params.seq_id);
+            }
+            feature_synced_upto += synced_block0_ok;
+        }
+
+        // DiffuSpec Adaptive Draft-Length (ADL) controller update from online draft verification feedback
+        if ((use_speculator || use_mtp) && verified_drafts_pass > 0) {
+            total_spec_accepted += accepted_drafts_pass;
+            const float pass_acc = static_cast<float>(accepted_drafts_pass) / static_cast<float>(verified_drafts_pass);
+            accept_ewma = 0.70f * accept_ewma + 0.30f * pass_acc;
+            if (use_speculator) {
+                speculator_->on_feedback(verified_drafts_pass, accepted_drafts_pass, params.seq_id);
+            }
+            if (adl_enabled) {
+                if (spec_block_parallel) {
+                    // Parallel block-diffusion drafters (DFlash/DFlash2) cost 1 pass regardless of width;
+                    // keep width high unless acceptance severely drops.
+                    if (accept_ewma >= 0.50f) {
+                        cur_draft_span = std::min(draft_span_max, cur_draft_span + 2);
+                    } else if (accept_ewma < 0.25f) {
+                        cur_draft_span = std::max(draft_span_min, cur_draft_span - 2);
+                    }
+                } else {
+                    if (accept_ewma >= 0.70f) {
+                        cur_draft_span = std::min(draft_span_max, cur_draft_span + 2);
+                    } else if (accept_ewma >= 0.55f) {
+                        cur_draft_span = std::min(draft_span_max, cur_draft_span + 1);
+                    } else if (accept_ewma < 0.15f) {
+                        cur_draft_span = draft_span_min;
+                        adl_cooldown = 2;
+                    } else if (accept_ewma < 0.35f) {
+                        cur_draft_span = std::max(draft_span_min, cur_draft_span - 1);
+                    }
+                }
+            }
+        }
+
         // Feed newly agreed prefix into ContextTrie(12) + NgramPool (and opt-in speculator)
         int agreed_toks = 0;
         {
@@ -1219,8 +1447,19 @@ GenResult SchedulerDiffusion::run(
             }
         }
         if (earliest_dirty_pos < INT32_MAX) {
+            if (earliest_dirty_pos < feature_synced_upto) {
+                feature_synced_upto = earliest_dirty_pos;
+            }
             // Re-seed any unvisited downstream slots using the newly updated prefix!
             seed_virgin_range(earliest_dirty_pos + 1, M_active * b);
+            // Rate-limited frontier re-seeding after prefix flip when virgin downstream slots are exposed
+            if ((use_speculator || use_mtp) &&
+                (iter - last_reseed_iter) >= 2 &&
+                earliest_dirty_pos + 1 < M_active * b &&
+                canvas[earliest_dirty_pos + 1].visits == 0) {
+                seed_speculative_frontier(earliest_dirty_pos + 1);
+                last_reseed_iter = iter;
+            }
         }
 
         // Lazy DeltaLog checkpoint invalidation downstream of earliest flipped position
@@ -1372,6 +1611,14 @@ GenResult SchedulerDiffusion::run(
     result.total_time_ms = total_ms;
     result.tok_per_s = total_ms > 0.0 ? (static_cast<double>(result.tokens.size()) * 1000.0 / total_ms) : 0.0;
     result.stop_reason = stop_reason;
+    result.spec_drafted_tokens  = total_spec_drafted;
+    result.spec_accepted_tokens = total_spec_accepted;
+    result.spec_accept_rate     = total_spec_drafted > 0
+        ? static_cast<double>(total_spec_accepted) / static_cast<double>(total_spec_drafted)
+        : 0.0;
+    result.spec_avg_draft_len   = total_spec_calls > 0
+        ? static_cast<double>(total_spec_drafted) / static_cast<double>(total_spec_calls)
+        : 0.0;
 
     if (callback) {
         StepEvent ev;

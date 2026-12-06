@@ -124,3 +124,18 @@ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
 // returns the number of extracted layers from target model
 LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_model * model);
+
+// DFlash2 optional grouped dynamic conv & low-rank bilinear candidate path selector helpers
+LLAMA_API bool     llama_model_dflash2_has_conv       (const struct llama_model * model);
+LLAMA_API uint32_t llama_model_dflash2_selector_rank  (const struct llama_model * model);
+LLAMA_API uint32_t llama_model_dflash2_selector_top_k (const struct llama_model * model);
+// Computes bilinear pairwise transition scores <A(pred[i]) * h_ctx, B(succ[j])>
+// into out_scores[i * n_succ + j] (row-major). Returns true if DFlash2 selector tensors are present.
+LLAMA_API bool     llama_model_dflash2_score_transitions(
+        const struct llama_model * model,
+        const float   * h_ctx,
+        const int32_t * pred_toks,
+        int32_t         n_pred,
+        const int32_t * succ_toks,
+        int32_t         n_succ,
+        float         * out_scores);

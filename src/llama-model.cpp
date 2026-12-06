@@ -2769,3 +2769,91 @@ const int32_t * llama_model_target_layer_ids(const struct llama_model * model) {
 uint32_t llama_model_target_layer_ids_n(const struct llama_model * model) {
     return (uint32_t) model->target_layer_ids.size();
 }
+
+bool llama_model_dflash2_has_conv(const struct llama_model * model) {
+    if (!model || model->layers.empty()) return false;
+    return model->layers[0].dflash_conv_pre_attn_base != nullptr ||
+           model->layers[0].dflash_conv_post_attn_base != nullptr ||
+           model->layers[0].dflash_conv_pre_ffn_base != nullptr ||
+           model->layers[0].dflash_conv_post_ffn_base != nullptr;
+}
+
+uint32_t llama_model_dflash2_selector_rank(const struct llama_model * model) {
+    if (!model || !model->dflash_sel_pred || !model->dflash_sel_succ) return 0;
+    return (uint32_t) model->dflash_sel_pred->ne[0];
+}
+
+uint32_t llama_model_dflash2_selector_top_k(const struct llama_model * model) {
+    if (!model || !model->dflash_sel_pred || !model->dflash_sel_succ) return 0;
+    return model->hparams.dflash_selector_top_k > 0 ? model->hparams.dflash_selector_top_k : 16u;
+}
+
+bool llama_model_dflash2_score_transitions(
+        const struct llama_model * model,
+        const float   * h_ctx,
+        const int32_t * pred_toks,
+        int32_t         n_pred,
+        const int32_t * succ_toks,
+        int32_t         n_succ,
+        float         * out_scores) {
+    if (!model || !model->dflash_sel_pred || !model->dflash_sel_succ ||
+        !pred_toks || !succ_toks || !out_scores || n_pred <= 0 || n_succ <= 0) {
+        return false;
+    }
+
+    const ggml_tensor * cb_a = model->dflash_sel_pred; // [rank, n_vocab]
+    const ggml_tensor * cb_b = model->dflash_sel_succ; // [rank, n_vocab]
+    const int64_t rank    = cb_a->ne[0];
+    const int64_t n_vocab = std::min(cb_a->ne[1], cb_b->ne[1]);
+    if (rank <= 0 || cb_b->ne[0] != rank) return false;
+
+    auto read_row_f32 = [&](const ggml_tensor * t, int32_t tok_id, float * dst) -> bool {
+        if (tok_id < 0 || tok_id >= n_vocab) {
+            std::fill(dst, dst + rank, 0.0f);
+            return false;
+        }
+        const size_t row_bytes = t->nb[1];
+        const size_t offset    = static_cast<size_t>(tok_id) * row_bytes;
+        if (t->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_get(t, dst, offset, static_cast<size_t>(rank) * sizeof(float));
+            return true;
+        }
+        const auto * traits = ggml_get_type_traits(t->type);
+        if (!traits || !traits->to_float) {
+            std::fill(dst, dst + rank, 0.0f);
+            return false;
+        }
+        std::vector<uint8_t> raw(row_bytes);
+        ggml_backend_tensor_get(t, raw.data(), offset, row_bytes);
+        traits->to_float(raw.data(), dst, rank);
+        return true;
+    };
+
+    std::vector<float> rows_a(static_cast<size_t>(n_pred) * static_cast<size_t>(rank));
+    std::vector<float> rows_b(static_cast<size_t>(n_succ) * static_cast<size_t>(rank));
+    for (int32_t i = 0; i < n_pred; ++i) {
+        read_row_f32(cb_a, pred_toks[i], rows_a.data() + static_cast<size_t>(i) * static_cast<size_t>(rank));
+    }
+    for (int32_t j = 0; j < n_succ; ++j) {
+        read_row_f32(cb_b, succ_toks[j], rows_b.data() + static_cast<size_t>(j) * static_cast<size_t>(rank));
+    }
+
+    for (int32_t i = 0; i < n_pred; ++i) {
+        const float * a = rows_a.data() + static_cast<size_t>(i) * static_cast<size_t>(rank);
+        for (int32_t j = 0; j < n_succ; ++j) {
+            const float * b = rows_b.data() + static_cast<size_t>(j) * static_cast<size_t>(rank);
+            float acc = 0.0f;
+            if (h_ctx) {
+                for (int64_t r = 0; r < rank; ++r) {
+                    acc += a[r] * h_ctx[r] * b[r];
+                }
+            } else {
+                for (int64_t r = 0; r < rank; ++r) {
+                    acc += a[r] * b[r];
+                }
+            }
+            out_scores[static_cast<size_t>(i) * static_cast<size_t>(n_succ) + static_cast<size_t>(j)] = acc;
+        }
+    }
+    return true;
+}

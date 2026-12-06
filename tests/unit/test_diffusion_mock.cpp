@@ -3,6 +3,7 @@
 #include "diffusion/sampler.h"
 #include "diffusion/tokenizer.h"
 #include "scheduler_diffusion.h"
+#include "spec/diffusion_speculator.h"
 #include <algorithm>
 #ifdef NDEBUG
 #undef NDEBUG
@@ -320,6 +321,137 @@ int main() {
         std::cout << "[Test 5: Sliding-Anchor DeltaLog] Generated " << r_hyb.tokens.size()
                   << " tokens with dl_max=64, anchor_advances=" << hybrid_backend.advance_calls
                   << " final_anchor=" << hybrid_backend.tracked_anchor << " Passed!\n";
+    }
+
+    // Test 6: DFlash2 / DiffuSpec Causal-Consistency Path Search (CPS) over Top-4 Lattice
+    {
+        std::vector<DraftSlotCandidate> lat(2);
+        // Slot 0: tok 10 (p=0.52) vs tok 11 (p=0.45)
+        lat[0].tok[0] = 10; lat[0].prob[0] = 0.52f;
+        lat[0].tok[1] = 11; lat[0].prob[1] = 0.45f;
+        // Slot 1: stutter tok 10 (p=0.40) vs coherent continuation tok 20 (p=0.39)
+        lat[1].tok[0] = 10; lat[1].prob[0] = 0.40f;
+        lat[1].tok[1] = 20; lat[1].prob[1] = 0.39f;
+
+        auto strong_pair = [](int pos, int32_t a, int32_t b) -> float {
+            if (pos == 1 && a == 10 && b == 20) return 0.50f; // Strong coherent transition 10 -> 20
+            return 0.0f;
+        };
+        DiffusionSpeculator::select_coherent_candidate_path(1, lat, strong_pair);
+        assert(lat[0].tok[0] == 10);
+        assert(lat[1].tok[0] == 20); // CPS resolved stutter 10->10 into coherent 10->20!
+        assert(lat[1].tok[1] == 10); // Runner-up preserved for Soft-Thinking Top-4 superposition!
+        std::cout << "[Test 6: DFlash2/DiffuSpec CPS] Passed!\n";
+    }
+
+    // Test 7: Opt-In Parallel Block-Diffusion Lattice, ADL Feedback, DMTP First-Token Anchor & Default-Off Telemetry
+    {
+        // 7a. Baseline run with spec/MTP OFF produces zero spec telemetry
+        MockSampler s_off;
+        SchedulerDiffusion sched_off(backend, tokenizer, s_off, 4);
+        GenParams p_off;
+        p_off.n_predict = 10;
+        p_off.block_size = 4;
+        p_off.sparse_blocks = 1;
+        GenResult r_off = sched_off.run({1}, p_off);
+        assert(r_off.spec_drafted_tokens == 0);
+        assert(r_off.spec_accepted_tokens == 0);
+
+        // 7b. Mock parallel DFlash-style speculator returning Top-4 lattices + verifying feedback
+        struct MockDFlashSpec : public IDiffusionSpeculator {
+            int feedback_calls = 0;
+            int total_fb_accepted = 0;
+            bool force_wrong_first = false;
+            void observe(const std::vector<int32_t>&) override {}
+            bool is_block_parallel() const override { return true; }
+            int propose(const std::vector<int32_t>&, int, std::vector<int32_t>&, std::vector<float>&) override { return 0; }
+            int propose_lattice(const std::vector<int32_t>& prefix, int n_max,
+                                std::vector<DraftSlotCandidate>& out, int32_t) override {
+                out.clear();
+                if (prefix.empty()) return 0;
+                int32_t cur = prefix.back();
+                for (int i = 0; i < n_max; ++i) {
+                    int32_t nxt = (cur == 1) ? 10 : (cur == 90 ? 999 : (cur + 10));
+                    DraftSlotCandidate c;
+                    c.tok[0]  = (force_wrong_first && i == 0) ? 777 : nxt;
+                    c.tok[1]  = (force_wrong_first && i == 0) ? nxt : 5;
+                    c.prob[0] = 0.85f;
+                    c.prob[1] = 0.10f;
+                    c.entropy = 0.12f;
+                    c.margin  = 0.75f;
+                    out.push_back(c);
+                    cur = nxt;
+                    if (nxt == 999) break;
+                }
+                return static_cast<int>(out.size());
+            }
+            void on_feedback(int /*drafted*/, int accepted, int32_t) override {
+                feedback_calls++;
+                total_fb_accepted += accepted;
+            }
+        };
+
+        MockDFlashSpec dflash_spec;
+        MockSampler s_df;
+        SchedulerDiffusion sched_df(backend, tokenizer, s_df, 4, nullptr, &dflash_spec);
+        GenParams p_df = p_off;
+        p_df.speculative.draft_model_path = "mock_dflash2.gguf";
+        p_df.speculative.spec_type = "draft-dflash";
+        p_df.speculative.draft_max = 8;
+        GenResult r_df = sched_df.run({1}, p_df);
+        assert(r_df.tokens == r_off.tokens);
+        assert(r_df.spec_drafted_tokens > 0);
+        assert(r_df.spec_accepted_tokens > 0);
+        assert(dflash_spec.feedback_calls > 0);
+        assert(dflash_spec.total_fb_accepted > 0);
+
+        // 7c. DMTP Hybrid: MTP backend anchors slot 0 even when external draft proposes wrong token 777
+        class MockMtpBackend : public MockBackend {
+        public:
+            int sync_calls = 0;
+            int mtp_lattice_calls = 0;
+            bool has_mtp() const override { return true; }
+            int nextn_layers() const override { return 1; }
+            bool mtp_sync_prefix(const int32_t*, const int32_t*, int n_tokens, int32_t) override {
+                if (n_tokens > 0) sync_calls++;
+                return true;
+            }
+            bool predict_nextn_lattice(int32_t last_tok, int32_t, int k_steps, float, float,
+                                       std::vector<DraftSlotCandidate>& out, int32_t) override {
+                mtp_lattice_calls++;
+                out.clear();
+                int32_t cur = last_tok;
+                for (int i = 0; i < k_steps; ++i) {
+                    int32_t nxt = (cur == 1) ? 10 : (cur == 90 ? 999 : (cur + 10));
+                    DraftSlotCandidate c;
+                    c.tok[0] = nxt; c.prob[0] = 0.92f;
+                    c.tok[1] = 5;   c.prob[1] = 0.04f;
+                    c.entropy = 0.08f;
+                    c.margin = 0.88f; // High Prophet margin triggers DMTP slot-0 anchor!
+                    out.push_back(c);
+                    cur = nxt;
+                    if (nxt == 999) break;
+                }
+                return !out.empty();
+            }
+        };
+
+        MockMtpBackend mtp_backend;
+        MockDFlashSpec wrong0_spec;
+        wrong0_spec.force_wrong_first = true;
+        MockSampler s_dmtp;
+        SchedulerDiffusion sched_dmtp(mtp_backend, tokenizer, s_dmtp, 4, nullptr, &wrong0_spec);
+        GenParams p_dmtp = p_df;
+        p_dmtp.enable_mtp = true;
+        p_dmtp.nextn = 1;
+        GenResult r_dmtp = sched_dmtp.run({1}, p_dmtp);
+        assert(mtp_backend.sync_calls > 0);
+        assert(mtp_backend.mtp_lattice_calls > 0);
+        assert(r_dmtp.tokens == r_off.tokens);
+        assert(r_dmtp.spec_accepted_tokens > 0);
+        std::cout << "[Test 7: DFlash Lattice + ADL + DMTP Anchor] drafted=" << r_df.spec_drafted_tokens
+                  << " accepted=" << r_df.spec_accepted_tokens
+                  << " mtp_sync=" << mtp_backend.sync_calls << " Passed!\n";
     }
 
     std::cout << "[test_diffusion_mock] ALL TESTS PASSED!\n";
