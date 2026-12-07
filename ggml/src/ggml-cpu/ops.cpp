@@ -7,6 +7,7 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+#include "deltalog-cpu.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -9540,6 +9541,9 @@ static void ggml_compute_forward_ssm_conv_f32(
             }
         }
     }
+    if (ith == 0 && ggml_cpu_deltalog_is_active()) {
+        ggml_cpu_deltalog_on_ssm_conv(src0, src1);
+    }
 }
 
 void ggml_compute_forward_ssm_conv(
@@ -10739,6 +10743,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
     const float scale = 1.0f / sqrtf((float) S_v);
 
+    int32_t dl_layer = -1, dl_nb = 0, dl_bl = 0;
+    if (ggml_cpu_deltalog_is_active()) {
+        dl_layer = ggml_cpu_deltalog_find_gdn_layer(src_state->data, &dl_nb, &dl_bl);
+        if (dl_layer >= 0 && (dl_nb != (int32_t) n_seqs || dl_bl != (int32_t) n_tokens)) {
+            dl_layer = -1;
+        }
+    }
+
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t iv1 = ir % H; // head_index
         const int64_t iv3 = ir / H; // sequence
@@ -10774,17 +10786,24 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             // state is stored transposed: s_out[j*S_v + i] = S[i][j]
             // so row j of s_out = column j of S (contiguous access)
 
+            float g_exp_scalar = 0.0f;
+            float g_exp_buf[256];
             if (kda) {
                 // precompute exp(g) into delta scratch (reused below)
                 for (int64_t i = 0; i < S_v; ++i) {
-                    delta[i] = expf(g_d[i]);
+                    const float ge = expf(g_d[i]);
+                    delta[i] = ge;
+                    if (dl_layer >= 0 && i < 256) {
+                        g_exp_buf[i] = ge;
+                    }
                 }
                 // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
                 for (int64_t j = 0; j < S_v; ++j) {
                     ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
                 }
             } else {
-                ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
+                g_exp_scalar = expf(g_d[0]);
+                ggml_vec_scale_f32(S_v * S_v, s_out, g_exp_scalar);
             }
 
             // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
@@ -10792,6 +10811,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 float sum = 0.0f;
                 ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
                 delta[j] = (v_d[j] - sum) * beta_val;
+            }
+            if (dl_layer >= 0) {
+                ggml_cpu_deltalog_record_gdn_token(
+                    dl_layer, (int32_t) iv3, (int32_t) t, (int32_t) iv1, (int32_t) ik1,
+                    k_d, delta, kda ? g_exp_buf : &g_exp_scalar, kda);
             }
 
             // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
@@ -10816,6 +10840,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                     memcpy(curr_state_o, s_out, S_v * S_v * sizeof(float));
                 }
             }
+        }
+        if (dl_layer >= 0) {
+            ggml_cpu_deltalog_record_gdn_block_end(dl_layer, (int32_t) iv3, (int32_t) iv1, s_out);
         }
     }
 }

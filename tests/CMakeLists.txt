@@ -100,3 +100,10 @@ add_executable(test_qwen4exp_ops
 target_include_directories(test_qwen4exp_ops PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
 target_link_libraries(test_qwen4exp_ops PRIVATE ggml ggml-base)
 add_test(NAME test_qwen4exp_ops COMMAND test_qwen4exp_ops)
+
+add_executable(test_deltalog_tiered
+    unit/test_deltalog_tiered.cpp
+)
+target_include_directories(test_deltalog_tiered PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
+target_link_libraries(test_deltalog_tiered PRIVATE ggml ggml-base)
+add_test(NAME test_deltalog_tiered COMMAND test_deltalog_tiered)

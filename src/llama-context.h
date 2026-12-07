@@ -413,6 +413,8 @@ private:
     uint64_t active_bucket_key = 0;
     ggml_gallocr_t shared_galloc = nullptr;
     bool skip_host_logits_copy = false;
+    bool deltalog_has_gpu = false;
+    bool deltalog_has_cpu = false;
     std::vector<void *> deltalog_streams_by_dev;
 
     // host buffer for the model output (logits and embeddings)

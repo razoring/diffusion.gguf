@@ -5,6 +5,7 @@
 #include "traits.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
+#include "deltalog-cpu.h"
 
 #include <cctype>
 #include <string>
@@ -673,6 +674,30 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_set_threadpool") == 0) {
         return (void *)ggml_backend_cpu_set_threadpool;
+    }
+    if (strcmp(name, "ggml_cpu_deltalog_configure") == 0) {
+        return (void *)ggml_cpu_deltalog_configure;
+    }
+    if (strcmp(name, "ggml_cpu_deltalog_clear") == 0) {
+        return (void *)ggml_cpu_deltalog_clear;
+    }
+    if (strcmp(name, "ggml_cpu_deltalog_capture_prompt") == 0) {
+        return (void *)ggml_cpu_deltalog_capture_prompt;
+    }
+    if (strcmp(name, "ggml_cpu_deltalog_prepare_blocks") == 0) {
+        return (void *)ggml_cpu_deltalog_prepare_blocks;
+    }
+    if (strcmp(name, "ggml_cpu_deltalog_set_active") == 0) {
+        return (void *)ggml_cpu_deltalog_set_active;
+    }
+    if (strcmp(name, "ggml_cpu_deltalog_invalidate_from") == 0) {
+        return (void *)ggml_cpu_deltalog_invalidate_from;
+    }
+    if (strcmp(name, "ggml_cpu_deltalog_max_tokens") == 0) {
+        return (void *)ggml_cpu_deltalog_max_tokens;
+    }
+    if (strcmp(name, "ggml_cpu_deltalog_advance_anchor") == 0) {
+        return (void *)ggml_cpu_deltalog_advance_anchor;
     }
 
     return NULL;

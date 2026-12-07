@@ -14,6 +14,7 @@
 #include "ops.h"
 #include "ggml.h"
 #include "common.h"
+#include "deltalog-cpu.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -1836,6 +1837,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_MUL_MAT:
             {
                 ggml_compute_forward_mul_mat(params, tensor);
+                if (params->ith == 0 &&
+                    tensor->src[0]->ne[1] == 1 && tensor->src[0]->ne[0] <= 16 &&
+                    tensor->src[1]->type == GGML_TYPE_F32 &&
+                    tensor->src[1]->ne[0] == tensor->src[0]->ne[0] &&
+                    tensor->src[1]->ne[2] > 0 &&
+                    ggml_cpu_deltalog_is_active()) {
+                    ggml_cpu_deltalog_on_ple_mul_mat(tensor->src[0]->data, tensor->src[1]);
+                }
             } break;
         case GGML_OP_MUL_MAT_ID:
             {

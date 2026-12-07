@@ -1286,12 +1286,21 @@ int main(int argc, char **argv) {
     params.sampling.infill = true;
 
     diffusion::GenResult result;
-    {
+    try {
       std::lock_guard<std::mutex> lock(engine_mutex);
       result = engine->generate(prompt, params);
       engine->backend().kv_clear(slot->id);
+    } catch (const std::exception &e) {
+      {
+        std::lock_guard<std::mutex> lock(engine_mutex);
+        engine->backend().kv_clear(slot->id);
+      }
+      slot_manager.release_slot(slot);
+      res.status = 500;
+      res.set_content(json{{"error", {{"message", e.what()}}}}.dump(),
+                      "application/json");
+      return;
     }
-    engine->backend().kv_clear(slot->id);
     slot_manager.release_slot(slot);
 
     metrics.total_requests++;
@@ -1354,11 +1363,21 @@ int main(int argc, char **argv) {
     diffusion::GenResult result;
     std::vector<int32_t> prompt_tokens;
     if (!stream) {
-      {
+      try {
         std::lock_guard<std::mutex> lock(engine_mutex);
         prompt_tokens = engine->tokenizer().tokenize(prompt, true, true);
         result = engine->generate(prompt, params);
         engine->backend().kv_clear(slot->id);
+      } catch (const std::exception &e) {
+        {
+          std::lock_guard<std::mutex> lock(engine_mutex);
+          engine->backend().kv_clear(slot->id);
+        }
+        slot_manager.release_slot(slot);
+        res.status = 500;
+        res.set_content(json{{"error", {{"message", e.what()}}}}.dump(),
+                        "application/json");
+        return;
       }
       slot_manager.release_slot(slot);
 
@@ -1459,10 +1478,23 @@ int main(int argc, char **argv) {
             };
 
             diffusion::GenResult result;
-            {
+            try {
               std::lock_guard<std::mutex> lock(engine_mutex);
               result = engine->generate(prompt, params, callback);
               engine->backend().kv_clear(slot->id);
+            } catch (const std::exception &e) {
+              std::cerr << "[Stream Error] Generation error: " << e.what() << "\n";
+              {
+                std::lock_guard<std::mutex> lock(engine_mutex);
+                engine->backend().kv_clear(slot->id);
+              }
+              slot_manager.release_slot(slot);
+              std::string err_sse =
+                  "data: " + json{{"error", {{"message", e.what()}}}}.dump() +
+                  "\n\ndata: [DONE]\n\n";
+              sink.write(err_sse.data(), err_sse.size());
+              sink.done();
+              return false;
             }
             slot_manager.release_slot(slot);
 
@@ -1681,7 +1713,7 @@ int main(int argc, char **argv) {
     diffusion::GenResult result;
     std::vector<int32_t> prompt_tokens;
     if (!stream) {
-      {
+      try {
         std::lock_guard<std::mutex> lock(engine_mutex);
         prompt_tokens = engine->tokenizer().tokenize(prompt, true, true);
         if (!request_media.empty()) {
@@ -1690,6 +1722,16 @@ int main(int argc, char **argv) {
           result = engine->generate(prompt, params);
         }
         engine->backend().kv_clear(slot->id);
+      } catch (const std::exception &e) {
+        {
+          std::lock_guard<std::mutex> lock(engine_mutex);
+          engine->backend().kv_clear(slot->id);
+        }
+        slot_manager.release_slot(slot);
+        res.status = 500;
+        res.set_content(json{{"error", {{"message", e.what()}}}}.dump(),
+                        "application/json");
+        return;
       }
       slot_manager.release_slot(slot);
 

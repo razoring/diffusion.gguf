@@ -736,8 +736,9 @@ void auto_tune_system_with_profile(
         : 0ULL;
 
     const int ctx = std::max(128, backend.n_ctx);
+    // Indexer KV is layer-split (K-only packed 2*indexer_head_size = 256 dims per attn layer), NOT replicated per GPU.
     const size_t idx_kv_elems_per_tok = (meta.model_arch == "qwen4exp" && meta.indexer_head_size > 0)
-        ? static_cast<size_t>(num_attn_layers) * 2ULL * meta.indexer_head_size * static_cast<size_t>(seq_count) * static_cast<size_t>(std::max(1, gpu_count))
+        ? static_cast<size_t>(num_attn_layers) * 2ULL * meta.indexer_head_size * static_cast<size_t>(seq_count)
         : 0ULL;
     const size_t kv_total_elems_per_tok = kv_elems_per_token + idx_kv_elems_per_tok;
     const size_t kv_bytes_f16  = backend.no_kv_offload ? 0ULL : static_cast<size_t>(ctx * kv_total_elems_per_tok * 2.0);
@@ -802,9 +803,10 @@ void auto_tune_system_with_profile(
         backend.n_batch = std::clamp(backend.n_ubatch * 4, 256, std::min(2048, ctx));
     }
 
+    const size_t base_graph_overhead = (meta.model_arch == "qwen4exp") ? (128ULL << 20) : (192ULL << 20);
     const size_t compute_graph_bytes =
         static_cast<size_t>(std::max(64, backend.n_ubatch)) * (static_cast<size_t>(meta.embd) * hc_mult) * sizeof(float) * 16ULL +
-        (192ULL << 20);
+        base_graph_overhead;
     const size_t scratch_bytes = recurrent_state_bytes + logits_buf_bytes + mtp_buf_bytes + compute_graph_bytes;
 
     // 6. GPU Layer Allocation & Overflow Protection
@@ -1009,9 +1011,9 @@ void auto_tune_system_with_profile(
     }
 
     if (!flags.tensor_split && gpu_count >= 2 && backend.split_mode == 1) {
-        // Generalized N-GPU Layer Split proportional to usable VRAM after reserving exact output footprint on last GPU
-        const size_t lm_head_bytes = static_cast<size_t>(meta.n_vocab) * meta.embd / 2ULL; // Q4/Q8 average estimate
-        const size_t output_reserve = std::max<size_t>(256ULL << 20, lm_head_bytes + logits_buf_bytes + recurrent_state_bytes);
+        // Only reserve uncounted last-GPU transient overhead (output logits buffer + compute scratch);
+        // lm_head is already counted as the final layer in llama_model layer split and RS cache is split across all GPUs.
+        const size_t output_reserve = std::max<size_t>(128ULL << 20, logits_buf_bytes + (64ULL << 20));
 
         std::vector<double> eff_vram(gpu_count, 1.0);
         double sum_eff = 0.0;

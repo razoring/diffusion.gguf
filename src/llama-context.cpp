@@ -484,10 +484,19 @@ llama_context::llama_context(
 
 llama_context::~llama_context() {
     deltalog_end_blocks();
-    if (ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA")) {
-        using clear_fn_t = void (*)();
-        auto fn = (clear_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_clear");
-        if (fn) fn();
+    if (deltalog_has_gpu) {
+        if (ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA")) {
+            using clear_fn_t = void (*)();
+            auto fn = (clear_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_clear");
+            if (fn) fn();
+        }
+    }
+    if (deltalog_has_cpu) {
+        if (ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU")) {
+            using clear_fn_t = void (*)();
+            auto fn = (clear_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_deltalog_clear");
+            if (fn) fn();
+        }
     }
     if (active_bucket_key != 0) {
         auto it = gf_res_buckets.find(0);
@@ -3879,6 +3888,20 @@ static ggml_backend_reg_t find_cuda_reg() {
     return nullptr;
 }
 
+static ggml_backend_reg_t find_cpu_reg() {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CPU");
+    if (reg && ggml_backend_reg_get_proc_address(reg, "ggml_cpu_deltalog_configure")) {
+        return reg;
+    }
+    return nullptr;
+}
+
+static bool is_cpu_backend_ptr(ggml_backend_t be) {
+    if (!be) return false;
+    ggml_backend_dev_t dev = ggml_backend_get_device(be);
+    return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 static llama_memory_recurrent * get_mem_recr_from_memory(llama_memory_i * mem) {
     if (!mem) return nullptr;
     if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) {
@@ -3942,12 +3965,20 @@ static int32_t parse_cuda_dev_id_from_buffer(ggml_backend_buffer_t buf) {
 bool llama_context::deltalog_configure(int32_t max_canvas_len, int32_t n_checkpoints) {
     auto * mem_recr = get_mem_recr_from_memory(memory.get());
     if (!mem_recr) return false;
-    ggml_backend_reg_t reg = find_cuda_reg();
-    if (!reg) return false;
 
-    using cfg_fn_t = bool (*)(const dl_layer_desc_abi *, int32_t, int32_t, int32_t);
-    auto fn = (cfg_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_configure");
-    if (!fn) return false;
+    deltalog_has_gpu = false;
+    deltalog_has_cpu = false;
+    mem_recr->deltalog_enabled = false;
+    if (ggml_backend_reg_t reg_cuda = find_cuda_reg()) {
+        if (auto clear_fn = (void (*)()) ggml_backend_reg_get_proc_address(reg_cuda, "ggml_cuda_deltalog_clear")) {
+            clear_fn();
+        }
+    }
+    if (ggml_backend_reg_t reg_cpu = find_cpu_reg()) {
+        if (auto clear_fn = (void (*)()) ggml_backend_reg_get_proc_address(reg_cpu, "ggml_cpu_deltalog_clear")) {
+            clear_fn();
+        }
+    }
 
     deltalog_streams_by_dev.assign(16, nullptr);
     ggml_backend_t meta_be = nullptr;
@@ -3968,8 +3999,10 @@ bool llama_context::deltalog_configure(int32_t max_canvas_len, int32_t n_checkpo
     const int32_t S_v = (int32_t) hp.ssm_d_state;
     if (S_v <= 0 || (S_v % 32) != 0) return false;
 
-    std::vector<dl_layer_desc_abi> descs;
-    descs.reserve(n_layer * 2);
+    std::vector<dl_layer_desc_abi> gpu_descs;
+    std::vector<dl_layer_desc_abi> cpu_descs;
+    gpu_descs.reserve(n_layer * 2);
+    cpu_descs.reserve(n_layer * 2);
 
     for (int32_t il = 0; il < n_layer; ++il) {
         ggml_tensor * s_t = mem_recr->s_l[il];
@@ -3992,29 +4025,44 @@ bool llama_context::deltalog_configure(int32_t max_canvas_len, int32_t n_checkpo
             }
             for (int32_t j = 0; j < ns; ++j) {
                 const int32_t dev_id = parse_cuda_dev_id_from_backend(s_sh[j].backend);
-                if (dev_id < 0 || !s_sh[j].data || !r_sh[j].data || !w_sh[j].data) return false;
-                if (dev_id < (int32_t) deltalog_streams_by_dev.size()) {
+                if (!s_sh[j].data || !r_sh[j].data || !w_sh[j].data) return false;
+                if (dev_id >= 0 && dev_id < (int32_t) deltalog_streams_by_dev.size()) {
                     deltalog_streams_by_dev[dev_id] = get_cuda_stream_from_backend(s_sh[j].backend);
                 }
                 const int32_t H_v_loc = (int32_t) (s_sh[j].ne0 / (S_v * S_v));
                 const int32_t conv_dim_loc = (int32_t) w_sh[j].ne0;
                 const int32_t H_k_loc = (conv_dim_loc - H_v_loc * S_v) / (2 * S_v);
                 if (H_v_loc <= 0 || H_k_loc <= 0 || conv_dim_loc <= 0) return false;
-                descs.push_back(dl_layer_desc_abi{
+                const dl_layer_desc_abi desc{
                     dev_id, s_sh[j].data, r_sh[j].data, w_sh[j].data,
                     S_v, H_v_loc, H_k_loc, d_conv_m1, conv_dim_loc, 0, 0
-                });
+                };
+                if (dev_id >= 0) {
+                    gpu_descs.push_back(desc);
+                } else if (is_cpu_backend_ptr(s_sh[j].backend)) {
+                    cpu_descs.push_back(desc);
+                } else {
+                    return false;
+                }
             }
         } else {
             const int32_t dev_id = parse_cuda_dev_id_from_buffer(s_t->buffer);
-            if (dev_id < 0 || !s_t->data || !r_t->data || !w_t->data) return false;
+            if (!s_t->data || !r_t->data || !w_t->data) return false;
             const int32_t H_v_loc = (int32_t) hp.ssm_dt_rank;
             const int32_t H_k_loc = (int32_t) hp.ssm_n_group;
             const int32_t conv_dim_loc = (int32_t) w_t->ne[1];
-            descs.push_back(dl_layer_desc_abi{
+            const dl_layer_desc_abi desc{
                 dev_id, s_t->data, r_t->data, w_t->data,
                 S_v, H_v_loc, H_k_loc, d_conv_m1, conv_dim_loc, 0, 0
-            });
+            };
+            if (dev_id >= 0) {
+                gpu_descs.push_back(desc);
+            } else if (s_t->buffer && ggml_backend_buffer_is_host(s_t->buffer) &&
+                       w_t->buffer && ggml_backend_buffer_is_host(w_t->buffer)) {
+                cpu_descs.push_back(desc);
+            } else {
+                return false;
+            }
         }
     }
 
@@ -4039,39 +4087,90 @@ bool llama_context::deltalog_configure(int32_t max_canvas_len, int32_t n_checkpo
                 for (int32_t j = 0; j < np; ++j) {
                     const int32_t dev_id = parse_cuda_dev_id_from_backend(p_sh[j].backend);
                     void * w_ptr = (nw == np) ? w_sh[j].data : ple_w_t->data;
-                    if (dev_id < 0 || !p_sh[j].data || !w_ptr) continue;
-                    descs.push_back(dl_layer_desc_abi{
+                    if (!p_sh[j].data || !w_ptr) continue;
+                    const dl_layer_desc_abi desc{
                         dev_id, nullptr, p_sh[j].data, w_ptr,
                         0, 0, 0, ple_hist, ple_dim, 0, ple_kern
-                    });
+                    };
+                    if (dev_id >= 0) {
+                        gpu_descs.push_back(desc);
+                    } else if (is_cpu_backend_ptr(p_sh[j].backend)) {
+                        cpu_descs.push_back(desc);
+                    }
                 }
             } else {
                 const int32_t dev_id = parse_cuda_dev_id_from_buffer(p_t->buffer);
-                if (dev_id >= 0 && p_t->data && ple_w_t->data) {
-                    descs.push_back(dl_layer_desc_abi{
-                        dev_id, nullptr, p_t->data, ple_w_t->data,
-                        0, 0, 0, ple_hist, ple_dim, 0, ple_kern
-                    });
+                if (!p_t->data || !ple_w_t->data) continue;
+                const dl_layer_desc_abi desc{
+                    dev_id, nullptr, p_t->data, ple_w_t->data,
+                    0, 0, 0, ple_hist, ple_dim, 0, ple_kern
+                };
+                if (dev_id >= 0) {
+                    gpu_descs.push_back(desc);
+                } else if (p_t->buffer && ggml_backend_buffer_is_host(p_t->buffer) &&
+                           ple_w_t->buffer && ggml_backend_buffer_is_host(ple_w_t->buffer)) {
+                    cpu_descs.push_back(desc);
                 }
             }
         }
     }
 
-    if (descs.empty()) return false;
-    const bool ok = fn(descs.data(), (int32_t) descs.size(), max_canvas_len, n_checkpoints);
-    mem_recr->deltalog_enabled = ok;
-    return ok;
+    if (gpu_descs.empty() && cpu_descs.empty()) return false;
+
+    if (!gpu_descs.empty()) {
+        ggml_backend_reg_t reg = find_cuda_reg();
+        using cfg_fn_t = bool (*)(const dl_layer_desc_abi *, int32_t, int32_t, int32_t);
+        auto fn = reg ? (cfg_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_configure") : nullptr;
+        if (!fn || !fn(gpu_descs.data(), (int32_t) gpu_descs.size(), max_canvas_len, n_checkpoints)) {
+            return false;
+        }
+        deltalog_has_gpu = true;
+    }
+
+    if (!cpu_descs.empty()) {
+        ggml_backend_reg_t reg = find_cpu_reg();
+        using cfg_fn_t = bool (*)(const dl_layer_desc_abi *, int32_t, int32_t, int32_t);
+        auto fn = reg ? (cfg_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_deltalog_configure") : nullptr;
+        if (!fn || !fn(cpu_descs.data(), (int32_t) cpu_descs.size(), max_canvas_len, n_checkpoints)) {
+            if (deltalog_has_gpu) {
+                if (ggml_backend_reg_t reg_cuda = find_cuda_reg()) {
+                    if (auto clear_fn = (void (*)()) ggml_backend_reg_get_proc_address(reg_cuda, "ggml_cuda_deltalog_clear")) {
+                        clear_fn();
+                    }
+                }
+                deltalog_has_gpu = false;
+            }
+            return false;
+        }
+        deltalog_has_cpu = true;
+    }
+
+    mem_recr->deltalog_enabled = (deltalog_has_gpu || deltalog_has_cpu);
+    return mem_recr->deltalog_enabled;
 }
 
 void llama_context::deltalog_capture_prompt() {
     auto * mem_recr = get_mem_recr_from_memory(memory.get());
     if (!mem_recr || !mem_recr->deltalog_enabled) return;
-    ggml_backend_reg_t reg = find_cuda_reg();
-    if (!reg) return;
-    using cap_fn_t = void (*)(void * const *, int32_t);
-    auto fn = (cap_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_capture_prompt");
-    if (!fn) return;
-    fn(deltalog_streams_by_dev.data(), (int32_t) deltalog_streams_by_dev.size());
+    if (deltalog_has_cpu) {
+        synchronize();
+    }
+    if (deltalog_has_gpu) {
+        if (ggml_backend_reg_t reg = find_cuda_reg()) {
+            using cap_fn_t = void (*)(void * const *, int32_t);
+            if (auto fn = (cap_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_capture_prompt")) {
+                fn(deltalog_streams_by_dev.data(), (int32_t) deltalog_streams_by_dev.size());
+            }
+        }
+    }
+    if (deltalog_has_cpu) {
+        if (ggml_backend_reg_t reg = find_cpu_reg()) {
+            using cap_fn_t = void (*)();
+            if (auto fn = (cap_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_deltalog_capture_prompt")) {
+                fn();
+            }
+        }
+    }
 }
 
 void llama_context::deltalog_prepare_blocks(const int32_t * block_starts, int32_t n_blocks, int32_t block_len) {
@@ -4080,54 +4179,109 @@ void llama_context::deltalog_prepare_blocks(const int32_t * block_starts, int32_
         cparams.deltalog_cur_blocks = 0;
         return;
     }
-    ggml_backend_reg_t reg = find_cuda_reg();
-    if (!reg) return;
-    using prep_fn_t = void (*)(const int32_t *, int32_t, int32_t, void * const *, int32_t);
-    auto fn = (prep_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_prepare_blocks");
-    if (!fn) return;
-    fn(block_starts, n_blocks, block_len, deltalog_streams_by_dev.data(), (int32_t) deltalog_streams_by_dev.size());
+    if (deltalog_has_gpu) {
+        if (ggml_backend_reg_t reg = find_cuda_reg()) {
+            using prep_fn_t = void (*)(const int32_t *, int32_t, int32_t, void * const *, int32_t);
+            if (auto fn = (prep_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_prepare_blocks")) {
+                fn(block_starts, n_blocks, block_len, deltalog_streams_by_dev.data(), (int32_t) deltalog_streams_by_dev.size());
+            }
+        }
+    }
+    if (deltalog_has_cpu) {
+        if (ggml_backend_reg_t reg = find_cpu_reg()) {
+            using prep_fn_t = void (*)(const int32_t *, int32_t, int32_t);
+            if (auto fn = (prep_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_deltalog_prepare_blocks")) {
+                fn(block_starts, n_blocks, block_len);
+            }
+        }
+    }
     cparams.deltalog_cur_blocks = (uint32_t) n_blocks;
 }
 
 void llama_context::deltalog_end_blocks() {
     cparams.deltalog_cur_blocks = 0;
-    ggml_backend_reg_t reg = find_cuda_reg();
-    if (!reg) return;
-    using act_fn_t = void (*)(bool);
-    auto fn = (act_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_set_active");
-    if (fn) fn(false);
+    if (deltalog_has_gpu) {
+        if (ggml_backend_reg_t reg = find_cuda_reg()) {
+            using act_fn_t = void (*)(bool);
+            if (auto fn = (act_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_set_active")) {
+                fn(false);
+            }
+        }
+    }
+    if (deltalog_has_cpu) {
+        if (ggml_backend_reg_t reg = find_cpu_reg()) {
+            using act_fn_t = void (*)(bool);
+            if (auto fn = (act_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_deltalog_set_active")) {
+                fn(false);
+            }
+        }
+    }
 }
 
 void llama_context::deltalog_invalidate_from(int32_t canvas_pos) {
     auto * mem_recr = get_mem_recr_from_memory(memory.get());
     if (!mem_recr || !mem_recr->deltalog_enabled) return;
-    ggml_backend_reg_t reg = find_cuda_reg();
-    if (!reg) return;
-    using inv_fn_t = void (*)(int32_t);
-    auto fn = (inv_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_invalidate_from");
-    if (fn) fn(canvas_pos);
+    if (deltalog_has_gpu) {
+        if (ggml_backend_reg_t reg = find_cuda_reg()) {
+            using inv_fn_t = void (*)(int32_t);
+            if (auto fn = (inv_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_invalidate_from")) {
+                fn(canvas_pos);
+            }
+        }
+    }
+    if (deltalog_has_cpu) {
+        if (ggml_backend_reg_t reg = find_cpu_reg()) {
+            using inv_fn_t = void (*)(int32_t);
+            if (auto fn = (inv_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_deltalog_invalidate_from")) {
+                fn(canvas_pos);
+            }
+        }
+    }
 }
 
 int32_t llama_context::deltalog_max_tokens() const {
     auto * mem_recr = get_mem_recr_from_memory(memory.get());
     if (!mem_recr || !mem_recr->deltalog_enabled) return 0;
-    ggml_backend_reg_t reg = find_cuda_reg();
-    if (!reg) return 0;
-    using fn_t = int32_t (*)();
-    auto fn = (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_max_tokens");
-    return fn ? fn() : 0;
+    int32_t res = 0;
+    if (deltalog_has_gpu) {
+        if (ggml_backend_reg_t reg = find_cuda_reg()) {
+            using fn_t = int32_t (*)();
+            if (auto fn = (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_max_tokens")) {
+                const int32_t v = fn();
+                res = (res == 0) ? v : std::min(res, v);
+            }
+        }
+    }
+    if (deltalog_has_cpu) {
+        if (ggml_backend_reg_t reg = find_cpu_reg()) {
+            using fn_t = int32_t (*)();
+            if (auto fn = (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_deltalog_max_tokens")) {
+                const int32_t v = fn();
+                res = (res == 0) ? v : std::min(res, v);
+            }
+        }
+    }
+    return res;
 }
 
 bool llama_context::deltalog_advance_anchor(int32_t advance_tokens) {
     auto * mem_recr = get_mem_recr_from_memory(memory.get());
     if (!mem_recr || !mem_recr->deltalog_enabled || advance_tokens <= 0) return false;
-    ggml_backend_reg_t reg = find_cuda_reg();
-    if (!reg) return false;
-    using fn_t = bool (*)(int32_t, void * const *, int32_t);
-    auto fn = (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_advance_anchor");
-    if (!fn) return false;
     cparams.deltalog_cur_blocks = 0;
-    return fn(advance_tokens, deltalog_streams_by_dev.data(), (int32_t) deltalog_streams_by_dev.size());
+    bool ok = true;
+    if (deltalog_has_gpu) {
+        ggml_backend_reg_t reg = find_cuda_reg();
+        using fn_t = bool (*)(int32_t, void * const *, int32_t);
+        auto fn = reg ? (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_deltalog_advance_anchor") : nullptr;
+        ok = ok && fn && fn(advance_tokens, deltalog_streams_by_dev.data(), (int32_t) deltalog_streams_by_dev.size());
+    }
+    if (deltalog_has_cpu) {
+        ggml_backend_reg_t reg = find_cpu_reg();
+        using fn_t = bool (*)(int32_t);
+        auto fn = reg ? (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_deltalog_advance_anchor") : nullptr;
+        ok = ok && fn && fn(advance_tokens);
+    }
+    return ok;
 }
 
 void llama_context::kv_set_min_n_kv(uint32_t min_n_kv) {

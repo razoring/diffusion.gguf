@@ -463,6 +463,49 @@ int main() {
         assert(b.cuda_tuning.enable_cond_graph_loop == 0); // disabled for qwen4exp host PLE/kpool inputs
     }
 
-    std::cout << "test_system_tuner PASSED (all 11 cases)\n";
+    // 12. qwen4exp on 2x 12 GB WDDM GPUs at -c 32768: 42/42 layers fit & display GPU0 < compute GPU1 split
+    {
+        SystemProfile sys_dual;
+        sys_dual.os_name = "Windows";
+        sys_dual.cpu_threads = 16;
+        sys_dual.total_ram_bytes = 47ULL << 30;
+        sys_dual.free_ram_bytes = 32ULL << 30;
+        sys_dual.gpus.push_back(make_gpu(0, "RTX 3060 Display", 8, 6, 12, 28, 1807, 307.7, 35.6, 13, 13, 0.7, 20.0, true));
+        sys_dual.gpus.push_back(make_gpu(1, "RTX 3060 Compute", 8, 6, 12, 28, 1807, 307.7, 35.6, 13, 13, 0.7, 20.0, false));
+        sys_dual.gpu_count = 2;
+
+        ModelMetaHint m_35b;
+        m_35b.model_bytes = 33865ULL << 20; // active GPU weights (20165 MiB) + PLE (13700 MiB)
+        m_35b.ple_table_bytes = 13700ULL << 20;
+        m_35b.nextn_predict_layers = 1;
+        m_35b.n_layer_all = 41;
+        m_35b.n_head_kv = 2;
+        m_35b.key_length = 256;
+        m_35b.full_attention_interval = 4;
+        m_35b.train_ctx_len = 1048576;
+        m_35b.embd = 2048;
+        m_35b.n_vocab = 248320;
+        m_35b.ssm_state_size = 128;
+        m_35b.ssm_time_step_rank = 32;
+        m_35b.hc_mult = 4;
+        m_35b.indexer_head_size = 128;
+        m_35b.model_arch = "qwen4exp";
+
+        BackendConfig b;
+        b.n_ctx = 32768;
+        GenParams p;
+        ExplicitFlags f;
+        f.n_ctx = true;
+        auto_tune_system_with_profile(sys_dual, b, p, f, false, &m_35b);
+        assert(b.n_gpu_layers >= 999);
+        assert(b.split_mode == 1);
+        const size_t comma = b.tensor_split_str.find(',');
+        assert(comma != std::string::npos);
+        const int share0 = std::stoi(b.tensor_split_str.substr(0, comma));
+        const int share1 = std::stoi(b.tensor_split_str.substr(comma + 1));
+        assert(share0 < share1);
+    }
+
+    std::cout << "test_system_tuner PASSED (all 12 cases)\n";
     return 0;
 }

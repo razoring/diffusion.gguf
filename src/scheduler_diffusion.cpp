@@ -10,6 +10,7 @@
 #include <deque>
 #include <iostream>
 #include <numeric>
+#include <stdexcept>
 #include <unordered_map>
 
 namespace diffusion {
@@ -490,74 +491,9 @@ GenResult SchedulerDiffusion::run(
             backend_.deltalog_capture_prompt();
             dl_max_tokens = backend_.deltalog_max_tokens();
         } else if (!backend_.supports_kv_truncate()) {
-            std::cerr << "[diffusion] DeltaLog unavailable without recurrent rollback snapshots; "
-                         "falling back to monotonic sequential decoding\n";
-            std::vector<int32_t> toks;
-            toks.reserve(n_predict);
-            int32_t cur_tok = first_red.tok[0];
-            StopReason stop_reason = StopReason::MAX_TOKENS;
-            int iters = 0;
-            for (int step = 0; step < n_predict; ++step) {
-                toks.push_back(cur_tok);
-                iters++;
-                if (!pure_greedy) {
-                    sampler_.accept(cur_tok);
-                }
-                if (tokenizer_.is_eog(cur_tok)) {
-                    stop_reason = StopReason::EOG;
-                    break;
-                }
-                result.text += tokenizer_.piece(cur_tok);
-                if (!params.stop_strings.empty() && check_stop_strings(result.text, params.stop_strings)) {
-                    stop_reason = StopReason::STOP_STRING;
-                    break;
-                }
-                if (callback && ((step & 7) == 0)) {
-                    const double el_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
-                    StepEvent ev;
-                    ev.step = iters;
-                    ev.active_len = static_cast<int>(toks.size());
-                    ev.committed_upto = static_cast<int>(toks.size());
-                    ev.canvas = toks;
-                    ev.done = false;
-                    ev.tok_per_iter = 1.0;
-                    ev.tok_per_s = el_ms > 0.0 ? (toks.size() * 1000.0 / el_ms) : 0.0;
-                    if (!callback(ev)) {
-                        stop_reason = StopReason::CANCELLED;
-                        break;
-                    }
-                }
-                if (step + 1 >= n_predict) break;
-                LogitsView lv = backend_.eval(&cur_tok, 1, P_0 + step, false, params.seq_id);
-                auto r = reduce_rows_top4(lv, 1);
-                cur_tok = sample_row(lv, 0, P_0 + step + 1, r[0]);
-            }
-            const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
-            result.tokens = std::move(toks);
-            result.iterations = iters;
-            result.total_diffusion_passes = iters;
-            result.cumulative_active_work = static_cast<int>(result.tokens.size());
-            result.total_blocks = iters;
-            result.avg_active_tokens_per_pass = 1.0;
-            result.avg_passes_per_block = 1.0;
-            result.tok_per_iter = iters > 0 ? static_cast<double>(result.tokens.size()) / iters : 0.0;
-            result.total_time_ms = total_ms;
-            result.tok_per_s = total_ms > 0.0 ? (result.tokens.size() * 1000.0 / total_ms) : 0.0;
-            result.stop_reason = stop_reason;
-            if (callback) {
-                StepEvent ev;
-                ev.step = iters;
-                ev.committed_upto = static_cast<int>(result.tokens.size());
-                ev.committed_new = result.tokens;
-                ev.canvas = result.tokens;
-                ev.active_len = static_cast<int>(result.tokens.size());
-                ev.done = true;
-                ev.reason = stop_reason;
-                ev.tok_per_s = result.tok_per_s;
-                ev.tok_per_iter = result.tok_per_iter;
-                callback(ev);
-            }
-            return result;
+            throw std::runtime_error(
+                "Diffusion invariant violated: DeltaLog failed to configure on recurrent/hybrid model "
+                "(refusing autoregressive fallback)");
         }
     }
 
