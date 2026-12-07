@@ -311,6 +311,39 @@ GenResult SchedulerDiffusion::run(
     const auto t_start = std::chrono::steady_clock::now();
     LogitsView prefill_logits;
     const bool prefill_all = (params.prefilled_pos_end <= 0) && pure_greedy && !params.debug_ar_oracle && (reuse_prefix_len == 0) && (prompt_len <= 64);
+    const bool use_speculator = (speculator_ != nullptr && params.speculative.is_enabled());
+    const bool use_mtp = (params.enable_mtp && backend_.has_mtp());
+    const bool sync_features = (use_mtp || (use_speculator && speculator_->needs_target_features()));
+
+    auto eval_prefill = [&](int start, int len, bool want_all_logits) -> LogitsView {
+        if (!sync_features || len <= 0) {
+            return backend_.eval(effective_prompt.data() + start, len, start, want_all_logits, params.seq_id);
+        }
+        if (use_mtp && reuse_prefix_len == 0 && start == 0) {
+            backend_.mtp_reset(params.seq_id);
+        }
+        const int chunk_cap = std::max(1, backend_.n_batch());
+        std::vector<int32_t> chunk_pos(static_cast<size_t>(std::min(len, chunk_cap)));
+        LogitsView last_lv;
+        for (int off = 0; off < len; off += chunk_cap) {
+            const int cur_n = std::min(chunk_cap, len - off);
+            const int cur_pos0 = start + off;
+            const bool is_last = (off + cur_n == len);
+            last_lv = backend_.eval(effective_prompt.data() + cur_pos0, cur_n, cur_pos0,
+                                    want_all_logits && is_last, params.seq_id);
+            for (int i = 0; i < cur_n; ++i) {
+                chunk_pos[static_cast<size_t>(i)] = cur_pos0 + i;
+            }
+            if (use_mtp) {
+                backend_.mtp_sync_prefix(effective_prompt.data() + cur_pos0, chunk_pos.data(), cur_n, params.seq_id);
+            }
+            if (use_speculator && speculator_->needs_target_features()) {
+                speculator_->on_target_eval(effective_prompt.data() + cur_pos0, chunk_pos.data(), cur_n, params.seq_id);
+            }
+        }
+        return last_lv;
+    };
+
     if (params.prefilled_pos_end > 0) {
         prefill_logits = backend_.last_logits_view();
         for (int32_t tok : effective_prompt) {
@@ -319,7 +352,7 @@ GenResult SchedulerDiffusion::run(
     } else {
         if (reuse_prefix_len == 0) {
             backend_.kv_clear(params.seq_id);
-            prefill_logits = backend_.eval(effective_prompt.data(), prompt_len, 0, prefill_all, params.seq_id);
+            prefill_logits = eval_prefill(0, prompt_len, prefill_all);
             for (int32_t tok : effective_prompt) {
                 sampler_.accept(tok);
             }
@@ -327,13 +360,13 @@ GenResult SchedulerDiffusion::run(
             backend_.kv_truncate(reuse_prefix_len, params.seq_id);
             const int new_len = prompt_len - reuse_prefix_len;
             if (new_len > 0) {
-                prefill_logits = backend_.eval(effective_prompt.data() + reuse_prefix_len, new_len, reuse_prefix_len, false, params.seq_id);
+                prefill_logits = eval_prefill(reuse_prefix_len, new_len, false);
                 for (int i = reuse_prefix_len; i < prompt_len; ++i) {
                     sampler_.accept(effective_prompt[i]);
                 }
             } else {
                 backend_.kv_truncate(prompt_len - 1, params.seq_id);
-                prefill_logits = backend_.eval(effective_prompt.data() + prompt_len - 1, 1, prompt_len - 1, false, params.seq_id);
+                prefill_logits = eval_prefill(prompt_len - 1, 1, false);
             }
         }
     }
@@ -341,28 +374,6 @@ GenResult SchedulerDiffusion::run(
     const int P_0 = prompt_len;
     if (guesser_) {
         guesser_->update_ngram(effective_prompt);
-    }
-
-    // Opt-in MTP & feature-conditioned speculator (DFlash/DFlash2/EAGLE3) prompt KV synchronization
-    const bool use_speculator = (speculator_ != nullptr && params.speculative.is_enabled());
-    const bool use_mtp = (params.enable_mtp && backend_.has_mtp());
-    if ((use_mtp || (use_speculator && speculator_->needs_target_features())) &&
-        params.prefilled_pos_end <= 0 && !effective_prompt.empty()) {
-        const int sync_start = (reuse_prefix_len == 0)
-            ? 0
-            : ((prompt_len > reuse_prefix_len) ? reuse_prefix_len : (prompt_len - 1));
-        const int sync_len = prompt_len - sync_start;
-        if (sync_len > 0) {
-            std::vector<int32_t> prompt_pos(static_cast<size_t>(sync_len));
-            for (int i = 0; i < sync_len; ++i) prompt_pos[static_cast<size_t>(i)] = sync_start + i;
-            if (use_mtp) {
-                if (reuse_prefix_len == 0) backend_.mtp_reset(params.seq_id);
-                backend_.mtp_sync_prefix(effective_prompt.data() + sync_start, prompt_pos.data(), sync_len, params.seq_id);
-            }
-            if (use_speculator && speculator_->needs_target_features()) {
-                speculator_->on_target_eval(effective_prompt.data() + sync_start, prompt_pos.data(), sync_len, params.seq_id);
-            }
-        }
     }
 
     // In-context neural transition tables (strictly for seeding virgin visits==0 slots; NEVER overwrites visited slots!)

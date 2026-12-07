@@ -59,7 +59,7 @@ See [deploy.txt](deploy.txt) for additional launch presets.
 
 - **Zero Token Locking**: No `SOFT_LOCKED` or `HARD_LOCKED` token states. Every canvas slot `[0, L)` remains 100% overwritable across passes until global convergence.
 - **Zero Autoregressive Collapse**: Never falls back to sequential `B=1` decoding (`--debug-ar-oracle` is unit-test-only and strictly off by default).
-- **Opt-In Speculative & MTP Acceleration**: Base generation runs purely on the unmodified target model with zero auxiliary overhead by default. Draft models (`-md`), lookup caches (`-lcs`/`-lcd`), and Multi-Token Prediction (`--enable-mtp`) activate **only when explicitly requested**.
+- **Opt-In Speculative & MTP Acceleration**: Base generation runs purely on the unmodified target model with zero auxiliary overhead by default. Draft models (`-md`, including DFlash / DFlash2 parallel block-diffusion and EAGLE3), lookup caches (`-lcs`/`-lcd`), and Multi-Token Prediction (`--enable-mtp`) activate **only when explicitly requested**, using Top-4 lattice seeding, DFlash2/DiffuSpec Causal-Consistency Path Search (CPS), DiffuSpec Adaptive Draft-Length (ADL), Prophet top-2 confidence margins, and DMTP first-token anchoring.
 - **Unmodified GGUF Weights**: Loads standard GGUF models directly; Marlin Tensor Core weight repacking executes in-VRAM at load time (`0 MB` net VRAM overhead).
 
 ![Parallel Wave Diffusion Pipeline](docs/images/wave_diffusion_pipeline.png)
@@ -81,8 +81,8 @@ Implemented in [src/scheduler_diffusion.cpp](src/scheduler_diffusion.cpp):
 
 Implemented in [src/os/system_tuner.cpp](src/os/system_tuner.cpp), [src/os/system_tuner_cuda.cu](src/os/system_tuner_cuda.cu), and [src/kernels/diff_graph_loop.cu](src/kernels/diff_graph_loop.cu):
 
-- **GPU-Agnostic Auto-Tuning**: Probes OS RAM, CPU threads, per-GPU VRAM/clocks/BW, WDDM/TCC mode, and PCIe/NVLink interconnect at boot (~10 ms, cached) to configure `n_ctx`, `cache_type_k/v`, `n_gpu_layers`, `n_ubatch`, `-sm tensor` vs `layer` split, DeltaLog checkpoint budgets, L2 persistence windows, and conditional CUDA Graph WHILE loops.
-- **Explicit Flag-Aware Adjustments**: Only adjusts GPU/RAM reservations for flags explicitly passed by the user (`-ot`, `-cmoe`, `--n-cpu-moe`, `--cache-ram`, `-nkvo`, `--mmproj`, `--no-mmproj-offload`, `-md`, `--enable-mtp`). Never enables CPU MoE offloading or speculative heads behind the user's back.
+- **GPU-Agnostic Auto-Tuning**: Probes OS RAM, CPU threads, per-GPU VRAM/clocks/BW (NVIDIA CUDA 13 microbench + vendor-neutral `ggml` fallback for AMD ROCm/HIP, Apple Metal, Intel/Vulkan/SYCL), WDDM/TCC mode, and PCIe/NVLink interconnect at boot (~10 ms, cached) to configure `n_ctx`, `cache_type_k/v`, `n_gpu_layers`, `n_ubatch`, `-sm tensor` vs `layer` split, DeltaLog checkpoint budgets, L2 persistence windows, and conditional CUDA Graph WHILE loops (with `sm_90+` guarded PDL overlap).
+- **Explicit Flag-Aware Adjustments**: Only adjusts GPU/RAM reservations and speculative/MTP parameters (`draft_max/min/p_min/margin_min`, `draft_ctx_size`, `draft_cache_type_k/v`, `spec_type`, `nextn`, wave alignment) when explicitly enabled by the user (`-ot`, `-cmoe`, `--n-cpu-moe`, `--cache-ram`, `-nkvo`, `--mmproj`, `--no-mmproj-offload`, `-md`, `--spec-type`, `--enable-mtp`). Never enables CPU MoE offloading, speculative decoding, or MTP behind the user's back.
 - **Sharded Logits & Async Sparse DeltaLog**: Reduces Top-4 candidates per GPU vocab shard ([src/kernels/reduce_logits_cuda.cu](src/kernels/reduce_logits_cuda.cu)) and replays hybrid GatedDeltaNet states + sparse `dKV-Cache` without copying full vocab logits to host.
 
 ---
@@ -153,12 +153,16 @@ Both `diffusion-cli` and `diffusion-server` share a unified parser ([src/common/
 
 | Flag | Description |
 | :--- | :--- |
-| `--enable-mtp, --mtp` | Enable model's NextN Multi-Token Prediction heads (`OFF` by default) |
-| `--nextn N` | Number of NextN speculative steps/layers |
-| `-md, --model-draft PATH` | Draft GGUF model for sparse block seeding (`OFF` by default) |
+| `--enable-mtp, --mtp` | Enable model's NextN Multi-Token Prediction heads (`OFF` by default; auto-syncs MTP KV cache) |
+| `--nextn N` | Number of NextN speculative steps/layers (`auto` iterative rollout when `--enable-mtp` set; `1` DMTP anchor when paired with `-md`) |
+| `-md, --model-draft PATH` | Draft GGUF model (DFlash, DFlash2, EAGLE3, or AR draft; `OFF` by default) |
 | `-ngld, --gpu-layers-draft N` | GPU layers for draft model (`auto` from residual VRAM if omitted) |
-| `--draft-max N / --draft-min N / --draft-p-min P` | Draft rollout horizon & early-stop probability |
-| `--spec-type TYPE / -ng N / -lcs PATH / -lcd PATH` | N-gram speculative method and static/dynamic lookup caches |
+| `--ctx-size-draft N` / `-ctkd` / `-ctvd` | Draft context size and KV cache K/V types (`auto` when opted in) |
+| `--draft-max N / --draft-min N / --draft-p-min P` | Draft rollout horizon & early-stop probability (`auto` tuned by arch/ridge when opted in) |
+| `--draft-margin-min M` | Prophet top-2 confidence margin cutoff (`p1 - p2`) |
+| `--spec-adl / --no-spec-adl` | Toggle DiffuSpec Adaptive Draft-Length controller (active only when spec/MTP enabled) |
+| `--spec-cps / --no-spec-cps` | Toggle DFlash2/DiffuSpec Causal-Consistency Path Search (active only when spec/MTP enabled) |
+| `--spec-type TYPE / -ng N / -lcs PATH / -lcd PATH` | Speculative method (`draft-dflash`, `draft-eagle3`, `draft-simple`, `ngram-*`) and static/dynamic lookup caches |
 
 ### Diffusion Tuning
 

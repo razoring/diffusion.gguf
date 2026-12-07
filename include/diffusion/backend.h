@@ -95,6 +95,7 @@ public:
 
     virtual int  n_vocab() const = 0;
     virtual int  n_ctx() const = 0;
+    virtual int  n_batch() const { return n_ctx(); }
     virtual bool supports_kv_truncate() const = 0;
     virtual bool is_recurrent_or_hybrid() const { return false; }
 

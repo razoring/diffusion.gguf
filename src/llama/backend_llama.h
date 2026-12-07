@@ -115,6 +115,7 @@ public:
 
     int n_vocab() const override { return n_vocab_; }
     int n_ctx() const override { return n_ctx_; }
+    int n_batch() const override { return batch_capacity_; }
     int n_embd() const override { return n_embd_; }
     bool supports_kv_truncate() const override;
     bool is_recurrent_or_hybrid() const override;
@@ -254,6 +255,7 @@ private:
     int n_ctx_ = 0;
     int n_embd_ = 0;
     int n_embd_inp_ = 0;
+    int last_decode_n_tokens_ = 0;
     bool skip_host_logits_copy_ = false;
     std::vector<float> superpos_embd_buf_;
     float* superpos_pinned_buf_ = nullptr;

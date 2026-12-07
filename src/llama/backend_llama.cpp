@@ -383,6 +383,7 @@ LogitsView BackendLlama::eval(const int32_t* toks, int n, int pos0, bool want_al
                 if (llama_decode(ctx_, batch_) != 0) {
                     throw std::runtime_error("llama_decode failed during chunked evaluation");
                 }
+                last_decode_n_tokens_ = cur_n;
             }
 
             last_sampled_token_ = llama_get_sampled_token_ith(ctx_, -1);
@@ -423,6 +424,7 @@ LogitsView BackendLlama::eval(const int32_t* toks, int n, int pos0, bool want_al
     if (llama_decode(ctx_, batch_) != 0) {
         throw std::runtime_error("llama_decode failed during evaluation");
     }
+    last_decode_n_tokens_ = n;
 
     if (want_all) {
         if (gpu_sampler_active_ && llama_get_sampled_token_ith(ctx_, 0) >= 0) {
@@ -486,6 +488,7 @@ LogitsView BackendLlama::eval_active(const int32_t* toks, int n, int pos0, const
     if (llama_decode(ctx_, batch_) != 0) {
         throw std::runtime_error("llama_decode failed during eval_active");
     }
+    last_decode_n_tokens_ = n;
 
     const float* logits = llama_get_logits(ctx_);
     return LogitsView{logits, n_vocab_, n_outputs};
@@ -512,6 +515,7 @@ LogitsView BackendLlama::eval_custom_pos(const int32_t* toks, int n, const int32
     if (llama_decode(ctx_, batch_) != 0) {
         throw std::runtime_error("llama_decode failed during eval_custom_pos");
     }
+    last_decode_n_tokens_ = n;
 
     if (gpu_sampler_active_ && llama_get_sampled_token_ith(ctx_, -1) >= 0) {
         return LogitsView{nullptr, n_vocab_, want_all ? n : 1};
@@ -662,6 +666,7 @@ LogitsView BackendLlama::eval_superpos(
     if (rc != 0) {
         throw std::runtime_error("llama_decode failed during eval_superpos");
     }
+    last_decode_n_tokens_ = n;
 
     if (skip_host_logits_copy_) {
         if (!llama_get_logits_cuda_stream(ctx_)) {
@@ -730,6 +735,7 @@ LogitsView BackendLlama::eval_superpos_top4(
     if (rc != 0) {
         throw std::runtime_error("llama_decode failed during eval_superpos_top4");
     }
+    last_decode_n_tokens_ = n;
 
     if (skip_host_logits_copy_) {
         if (!llama_get_logits_cuda_stream(ctx_)) {
@@ -943,6 +949,7 @@ bool BackendLlama::eval_embd(
             ok = false;
             break;
         }
+        last_decode_n_tokens_ = cur_n;
     }
 
     if (non_causal) {
@@ -1012,18 +1019,18 @@ bool BackendLlama::mtp_sync_prefix(
     int n_tokens,
     int32_t seq_id
 ) {
-    if (!has_mtp() || !toks || !pos || n_tokens <= 0 || n_embd_ <= 0) return false;
+    if (!has_mtp() || !toks || !pos || n_tokens <= 0 || n_embd_ <= 0 || last_decode_n_tokens_ <= 0) return false;
 
     const float* h_tgt_base = llama_get_embeddings_nextn(ctx_);
     if (!h_tgt_base) {
-        // Fallback: single last row if only masked output was produced
-        const float* h_last = llama_get_embeddings_nextn_ith(ctx_, -1);
-        if (!h_last) return false;
-        auto& pend = mtp_pending_h_[seq_id];
-        pend.assign(h_last, h_last + n_embd_);
-        mtp_pending_valid_[seq_id] = true;
-        mtp_kv_synced_pos_[seq_id] = pos[n_tokens - 1] + 1;
-        return true;
+        return false;
+    }
+
+    if (n_tokens > last_decode_n_tokens_) {
+        const int skip = n_tokens - last_decode_n_tokens_;
+        toks += skip;
+        pos += skip;
+        n_tokens = last_decode_n_tokens_;
     }
 
     auto& pend = mtp_pending_h_[seq_id];
@@ -1081,8 +1088,7 @@ bool BackendLlama::mtp_sync_prefix(
     }
 
     // Stash last hidden state h_{last} for pairing with the next frontier anchor token
-    const float* h_last = llama_get_embeddings_nextn_ith(ctx_, n_tokens - 1);
-    if (!h_last) h_last = h_tgt_base + static_cast<size_t>(n_tokens - 1) * static_cast<size_t>(n_embd_);
+    const float* h_last = h_tgt_base + static_cast<size_t>(n_tokens - 1) * static_cast<size_t>(n_embd_);
     std::memcpy(pend.data(), h_last, row_bytes);
     mtp_pending_valid_[seq_id] = true;
     mtp_kv_synced_pos_[seq_id] = pos[n_tokens - 1] + 1;
