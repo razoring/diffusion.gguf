@@ -638,6 +638,31 @@ bool parse_diffusion_args(
             out_flags.spec_cps = true;
             continue;
         }
+        if (arg == "--spec-tree") {
+            out_params.speculative.tree_verify = true;
+            out_flags.spec_tree = true;
+            continue;
+        }
+        if (arg == "--no-spec-tree") {
+            out_params.speculative.tree_verify = false;
+            out_flags.spec_tree = true;
+            continue;
+        }
+        if (arg == "--spec-suffix") {
+            out_params.speculative.suffix_automaton = true;
+            out_flags.spec_suffix = true;
+            continue;
+        }
+        if (arg == "--no-spec-suffix") {
+            out_params.speculative.suffix_automaton = false;
+            out_flags.spec_suffix = true;
+            continue;
+        }
+        if (arg == "--spec-verify-max") {
+            out_params.speculative.spec_verify_max = std::clamp(need_int(arg), 2, 32);
+            out_flags.spec_verify_max = true;
+            continue;
+        }
         if (arg == "--reasoning-preserve" || arg == "--no-reasoning-preserve") {
             cli_reasoning_preserve_val = (arg == "--reasoning-preserve");
             cli_reasoning_preserve_set = true;
@@ -908,6 +933,10 @@ bool parse_diffusion_args(
         out_params.speculative.spec_ngram_size_n = cp.speculative.ngram_simple.size_n;
         out_params.ngram_n = cp.speculative.ngram_simple.size_n;
     }
+    // Enable unified multi-seq tree verification slots ONLY when user opted into SpecDec/MTP and tree verify
+    out_backend.enable_spec_tree =
+        (out_params.speculative.is_enabled() || out_backend.enable_mtp) &&
+        out_params.speculative.tree_verify;
 
     // Populate target-specific options
     const std::string numa_str = numa_to_str(cp.numa);
@@ -1011,7 +1040,10 @@ void print_diffusion_help(DiffusionTarget target) {
               << "  --draft-margin-min FLOAT        Prophet top-2 confidence margin cutoff\n"
               << "  --spec-adl / --no-spec-adl      Toggle DiffuSpec adaptive draft length (default: on when spec/MTP enabled)\n"
               << "  --spec-cps / --no-spec-cps      Toggle DFlash2/DiffuSpec candidate path search (default: on when spec/MTP enabled)\n"
-              << "  --spec-type TYPE                Speculative method (draft-dflash, draft-eagle3, draft-simple, ngram-*)\n"
+              << "  --spec-tree / --no-spec-tree    Toggle Top-2 speculative tree verification (default: on when spec/MTP enabled)\n"
+              << "  --spec-suffix / --no-spec-suffix Toggle Tier-0 suffix automaton drafting (default: on when spec/MTP enabled)\n"
+              << "  --spec-verify-max N             Max target verification width W (2..32, 0=auto)\n"
+              << "  --spec-type TYPE                Speculative method (draft-dflash, draft-eagle3, draft-simple, suffix, ngram-*)\n"
               << "  -ng, --spec-ngram-size-n N      N-gram lookup size\n"
               << "  -lcs / -lcd PATH                Static/dynamic lookup cache files\n\n"
               << "Diffusion Engine & Sampling Options:\n"

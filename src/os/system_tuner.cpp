@@ -728,11 +728,16 @@ void auto_tune_system_with_profile(
         : 0ULL;
     const size_t logits_buf_bytes = static_cast<size_t>(meta.n_vocab) * 64ULL * sizeof(float);
     const size_t mtp_kv_elems_per_tok = user_enabled_mtp
-        ? static_cast<size_t>(std::max(1, meta.nextn_predict_layers)) * 2ULL * meta.n_head_kv * meta.key_length * static_cast<size_t>(seq_count)
+        ? (static_cast<size_t>(std::max(1, meta.nextn_predict_layers)) * 2ULL * meta.n_head_kv * meta.key_length * static_cast<size_t>(seq_count) +
+           ((meta.model_arch == "qwen4exp" && meta.indexer_head_size > 0)
+               ? (2ULL * meta.indexer_head_size * static_cast<size_t>(seq_count)) : 0ULL))
+        : 0ULL;
+    const size_t mtp_stage_bytes = user_enabled_mtp
+        ? (32ULL * static_cast<size_t>(meta.embd) * hc_mult * sizeof(float))
         : 0ULL;
     const size_t mtp_buf_bytes = user_enabled_mtp
         ? (static_cast<size_t>(std::max(64, backend.n_ubatch)) * (static_cast<size_t>(meta.embd) * hc_mult) * sizeof(float) +
-           static_cast<size_t>(std::max(128, backend.n_ctx)) * mtp_kv_elems_per_tok * 2ULL)
+           static_cast<size_t>(std::max(128, backend.n_ctx)) * mtp_kv_elems_per_tok * 2ULL + mtp_stage_bytes)
         : 0ULL;
 
     const int ctx = std::max(128, backend.n_ctx);
@@ -912,8 +917,8 @@ void auto_tune_system_with_profile(
                     params.speculative.draft_max = 3;
                 }
             } else {
-                // N-gram lookup cache drafting (zero GPU cost)
-                params.speculative.draft_max = 8;
+                // Zero-GPU suffix automaton / N-gram lookup cache drafting (wide 1-pass verify)
+                params.speculative.draft_max = 16;
             }
         }
         if (!flags.draft_min && params.speculative.draft_min <= 0) {
@@ -925,6 +930,16 @@ void auto_tune_system_with_profile(
         if (!flags.draft_margin_min && params.speculative.draft_margin_min <= 0.0f) {
             params.speculative.draft_margin_min = draft_is_dflash ? 0.03f : (has_draft_model ? 0.08f : 0.0f);
         }
+        if (!flags.spec_verify_max && params.speculative.spec_verify_max <= 0) {
+            if (draft_is_dflash) {
+                params.speculative.spec_verify_max = (ridge_flops_per_byte >= 180.0) ? 24 : 16;
+            } else if (has_draft_model) {
+                params.speculative.spec_verify_max = (ridge_flops_per_byte >= 180.0) ? 16 : 12;
+            } else {
+                params.speculative.spec_verify_max = std::clamp(params.speculative.draft_max + 1, 8, 24);
+            }
+        }
+        backend.enable_spec_tree = params.speculative.tree_verify && (recurrent_layers == 0);
 
         // Diffusion wave alignment: widen verification window to absorb DFlash parallel block in 1 pass
         if (!flags.block_size && !flags.sparse_blocks && gpu_count > 0 && draft_is_dflash &&
@@ -932,6 +947,8 @@ void auto_tune_system_with_profile(
             params.block_size = 4;
             params.sparse_blocks = 2;
         }
+    } else {
+        backend.enable_spec_tree = false;
     }
 
     if (user_enabled_mtp) {
@@ -945,10 +962,19 @@ void auto_tune_system_with_profile(
                 backend.nextn = meta.nextn_predict_layers;
                 params.nextn  = meta.nextn_predict_layers;
             } else {
-                // Single-head iterative MTP (e.g. Qwen3.5 / Qwen3.6): auto iterative rollout depth
-                const int roll = (gpu_count > 0 && backend.n_gpu_layers >= 999)
-                    ? ((ridge_flops_per_byte >= 200.0) ? 4 : 3)
-                    : 2;
+                // Single-head iterative MTP (e.g. Qwen3.5 / Qwen3.8 / Qwen4exp):
+                // Vocab-bandwidth-aware rollout depth (large >131K vocab pays more per lm_head read)
+                const bool large_vocab = (meta.n_vocab > 131072u);
+                int roll = 2;
+                if (gpu_count > 0 && backend.n_gpu_layers >= 999) {
+                    if (large_vocab) {
+                        roll = (ridge_flops_per_byte >= 220.0) ? 4 : 3;
+                    } else {
+                        roll = (ridge_flops_per_byte >= 200.0) ? 5 : 4;
+                    }
+                } else {
+                    roll = large_vocab ? 2 : 3;
+                }
                 backend.nextn = roll;
                 params.nextn  = roll;
             }
@@ -959,6 +985,9 @@ void auto_tune_system_with_profile(
             }
             if (!flags.draft_margin_min && params.speculative.draft_margin_min <= 0.0f) {
                 params.speculative.draft_margin_min = 0.06f;
+            }
+            if (!flags.spec_verify_max && params.speculative.spec_verify_max <= 0) {
+                params.speculative.spec_verify_max = std::clamp(backend.nextn + 1, 2, 16);
             }
         }
     }

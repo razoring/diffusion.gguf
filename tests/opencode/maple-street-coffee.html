@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Maple Street Coffee</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: Georgia, 'Times New Roman', serif;
+    background: #f5efe6;
+    color: #3b2a20;
+    line-height: 1.6;
+  }
+  .container { max-width: 900px; margin: 0 auto; padding: 0 24px; }
+
+  /* Hero */
+  .hero {
+    background: linear-gradient(135deg, #4b2e1e 0%, #6f4e37 60%, #8b5e3c 100%);
+    color: #f5efe6;
+    text-align: center;
+    padding: 100px 24px 90px;
+  }
+  .hero h1 {
+    font-size: 3rem;
+    letter-spacing: 2px;
+    margin-bottom: 12px;
+  }
+  .hero .tagline {
+    font-style: italic;
+    font-size: 1.2rem;
+    color: #e8d9c5;
+    margin-bottom: 32px;
+  }
+  .hero .divider {
+    width: 80px;
+    height: 3px;
+    background: #c8a06c;
+    margin: 0 auto 32px;
+    border: none;
+  }
+  .btn {
+    display: inline-block;
+    background: #c8a06c;
+    color: #3b2a20;
+    text-decoration: none;
+    font-weight: bold;
+    padding: 14px 36px;
+    border-radius: 30px;
+    letter-spacing: 1px;
+    transition: background 0.2s ease;
+  }
+  .btn:hover { background: #e0bb85; }
+
+  /* Sections */
+  section { padding: 60px 0; }
+  h2 {
+    text-align: center;
+    font-size: 2rem;
+    color: #4b2e1e;
+    margin-bottom: 8px;
+  }
+  .section-sub {
+    text-align: center;
+    color: #8b6f5a;
+    font-style: italic;
+    margin-bottom: 36px;
+  }
+  .rule {
+    width: 60px;
+    height: 2px;
+    background: #c8a06c;
+    margin: 0 auto 36px;
+    border: none;
+  }
+
+  /* About */
+  .about { background: #fdf9f3; }
+  .about p {
+    max-width: 680px;
+    margin: 0 auto;
+    text-align: center;
+    font-size: 1.05rem;
+  }
+
+  /* Menu */
+  .menu { background: #f5efe6; }
+  .menu-list {
+    max-width: 620px;
+    margin: 0 auto;
+  }
+  .menu-item {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    padding: 18px 0;
+    border-bottom: 1px dashed #d8c6ae;
+  }
+  .menu-item:last-child { border-bottom: none; }
+  .menu-item .name {
+    font-size: 1.15rem;
+    font-weight: bold;
+    color: #4b2e1e;
+  }
+  .menu-item .desc {
+    font-size: 0.9rem;
+    color: #8b6f5a;
+    font-style: italic;
+    margin-top: 2px;
+  }
+  .menu-item .price {
+    font-size: 1.15rem;
+    font-weight: bold;
+    color: #8b5e3c;
+    white-space: nowrap;
+    margin-left: 24px;
+  }
+
+  /* Location & Hours */
+  .location { background: #4b2e1e; color: #f5efe6; }
+  .location h2 { color: #f5efe6; }
+  .location .section-sub { color: #d8c6ae; }
+  .info-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 24px;
+    justify-content: center;
+  }
+  .info-card {
+    flex: 1 1 260px;
+    max-width: 380px;
+    background: #5c3a28;
+    border: 1px solid #7a5238;
+    border-radius: 12px;
+    padding: 28px;
+  }
+  .info-card h3 {
+    color: #c8a06c;
+    margin-bottom: 12px;
+    font-size: 1.2rem;
+    letter-spacing: 1px;
+  }
+  .hours-table { width: 100%; border-collapse: collapse; }
+  .hours-table td {
+    padding: 6px 0;
+    border-bottom: 1px solid #6f4e37;
+  }
+  .hours-table td:last-child { text-align: right; color: #e8d9c5; }
+  .hours-table tr:last-child td { border-bottom: none; }
+
+  /* Contact */
+  .contact { background: #fdf9f3; text-align: center; }
+  .contact p { margin: 6px 0; font-size: 1.05rem; }
+  .contact a { color: #8b5e3c; text-decoration: none; font-weight: bold; }
+  .contact a:hover { text-decoration: underline; }
+
+  /* Footer */
+  footer {
+    background: #2e1d12;
+    color: #b09880;
+    text-align: center;
+    padding: 24px;
+    font-size: 0.9rem;
+  }
+
+  @media (max-width: 600px) {
+    .hero h1 { font-size: 2.2rem; }
+    .menu-item { flex-direction: column; }
+    .menu-item .price { margin-left: 0; margin-top: 4px; }
+  }
+</style>
+</head>
+<body>
+
+  <!-- Hero -->
+  <header class="hero">
+    <h1>Maple Street Coffee</h1>
+    <hr class="divider">
+    <p class="tagline">Small-batch roasts &middot; Freshly brewed daily &middot; Since 2012</p>
+    <a class="btn" href="#menu">See the Menu</a>
+  </header>
+
+  <!-- About -->
+  <section class="about">
+    <div class="container">
+      <h2>About Us</h2>
+      <hr class="rule">
+      <p>
+        Tucked on a quiet corner of Maple Street, we've been pouring carefully sourced,
+        expertly roasted coffee for over a decade. Every drink is made to order by folks
+        who care, in a room that smells like a really good morning. Whether you're grabbing
+        a quick espresso or settling in with a notebook and a pour over, you're welcome here.
+      </p>
+    </div>
+  </section>
+
+  <!-- Menu -->
+  <section class="menu" id="menu">
+    <div class="container">
+      <h2>Menu</h2>
+      <p class="section-sub">House favorites</p>
+      <hr class="rule">
+      <div class="menu-list">
+        <div class="menu-item">
+          <div>
+            <div class="name">Maple Street Latte</div>
+            <div class="desc">Espresso with steamed milk and our house maple syrup</div>
+          </div>
+          <div class="price">$4.75</div>
+        </div>
+        <div class="menu-item">
+          <div>
+            <div class="name">Pour Over</div>
+            <div class="desc">Single-origin rotating roast, brewed slowly to order</div>
+          </div>
+          <div class="price">$4.00</div>
+        </div>
+        <div class="menu-item">
+          <div>
+            <div class="name">Cortado</div>
+            <div class="desc">Equal parts espresso and warm milk, no frills</div>
+          </div>
+          <div class="price">$3.75</div>
+        </div>
+        <div class="menu-item">
+          <div>
+            <div class="name">Cold Brew</div>
+            <div class="desc">Steeped 18 hours, served over ice, smooth and bold</div>
+          </div>
+          <div class="price">$4.50</div>
+        </div>
+        <div class="menu-item">
+          <div>
+            <div class="name">Hot Chocolate</div>
+            <div class="desc">Dark cocoa whipped with steamed milk, topped with marshmallow</div>
+          </div>
+          <div class="price">$3.50</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Location & Hours -->
+  <section class="location">
+    <div class="container">
+      <h2>Find Us</h2>
+      <p class="section-sub">Come say hi</p>
+      <div class="info-grid">
+        <div class="info-card">
+          <h3>Location</h3>
+          <p>142 Maple Street<br>Springfield, VT 05401</p>
+          <p style="margin-top: 12px;">Free street parking out front; bike racks on the side alley.</p>
+        </div>
+        <div class="info-card">
+          <h3>Hours</h3>
+          <table class="hours-table">
+            <tr><td>Mon &ndash; Fri</td><td>6:30 am &ndash; 6:00 pm</td></tr>
+            <tr><td>Saturday</td><td>7:30 am &ndash; 5:00 pm</td></tr>
+            <tr><td>Sunday</td><td>8:00 am &ndash; 3:00 pm</td></tr>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Contact -->
+  <section class="contact">
+    <div class="container">
+      <h2>Contact</h2>
+      <hr class="rule">
+      <p>Phone: <a href="tel:+18025550142">(802) 555-0142</a></p>
+      <p>Email: <a href="mailto:hello@maplestreetcoffee.com">hello@maplestreetcoffee.com</a></p>
+      <p style="margin-top: 12px; color: #8b6f5a; font-style: italic;">
+        Questions about catering, wholesale beans, or private events? Just ask.
+      </p>
+    </div>
+  </section>
+
+  <footer>
+    &copy; 2026 Maple Street Coffee &middot; Brewed with care on Maple Street
+  </footer>
+
+</body>
+</html>

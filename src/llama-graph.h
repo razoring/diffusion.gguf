@@ -164,6 +164,11 @@ public:
     ggml_tensor * weights_4 = nullptr; // F32 [1, n_batch]
     ggml_tensor * h      = nullptr; // F32 [n_embd_h, n_batch]
 
+    // When non-null, tok_embd is host-resident: set_input() dequantizes rows on CPU
+    // and uploads directly to `embd` so the MTP graph stays 100% GPU-resident.
+    const ggml_tensor * tok_embd_host = nullptr;
+    std::vector<float>  host_embd_buf;
+
     const int64_t n_embd   = 0;
     const int64_t n_embd_h = 0;
 };

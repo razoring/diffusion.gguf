@@ -1372,7 +1372,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ? ((uint64_t(ubatch.n_tokens) << 32) | uint64_t(n_outputs) | ((ubatch.token && ubatch.embd) ? (1ULL << 48) : 0ULL) | (uint64_t(cparams.deltalog_cur_blocks & 0xF) << 52) | (sampling.samplers.empty() ? 0ULL : (1ULL << 63)))
         : 0ULL;
 
-    if (bucket_key != 0 && bucket_key != active_bucket_key && gf_res_buckets.size() < 4) {
+    const bool bucket_exists = bucket_key != 0 && gf_res_buckets.find(bucket_key) != gf_res_buckets.end();
+    if (bucket_key != 0 && bucket_key != active_bucket_key && (bucket_exists || gf_res_buckets.size() < 8)) {
         if (sched) {
             ggml_backend_sched_synchronize(sched.get());
         }
@@ -1438,6 +1439,41 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
+
+        if (nextn_h_dev_src_tensor != nullptr) {
+            ggml_backend_t      src_be  = nextn_h_dev_src_backend;
+            const ggml_tensor * src_t   = nextn_h_dev_src_tensor;
+            const int64_t       row_off = nextn_h_dev_src_row_off;
+            nextn_h_dev_src_backend = nullptr;
+            nextn_h_dev_src_tensor  = nullptr;
+            nextn_h_dev_src_row_off = 0;
+
+            ggml_tensor * t_h_inp = ggml_graph_get_tensor(res->get_gf(), "mtp_h_input");
+            ggml_backend_buffer_t src_buf = src_t->view_src ? src_t->view_src->buffer : src_t->buffer;
+            ggml_backend_buffer_t dst_buf = t_h_inp ? (t_h_inp->view_src ? t_h_inp->view_src->buffer : t_h_inp->buffer) : nullptr;
+            if (t_h_inp && t_h_inp->data && src_t->data && src_buf && dst_buf &&
+                t_h_inp->type == GGML_TYPE_F32 && src_t->type == GGML_TYPE_F32 &&
+                t_h_inp->ne[0] == src_t->ne[0] &&
+                row_off >= 0 && row_off + t_h_inp->ne[1] <= src_t->ne[1]) {
+                ggml_backend_t dst_be = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_inp);
+                if (src_be && dst_be) {
+                    ggml_tensor src_view = *src_t;
+                    src_view.buffer    = src_buf;
+                    src_view.ne[0]     = t_h_inp->ne[0];
+                    src_view.ne[1]     = t_h_inp->ne[1];
+                    src_view.ne[2]     = 1;
+                    src_view.ne[3]     = 1;
+                    src_view.nb[0]     = sizeof(float);
+                    src_view.nb[1]     = src_view.ne[0] * sizeof(float);
+                    src_view.nb[2]     = src_view.nb[1] * src_view.ne[1];
+                    src_view.nb[3]     = src_view.nb[2];
+                    src_view.data      = (char *) src_t->data + (size_t) row_off * (size_t) src_t->nb[1];
+                    src_view.view_src  = nullptr;
+                    src_view.view_offs = 0;
+                    ggml_backend_tensor_copy_async(src_be, dst_be, &src_view, t_h_inp);
+                }
+            }
+        }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
@@ -2058,7 +2094,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
             const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
 
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+            if (!skip_host_nextn_copy && embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
@@ -4894,6 +4930,115 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
+}
+
+void llama_set_skip_host_nextn_copy(llama_context * ctx, bool skip) {
+    if (ctx) {
+        ctx->set_skip_host_nextn_copy(skip);
+    }
+}
+
+ggml_backend_t llama_context::get_nextn_h_backend() const {
+    if (gf_res_prev && gf_res_prev->get_h_nextn() && sched) {
+        ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched.get(), gf_res_prev->get_h_nextn());
+        if (be) {
+            const char * bname = ggml_backend_name(be);
+            if (bname && strncmp(bname, "Meta(", 5) != 0) {
+                return be;
+            }
+        }
+    }
+    for (const auto & b : backends) {
+        ggml_backend_t be = b.get();
+        if (!be) continue;
+        ggml_backend_dev_t dev = ggml_backend_get_device(be);
+        if (!dev) continue;
+        const auto dev_type = ggml_backend_dev_type(dev);
+        const char * bname = ggml_backend_name(be);
+        if ((dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
+            bname && strncmp(bname, "Meta(", 5) != 0) {
+            return be;
+        }
+    }
+    return nullptr;
+}
+
+bool llama_context::copy_nextn_h_to_tensor(ggml_backend_t dst_backend, ggml_tensor * dst_tensor, int64_t src_row_off, int64_t dst_row_off, int64_t n_rows) const {
+    if (!gf_res_prev || !gf_res_prev->get_h_nextn() || !sched || !dst_backend || !dst_tensor || !dst_tensor->data || n_rows <= 0) {
+        return false;
+    }
+    ggml_tensor * t_h = gf_res_prev->get_h_nextn();
+    ggml_backend_buffer_t src_buf = t_h->view_src ? t_h->view_src->buffer : t_h->buffer;
+    ggml_backend_buffer_t dst_buf = dst_tensor->view_src ? dst_tensor->view_src->buffer : dst_tensor->buffer;
+    if (!t_h->data || !src_buf || !dst_buf || ggml_backend_buffer_is_host(src_buf) || ggml_backend_buffer_is_host(dst_buf)) {
+        return false;
+    }
+    if (t_h->type != GGML_TYPE_F32 || dst_tensor->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(t_h) || !ggml_is_contiguous(dst_tensor) ||
+        t_h->ne[0] != dst_tensor->ne[0] ||
+        src_row_off < 0 || src_row_off + n_rows > t_h->ne[1] ||
+        dst_row_off < 0 || dst_row_off + n_rows > dst_tensor->ne[1]) {
+        return false;
+    }
+    ggml_backend_t src_be = ggml_backend_sched_get_tensor_backend(sched.get(), t_h);
+    if (!src_be) {
+        return false;
+    }
+    const char * src_name = ggml_backend_name(src_be);
+    const char * dst_name = ggml_backend_name(dst_backend);
+    if ((src_name && strncmp(src_name, "Meta(", 5) == 0) || (dst_name && strncmp(dst_name, "Meta(", 5) == 0)) {
+        return false;
+    }
+    ggml_tensor src_view = *t_h;
+    src_view.buffer    = src_buf;
+    src_view.ne[0]     = t_h->ne[0];
+    src_view.ne[1]     = n_rows;
+    src_view.ne[2]     = 1;
+    src_view.ne[3]     = 1;
+    src_view.nb[0]     = sizeof(float);
+    src_view.nb[1]     = src_view.ne[0] * sizeof(float);
+    src_view.nb[2]     = src_view.nb[1] * src_view.ne[1];
+    src_view.nb[3]     = src_view.nb[2];
+    src_view.data      = (char *) t_h->data + (size_t) src_row_off * (size_t) t_h->nb[1];
+    src_view.view_src  = nullptr;
+    src_view.view_offs = 0;
+
+    ggml_tensor dst_view = *dst_tensor;
+    dst_view.buffer    = dst_buf;
+    dst_view.ne[0]     = dst_tensor->ne[0];
+    dst_view.ne[1]     = n_rows;
+    dst_view.ne[2]     = 1;
+    dst_view.ne[3]     = 1;
+    dst_view.nb[0]     = sizeof(float);
+    dst_view.nb[1]     = dst_view.ne[0] * sizeof(float);
+    dst_view.nb[2]     = dst_view.nb[1] * dst_view.ne[1];
+    dst_view.nb[3]     = dst_view.nb[2];
+    dst_view.data      = (char *) dst_tensor->data + (size_t) dst_row_off * (size_t) dst_tensor->nb[1];
+    dst_view.view_src  = nullptr;
+    dst_view.view_offs = 0;
+
+    ggml_backend_tensor_copy_async(src_be, dst_backend, &src_view, &dst_view);
+    return true;
+}
+
+void llama_context::set_nextn_h_device_input(ggml_backend_t src_backend, const ggml_tensor * src_tensor, int64_t src_row_off) {
+    nextn_h_dev_src_backend = src_backend;
+    nextn_h_dev_src_tensor  = src_tensor;
+    nextn_h_dev_src_row_off = src_row_off;
+}
+
+ggml_backend_t llama_get_nextn_h_backend(llama_context * ctx) {
+    return ctx ? ctx->get_nextn_h_backend() : nullptr;
+}
+
+bool llama_copy_nextn_h_to_tensor(llama_context * src_ctx, ggml_backend_t dst_backend, ggml_tensor * dst_tensor, int64_t src_row_off, int64_t dst_row_off, int64_t n_rows) {
+    return src_ctx ? src_ctx->copy_nextn_h_to_tensor(dst_backend, dst_tensor, src_row_off, dst_row_off, n_rows) : false;
+}
+
+void llama_set_nextn_h_device_input(llama_context * dst_ctx, ggml_backend_t src_backend, const ggml_tensor * src_tensor, int64_t src_row_off) {
+    if (dst_ctx) {
+        dst_ctx->set_nextn_h_device_input(src_backend, src_tensor, src_row_off);
+    }
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {

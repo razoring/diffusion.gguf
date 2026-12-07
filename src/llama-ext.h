@@ -95,6 +95,23 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
 LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
 
+// Skip copying nextn hidden states from GPU to host during decode() when using
+// device-resident GPU->GPU handoff (llama_copy_nextn_h_to_tensor / llama_set_nextn_h_device_input).
+LLAMA_API void llama_set_skip_host_nextn_copy(struct llama_context * ctx, bool skip);
+LLAMA_API ggml_backend_t llama_get_nextn_h_backend(struct llama_context * ctx);
+LLAMA_API bool llama_copy_nextn_h_to_tensor(
+        struct llama_context * src_ctx,
+        ggml_backend_t         dst_backend,
+        struct ggml_tensor   * dst_tensor,
+        int64_t                src_row_off,
+        int64_t                dst_row_off,
+        int64_t                n_rows);
+LLAMA_API void llama_set_nextn_h_device_input(
+        struct llama_context     * dst_ctx,
+        ggml_backend_t             src_backend,
+        const struct ggml_tensor * src_tensor,
+        int64_t                    src_row_off);
+
 // Select which appended NextN block the DECODER_MTP graph runs (offset past
 // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
 // chain multiple trained NextN heads. Default 0 (first head).

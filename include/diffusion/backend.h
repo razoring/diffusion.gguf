@@ -32,6 +32,23 @@ struct DraftSlotCandidate {
     float   margin  = 0.0f; // Prophet top-2 confidence margin (prob[0] - prob[1])
 };
 
+// Compact Top-2 speculative tree batch (W <= 32 nodes, B <= 8 branches) for 1-pass target verification.
+// Node 0 is always the anchor token at base_pos with parent_idx[0] == -1.
+struct SpecTreeBatch {
+    static constexpr int MAX_NODES    = 32;
+    static constexpr int MAX_BRANCHES = 8;
+
+    int32_t n_nodes    = 0;
+    int32_t n_branches = 1;
+    int32_t tokens[MAX_NODES]      = {};
+    int32_t pos[MAX_NODES]         = {};
+    int32_t parent_idx[MAX_NODES]  = {};
+    int32_t depth[MAX_NODES]       = {}; // 0 for anchor, >=1 for drafts
+    int32_t n_seq_ids[MAX_NODES]   = {};
+    int32_t seq_ids[MAX_NODES][MAX_BRANCHES] = {};
+    int32_t primary_branch[MAX_NODES] = {}; // canonical branch id owning this node
+};
+
 class IDiffusionSpeculator {
 public:
     virtual ~IDiffusionSpeculator() = default;
@@ -72,9 +89,10 @@ public:
         const int32_t* toks,
         const int32_t* pos,
         int n_tokens,
-        int32_t seq_id = 0
+        int32_t seq_id = 0,
+        const int32_t* src_rows = nullptr
     ) {
-        (void)toks; (void)pos; (void)n_tokens; (void)seq_id;
+        (void)toks; (void)pos; (void)n_tokens; (void)seq_id; (void)src_rows;
     }
 
     // Online verification feedback for acceptance-aware adaptation (DiffuSpec ADL)
@@ -114,6 +132,20 @@ public:
     virtual LogitsView eval_custom_pos(const int32_t* toks, int n, const int32_t* custom_pos, bool want_all = true, int32_t seq_id = 0) {
         (void)custom_pos;
         return eval(toks, n, custom_pos ? custom_pos[0] : 0, want_all, seq_id);
+    }
+
+    // Evaluates a speculative tree batch in a single target forward pass using per-node seq_id bitsets.
+    virtual bool supports_tree_verify() const { return false; }
+    virtual LogitsView eval_tree(
+        const int32_t* tokens,
+        const int32_t* pos,
+        const int32_t* const* seq_ids,
+        const int32_t* n_seq_ids,
+        int n_nodes,
+        bool want_all = true
+    ) {
+        (void)tokens; (void)pos; (void)seq_ids; (void)n_seq_ids; (void)n_nodes; (void)want_all;
+        return LogitsView{};
     }
 
     virtual LogitsView eval_superpos(
@@ -275,6 +307,25 @@ public:
             out_lattice.push_back(c);
         }
         return !out_lattice.empty();
+    }
+
+    // Fused MTP KV-sync + initial draft + cost-aware early-stopped iterative rollout.
+    // Default implementation falls back to predict_nextn_lattice for mock/simple backends.
+    virtual bool mtp_sync_and_draft_lattice(
+        const int32_t* accepted_drafts,
+        int n_accepted,
+        int32_t bonus_token,
+        int32_t first_draft_pos,
+        int k_steps,
+        float p_min,
+        float margin_min,
+        float cost_ratio,
+        bool use_target_h_from_last_eval,
+        std::vector<DraftSlotCandidate>& out_lattice,
+        int32_t seq_id = 0
+    ) {
+        (void)accepted_drafts; (void)cost_ratio; (void)use_target_h_from_last_eval;
+        return predict_nextn_lattice(bonus_token, first_draft_pos + n_accepted, k_steps, p_min, margin_min, out_lattice, seq_id);
     }
 };
 

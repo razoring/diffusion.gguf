@@ -94,6 +94,10 @@ struct llama_context {
     void * get_logits_cuda_stream() const;
     int32_t get_logits_shards(llama_logits_shard_view * out_shards, int32_t max_shards) const;
     void set_skip_host_logits_copy(bool skip) { skip_host_logits_copy = skip; }
+    void set_skip_host_nextn_copy(bool skip)  { skip_host_nextn_copy  = skip; }
+    ggml_backend_t get_nextn_h_backend() const;
+    bool copy_nextn_h_to_tensor(ggml_backend_t dst_backend, ggml_tensor * dst_tensor, int64_t src_row_off, int64_t dst_row_off, int64_t n_rows) const;
+    void set_nextn_h_device_input(ggml_backend_t src_backend, const ggml_tensor * src_tensor, int64_t src_row_off);
 
     bool deltalog_configure(int32_t max_canvas_len, int32_t n_checkpoints);
     void deltalog_capture_prompt();
@@ -413,6 +417,10 @@ private:
     uint64_t active_bucket_key = 0;
     ggml_gallocr_t shared_galloc = nullptr;
     bool skip_host_logits_copy = false;
+    bool skip_host_nextn_copy  = false;
+    ggml_backend_t      nextn_h_dev_src_backend = nullptr;
+    const ggml_tensor * nextn_h_dev_src_tensor  = nullptr;
+    int64_t             nextn_h_dev_src_row_off = 0;
     bool deltalog_has_gpu = false;
     bool deltalog_has_cpu = false;
     std::vector<void *> deltalog_streams_by_dev;

@@ -8,6 +8,7 @@
 #include "diffusion/tokenizer.h"
 #include "kernels/diff_device.h"
 #include "kernels/reduce_logits.h"
+#include "kernels/spec_verify.h"
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -65,6 +66,7 @@ private:
     int d_reductions_dev_ = -1;
 #if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
     kernels::ReduceLogitsCudaWorkspace* logits_cuda_ws_ = nullptr;
+    kernels::SpecVerifyCudaWorkspace*   spec_verify_cuda_ws_ = nullptr;
 #endif
 
     std::deque<uint8_t> branch_history_100_;

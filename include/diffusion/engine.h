@@ -95,8 +95,11 @@ struct SpeculativeConfig {
     float   draft_margin_min = 0.0f;    // --draft-margin-min (Prophet top-2 margin cutoff; 0 = auto if enabled)
     bool    adaptive_draft_len = true;  // --spec-adl / --no-spec-adl (DiffuSpec ADL; only active when spec/MTP enabled)
     bool    candidate_path_search = true; // --spec-cps / --no-spec-cps (DFlash2/DiffuSpec Top-K path selection)
+    bool    tree_verify = true;         // --spec-tree / --no-spec-tree (Top-2 tree verify; only active when spec/MTP enabled)
+    bool    suffix_automaton = true;    // --spec-suffix / --no-spec-suffix (Tier-0 suffix matcher; only active when spec/MTP enabled)
+    int32_t spec_verify_max = 0;        // --spec-verify-max N (0 = auto, capped at 32; only active when spec/MTP enabled)
     std::string draft_split_mode;
-    std::string spec_type;              // --spec-type (none|draft-simple|draft-dflash|draft-eagle3|ngram-*)
+    std::string spec_type;              // --spec-type (none|draft-simple|draft-dflash|draft-eagle3|suffix|ngram-*)
     int32_t spec_ngram_size_n = 12;     // -ng / --spec-ngram-size-n
     int32_t spec_ngram_size_m = 48;     // --spec-ngram-size-m
     int32_t spec_ngram_min_hits = 1;    // --spec-ngram-min-hits

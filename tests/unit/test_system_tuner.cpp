@@ -504,8 +504,25 @@ int main() {
         const int share0 = std::stoi(b.tensor_split_str.substr(0, comma));
         const int share1 = std::stoi(b.tensor_split_str.substr(comma + 1));
         assert(share0 < share1);
+        // Verify MTP stays strictly OFF on qwen4exp unless user opts in!
+        assert(b.enable_mtp == false && p.enable_mtp == false && b.enable_spec_tree == false);
+
+        // 12b. Opt-in MTP on qwen4exp (large 248K vocab + hc=4 + QSA k-pool): auto-tunes nextn=3..4 and stays off SpecDec!
+        BackendConfig b_mtp;
+        b_mtp.n_ctx = 32768;
+        b_mtp.enable_mtp = true;
+        GenParams p_mtp;
+        p_mtp.enable_mtp = true;
+        ExplicitFlags f_mtp;
+        f_mtp.n_ctx = true;
+        f_mtp.enable_mtp = true;
+        auto_tune_system_with_profile(sys_dual, b_mtp, p_mtp, f_mtp, false, &m_35b);
+        assert(b_mtp.enable_mtp == true && p_mtp.enable_mtp == true);
+        assert(b_mtp.nextn >= 3 && b_mtp.nextn <= 4);
+        assert(p_mtp.speculative.is_enabled() == false);
+        assert(p_mtp.speculative.spec_verify_max >= b_mtp.nextn + 1);
     }
 
-    std::cout << "test_system_tuner PASSED (all 12 cases)\n";
+    std::cout << "test_system_tuner PASSED (all 13 cases)\n";
     return 0;
 }

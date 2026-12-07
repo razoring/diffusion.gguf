@@ -177,9 +177,14 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
     cparams.op_offload = config.op_offload;
     cparams.defrag_thold = config.defrag_thold;
     cparams.no_perf = config.no_perf;
-    cparams.n_seq_max = config.n_seq_max > 0 ? config.n_seq_max : 1;
     const bool is_recr_hybrid = llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_);
     cparams.n_seq_max = config.n_seq_max > 0 ? config.n_seq_max : 1;
+    if (config.enable_spec_tree && !is_recr_hybrid) {
+        cparams.n_seq_max = std::max<uint32_t>(cparams.n_seq_max, 8);
+        cparams.kv_unified = true;
+    }
+    tree_verify_supported_ = (!is_recr_hybrid && cparams.kv_unified && cparams.n_seq_max >= 8);
+    batch_n_seq_max_ = static_cast<int32_t>(cparams.n_seq_max);
     cparams.n_rs_seq = 0;
     cparams.deltalog_max_blocks = is_recr_hybrid ? 4 : 0;
     cparams.n_outputs_max = 64;
@@ -269,12 +274,22 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
         if (model_nextn > 0) {
             llama_context_params mtp_cparams = cparams;
             mtp_cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            mtp_cparams.n_seq_max = std::max<uint32_t>(1, config.n_seq_max > 0 ? config.n_seq_max : 1);
             mtp_cparams.n_batch = std::min(std::max(64, config.n_ubatch), 512);
             mtp_cparams.n_ubatch = mtp_cparams.n_batch;
             mtp_cparams.deltalog_max_blocks = 0;
             mtp_cparams.n_outputs_max = 16;
             mtp_ctx_ = llama_init_from_model(model_, mtp_cparams);
-            if (mtp_ctx_) {
+            if (mtp_h_dev_buf_) {
+        ggml_backend_buffer_free(mtp_h_dev_buf_);
+        mtp_h_dev_buf_ = nullptr;
+    }
+    if (mtp_h_ggml_ctx_) {
+        ggml_free(mtp_h_ggml_ctx_);
+        mtp_h_ggml_ctx_ = nullptr;
+        d_mtp_h_ = nullptr;
+    }
+    if (mtp_ctx_) {
                 llama_set_embeddings_nextn(ctx_, true, false);
                 llama_set_embeddings_nextn(mtp_ctx_, true, true);
                 mtp_enabled_ = true;
@@ -300,9 +315,35 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
                     llama_set_skip_host_logits_copy(mtp_ctx_, true);
                 }
 #endif
-                fprintf(stderr, "[mtp] Enabled NextN self-speculative heads (model_layers=%d, rollout=%d, mode=%s)\n",
+                // Allocate tiny device-resident h_nextn staging buffer for zero-PCIe GPU->GPU handoff.
+                if (config.n_gpu_layers > 0 && !mtp_chain_heads_ && n_embd_out_ > 0) {
+                    mtp_h_backend_ = llama_get_nextn_h_backend(mtp_ctx_);
+                    if (mtp_h_backend_) {
+                        constexpr int32_t kStageRows = 32;
+                        ggml_init_params gip{};
+                        gip.mem_size   = ggml_tensor_overhead() * 4;
+                        gip.mem_buffer = nullptr;
+                        gip.no_alloc   = true;
+                        mtp_h_ggml_ctx_ = ggml_init(gip);
+                        if (mtp_h_ggml_ctx_) {
+                            d_mtp_h_ = ggml_new_tensor_2d(mtp_h_ggml_ctx_, GGML_TYPE_F32, n_embd_out_, kStageRows);
+                            mtp_h_dev_buf_ = ggml_backend_alloc_ctx_tensors(mtp_h_ggml_ctx_, mtp_h_backend_);
+                            if (mtp_h_dev_buf_ && d_mtp_h_ && d_mtp_h_->data) {
+                                mtp_gpu_h_cap_ = kStageRows;
+                            } else {
+                                if (mtp_h_dev_buf_) { ggml_backend_buffer_free(mtp_h_dev_buf_); mtp_h_dev_buf_ = nullptr; }
+                                ggml_free(mtp_h_ggml_ctx_);
+                                mtp_h_ggml_ctx_ = nullptr;
+                                d_mtp_h_ = nullptr;
+                                mtp_h_backend_ = nullptr;
+                            }
+                        }
+                    }
+                }
+                fprintf(stderr, "[mtp] Enabled NextN self-speculative heads (model_layers=%d, rollout=%d, mode=%s, gpu_h=%s)\n",
                         mtp_model_layers_, mtp_nextn_,
-                        mtp_mem_shared_ ? "shared-kv" : (mtp_chain_heads_ ? "chained" : "iterative"));
+                        mtp_mem_shared_ ? "shared-kv" : (mtp_chain_heads_ ? "chained" : "iterative"),
+                        (d_mtp_h_ != nullptr) ? "ready" : "host");
             }
         }
     }
@@ -335,6 +376,15 @@ BackendLlama::~BackendLlama() {
         mtp_logits_cuda_ws_ = nullptr;
     }
 #endif
+    if (mtp_h_dev_buf_) {
+        ggml_backend_buffer_free(mtp_h_dev_buf_);
+        mtp_h_dev_buf_ = nullptr;
+    }
+    if (mtp_h_ggml_ctx_) {
+        ggml_free(mtp_h_ggml_ctx_);
+        mtp_h_ggml_ctx_ = nullptr;
+        d_mtp_h_ = nullptr;
+    }
     if (mtp_ctx_) {
         llama_free(mtp_ctx_);
         mtp_ctx_ = nullptr;
@@ -472,6 +522,52 @@ LogitsView BackendLlama::eval(const int32_t* toks, int n, int pos0, bool want_al
         }
         return LogitsView{row, n_vocab_, 1};
     }
+}
+
+LogitsView BackendLlama::eval_tree(
+    const int32_t* tokens,
+    const int32_t* pos,
+    const int32_t* const* seq_ids,
+    const int32_t* n_seq_ids,
+    int n_nodes,
+    bool want_all
+) {
+    if (!tokens || !pos || !seq_ids || !n_seq_ids || n_nodes <= 0) {
+        return LogitsView{};
+    }
+    if (n_nodes > batch_capacity_) {
+        llama_batch_free(batch_);
+        batch_ = llama_batch_init(n_nodes, 0, batch_n_seq_max_);
+        batch_capacity_ = n_nodes;
+    }
+    for (int i = 0; i < n_nodes; ++i) {
+        batch_.token[i] = tokens[i];
+        batch_.pos[i]   = pos[i];
+        const int ns    = std::min(n_seq_ids[i], batch_n_seq_max_);
+        batch_.n_seq_id[i] = ns;
+        for (int s = 0; s < ns; ++s) {
+            batch_.seq_id[i][s] = seq_ids[i][s];
+        }
+        batch_.logits[i] = (want_all || i == n_nodes - 1) ? 1 : 0;
+    }
+    batch_.n_tokens = n_nodes;
+
+    if (llama_decode(ctx_, batch_) != 0) {
+        throw std::runtime_error("llama_decode failed during tree verification");
+    }
+    last_decode_n_tokens_ = n_nodes;
+
+    if (skip_host_logits_copy_) {
+        if (!llama_get_logits_cuda_stream(ctx_)) {
+            llama_synchronize(ctx_);
+        }
+        return LogitsView{llama_get_logits_device_ptr(ctx_), n_vocab_, want_all ? n_nodes : 1};
+    }
+    const float* logits = want_all ? llama_get_logits(ctx_) : llama_get_logits_ith(ctx_, -1);
+    if (!logits) {
+        throw std::runtime_error("Failed to get output logits after tree verification");
+    }
+    return LogitsView{logits, n_vocab_, want_all ? n_nodes : 1};
 }
 
 LogitsView BackendLlama::eval_active(const int32_t* toks, int n, int pos0, const uint8_t* active_mask, int32_t seq_id) {
@@ -1023,6 +1119,10 @@ void BackendLlama::mtp_reset(int32_t seq_id) {
         mtp_pending_valid_[seq_id] = false;
         mtp_kv_synced_pos_[seq_id] = 0;
     }
+    // Re-enable host nextn copy during next prompt prefill; mtp_sync_prefix re-probes GPU->GPU handoff.
+    mtp_gpu_h_active_ = false;
+    if (ctx_)     llama_set_skip_host_nextn_copy(ctx_, false);
+    if (mtp_ctx_) llama_set_skip_host_nextn_copy(mtp_ctx_, false);
 }
 
 bool BackendLlama::mtp_sync_prefix(
@@ -1104,7 +1204,253 @@ bool BackendLlama::mtp_sync_prefix(
     std::memcpy(pend.data(), h_last, row_bytes);
     mtp_pending_valid_[seq_id] = true;
     mtp_kv_synced_pos_[seq_id] = pos[n_tokens - 1] + 1;
+
+    // Self-probe GPU->GPU h_nextn handoff once after prefill so decode can skip host h copies
+    if (d_mtp_h_ && mtp_h_backend_ && !mtp_chain_heads_) {
+        if (llama_copy_nextn_h_to_tensor(ctx_, mtp_h_backend_, d_mtp_h_, n_tokens - 1, 0, 1)) {
+            mtp_gpu_h_active_ = true;
+            llama_set_skip_host_nextn_copy(ctx_, true);
+            llama_set_skip_host_nextn_copy(mtp_ctx_, true);
+        } else {
+            mtp_gpu_h_active_ = false;
+            llama_set_skip_host_nextn_copy(ctx_, false);
+            llama_set_skip_host_nextn_copy(mtp_ctx_, false);
+        }
+    }
     return true;
+}
+
+bool BackendLlama::mtp_sync_and_draft_lattice(
+    const int32_t* accepted_drafts,
+    int n_accepted,
+    int32_t bonus_token,
+    int32_t first_draft_pos,
+    int k_steps,
+    float p_min,
+    float margin_min,
+    float cost_ratio,
+    bool use_target_h_from_last_eval,
+    std::vector<DraftSlotCandidate>& out_lattice,
+    int32_t seq_id
+) {
+    out_lattice.clear();
+    if (!has_mtp() || k_steps <= 0 || n_embd_out_ <= 0) return false;
+    if (n_accepted < 0) n_accepted = 0;
+
+    // Chained multi-head MTP (Step3.5 / HY-V3) uses existing host sync + chain path
+    if (mtp_chain_heads_) {
+        if (use_target_h_from_last_eval && n_accepted > 0 && accepted_drafts) {
+            std::vector<int32_t> sync_pos(static_cast<size_t>(n_accepted));
+            for (int i = 0; i < n_accepted; ++i) sync_pos[i] = first_draft_pos + i;
+            mtp_sync_prefix(accepted_drafts, sync_pos.data(), n_accepted, seq_id);
+        }
+        return predict_nextn_lattice(bonus_token, first_draft_pos + n_accepted, k_steps, p_min, margin_min, out_lattice, seq_id);
+    }
+
+    const int steps = std::min(k_steps, 16);
+    if (steps <= 0) return false;
+
+    const size_t row_bytes = static_cast<size_t>(n_embd_out_) * sizeof(float);
+    llama_memory_t mem_mtp = llama_get_memory(mtp_ctx_);
+
+    // Helper: reduce the single active logit row of mtp_ctx_ on GPU (or CPU fallback)
+    auto reduce_mtp_row = [&](int eval_row, kernels::LogitsReduction4& red) -> bool {
+        bool reduced_on_gpu = false;
+#if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
+        if (kernels::has_gpu_reduction()) {
+            llama_logits_shard_view shard_views[16];
+            const int32_t n_shards = llama_get_logits_shards(mtp_ctx_, shard_views, 16);
+            if (n_shards > 0) {
+                if (!mtp_logits_cuda_ws_) {
+                    mtp_logits_cuda_ws_ = kernels::reduce_logits_cuda_workspace_create();
+                }
+                if (mtp_logits_cuda_ws_) {
+                    kernels::LogitsShardInput inputs[16];
+                    for (int32_t s = 0; s < n_shards; ++s) {
+                        inputs[s].d_logits      = shard_views[s].device_ptr;
+                        inputs[s].n_vocab_shard = static_cast<size_t>(shard_views[s].vocab_count);
+                        inputs[s].vocab_offset  = shard_views[s].vocab_offset;
+                        inputs[s].device_id     = shard_views[s].device_id;
+                        inputs[s].cuda_stream   = shard_views[s].cuda_stream;
+                    }
+                    kernels::reduce_logits_cuda_shards_to_host(
+                        mtp_logits_cuda_ws_, inputs, static_cast<size_t>(n_shards),
+                        1, static_cast<size_t>(n_vocab_), &red);
+                    reduced_on_gpu = true;
+                }
+            }
+            if (!reduced_on_gpu) {
+                const float* d_logits = llama_get_logits_device_ptr(mtp_ctx_);
+                const int32_t dev_id  = llama_get_logits_device_id(mtp_ctx_);
+                if (d_logits != nullptr && dev_id >= 0) {
+                    if (!mtp_logits_cuda_ws_) {
+                        mtp_logits_cuda_ws_ = kernels::reduce_logits_cuda_workspace_create();
+                    }
+                    if (mtp_logits_cuda_ws_) {
+                        kernels::reduce_logits_cuda_top4_to_host(
+                            mtp_logits_cuda_ws_, d_logits, static_cast<size_t>(n_vocab_), 1,
+                            &red, dev_id, llama_get_logits_cuda_stream(mtp_ctx_));
+                        reduced_on_gpu = true;
+                    }
+                }
+            }
+        }
+#endif
+        if (!reduced_on_gpu) {
+            const float* logits = llama_get_logits_ith(mtp_ctx_, eval_row);
+            if (!logits) return false;
+            kernels::reduce_logits_cpu_top4(logits, static_cast<size_t>(n_vocab_), 1, &red);
+        }
+        return red.tok[0] >= 0;
+    };
+
+    // Fused step 0:
+    // - If use_target_h_from_last_eval && !mtp_mem_shared_: feed [accepted_drafts[0..a-1], bonus_token]
+    //   at [first_draft_pos .. first_draft_pos + a] paired with h_tgt[0..a] in ONE pass (logits only on last row).
+    // - If use_target_h_from_last_eval && mtp_mem_shared_: feed 1 token (h_tgt[a], bonus_token) at first_draft_pos + a.
+    // - If !use_target_h_from_last_eval: post-prefill anchor (h_stashed, bonus_token) at first_draft_pos.
+    const int n_fused = (use_target_h_from_last_eval && !mtp_mem_shared_) ? (n_accepted + 1) : 1;
+    const int32_t anchor_pos = use_target_h_from_last_eval ? (first_draft_pos + n_accepted) : first_draft_pos;
+
+    if (n_fused > mtp_batch_cap_) return false;
+
+    if (!mtp_mem_shared_) {
+        const int32_t rm_from = use_target_h_from_last_eval ? first_draft_pos : anchor_pos;
+        llama_memory_seq_rm(mem_mtp, seq_id, rm_from, -1);
+        const uint32_t req_kv = static_cast<uint32_t>(
+            std::min(n_ctx_, ((anchor_pos + steps + 16 + 255) / 256) * 256));
+        if (req_kv > mtp_min_n_kv_) {
+            mtp_min_n_kv_ = req_kv;
+            llama_kv_set_min_n_kv(mtp_ctx_, mtp_min_n_kv_);
+        }
+    }
+
+    if (n_fused > 1) {
+        for (int i = 0; i < n_accepted; ++i) {
+            mtp_batch_.token[i]     = accepted_drafts[i];
+            mtp_batch_.pos[i]       = first_draft_pos + i;
+            mtp_batch_.n_seq_id[i]  = 1;
+            mtp_batch_.seq_id[i][0] = seq_id;
+            mtp_batch_.logits[i]    = 0;
+        }
+        mtp_batch_.token[n_accepted]     = bonus_token;
+        mtp_batch_.pos[n_accepted]       = anchor_pos;
+        mtp_batch_.n_seq_id[n_accepted]  = 1;
+        mtp_batch_.seq_id[n_accepted][0] = seq_id;
+        mtp_batch_.logits[n_accepted]    = 1;
+    } else {
+        mtp_batch_.token[0]     = bonus_token;
+        mtp_batch_.pos[0]       = anchor_pos;
+        mtp_batch_.n_seq_id[0]  = 1;
+        mtp_batch_.seq_id[0][0] = seq_id;
+        mtp_batch_.logits[0]    = 1;
+    }
+    mtp_batch_.n_tokens = n_fused;
+
+    bool use_gpu_h = mtp_gpu_h_active_ && d_mtp_h_ && mtp_h_backend_ && (n_fused <= mtp_gpu_h_cap_);
+    if (use_gpu_h && use_target_h_from_last_eval) {
+        const int64_t src_off = mtp_mem_shared_ ? n_accepted : 0;
+        if (!llama_copy_nextn_h_to_tensor(ctx_, mtp_h_backend_, d_mtp_h_, src_off, 0, n_fused)) {
+            use_gpu_h = false;
+        }
+    }
+
+    if (use_gpu_h) {
+        llama_set_nextn_h_device_input(mtp_ctx_, mtp_h_backend_, d_mtp_h_, 0);
+        llama_batch dev_batch = mtp_batch_;
+        dev_batch.embd = nullptr;
+        if (llama_decode(mtp_ctx_, dev_batch) != 0) {
+            return false;
+        }
+    } else {
+        if (use_target_h_from_last_eval) {
+            const float* h_tgt = llama_get_embeddings_nextn(ctx_);
+            if (!h_tgt) return false;
+            const int64_t src_off = mtp_mem_shared_ ? n_accepted : 0;
+            std::memcpy(mtp_batch_.embd,
+                        h_tgt + static_cast<size_t>(src_off) * static_cast<size_t>(n_embd_out_),
+                        static_cast<size_t>(n_fused) * row_bytes);
+        } else {
+            const float* h_init = nullptr;
+            auto it_v = mtp_pending_valid_.find(seq_id);
+            if (it_v != mtp_pending_valid_.end() && it_v->second) {
+                auto it_h = mtp_pending_h_.find(seq_id);
+                if (it_h != mtp_pending_h_.end() && it_h->second.size() == static_cast<size_t>(n_embd_out_)) {
+                    h_init = it_h->second.data();
+                }
+            }
+            if (!h_init) h_init = llama_get_embeddings_nextn_ith(ctx_, -1);
+            if (!h_init) return false;
+            std::memcpy(mtp_batch_.embd, h_init, row_bytes);
+        }
+        if (llama_decode(mtp_ctx_, mtp_batch_) != 0) {
+            return false;
+        }
+    }
+
+    out_lattice.reserve(static_cast<size_t>(steps));
+    kernels::LogitsReduction4 red{};
+    if (!reduce_mtp_row(n_fused - 1, red)) {
+        return false;
+    }
+
+    auto make_cand = [](const kernels::LogitsReduction4& r) {
+        DraftSlotCandidate c;
+        for (int j = 0; j < 4; ++j) {
+            c.tok[j]  = (r.tok[j] >= 0) ? r.tok[j] : r.tok[0];
+            c.prob[j] = r.prob[j];
+        }
+        c.entropy = r.entropy_estimate;
+        c.margin  = std::max(0.0f, c.prob[0] - c.prob[1]);
+        return c;
+    };
+
+    DraftSlotCandidate cand = make_cand(red);
+    out_lattice.push_back(cand);
+    float p_surv = cand.prob[0];
+    int32_t cur_tok = cand.tok[0];
+
+    // Iterative steps 1..steps-1 with BEFORE-launch cost-aware & Prophet early stopping
+    for (int step = 1; step < steps; ++step) {
+        // Gate BEFORE paying for the next MTP lm_head forward pass
+        if (cost_ratio > 0.0f && p_surv < cost_ratio * 1.35f) break;
+        if (p_min > 0.0f && cand.prob[0] < p_min) break;
+        if (margin_min > 0.0f && cand.margin < margin_min) break;
+        if (p_surv < 0.12f) break;
+
+        mtp_batch_.token[0]     = cur_tok;
+        mtp_batch_.pos[0]       = anchor_pos + step;
+        mtp_batch_.n_seq_id[0]  = 1;
+        mtp_batch_.seq_id[0][0] = seq_id;
+        mtp_batch_.logits[0]    = 1;
+        mtp_batch_.n_tokens     = 1;
+
+        bool step_gpu_h = use_gpu_h &&
+                          llama_copy_nextn_h_to_tensor(mtp_ctx_, mtp_h_backend_, d_mtp_h_, 0, 0, 1);
+        if (step_gpu_h) {
+            llama_set_nextn_h_device_input(mtp_ctx_, mtp_h_backend_, d_mtp_h_, 0);
+            llama_batch dev_batch = mtp_batch_;
+            dev_batch.embd = nullptr;
+            if (llama_decode(mtp_ctx_, dev_batch) != 0) break;
+        } else {
+            const int prev_eval_row = (step == 1) ? (n_fused - 1) : 0;
+            const float* next_h = llama_get_embeddings_nextn_ith(mtp_ctx_, prev_eval_row);
+            if (!next_h) break;
+            std::memcpy(mtp_batch_.embd, next_h, row_bytes);
+            if (llama_decode(mtp_ctx_, mtp_batch_) != 0) break;
+        }
+
+        kernels::LogitsReduction4 step_red{};
+        if (!reduce_mtp_row(0, step_red)) break;
+
+        cand = make_cand(step_red);
+        out_lattice.push_back(cand);
+        p_surv *= cand.prob[0];
+        cur_tok = cand.tok[0];
+    }
+
+    mtp_kv_synced_pos_[seq_id] = anchor_pos + 1;
+    return !out_lattice.empty();
 }
 
 bool BackendLlama::predict_nextn_lattice(

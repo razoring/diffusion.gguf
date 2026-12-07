@@ -1,6 +1,7 @@
 #pragma once
 
 #include "diffusion/backend.h"
+#include "ggml-backend.h"
 #include "ggml-cuda.h"
 #include "kernels/reduce_logits.h"
 #include "llama.h"
@@ -23,6 +24,7 @@ struct BackendConfig {
     bool swa_full = true;
     bool kv_unified = true;
     bool enable_mtp = false; // Strictly OFF by default
+    bool enable_spec_tree = false; // Strictly OFF unless user opted into SpecDec tree verify
     int32_t nextn = 0;
     bool no_perf = true;
     bool no_warmup = false;
@@ -124,6 +126,15 @@ public:
     LogitsView eval(const int32_t* toks, int n, int pos0, bool want_all, int32_t seq_id = 0) override;
     LogitsView eval_active(const int32_t* toks, int n, int pos0, const uint8_t* active_mask, int32_t seq_id = 0) override;
     LogitsView eval_custom_pos(const int32_t* toks, int n, const int32_t* custom_pos, bool want_all = true, int32_t seq_id = 0) override;
+    bool supports_tree_verify() const override { return tree_verify_supported_; }
+    LogitsView eval_tree(
+        const int32_t* tokens,
+        const int32_t* pos,
+        const int32_t* const* seq_ids,
+        const int32_t* n_seq_ids,
+        int n_nodes,
+        bool want_all = true
+    ) override;
     LogitsView eval_superpos(
         const int32_t* tok1,
         const int32_t* tok2,
@@ -225,6 +236,19 @@ public:
         std::vector<DraftSlotCandidate>& out_lattice,
         int32_t seq_id = 0
     ) override;
+    bool mtp_sync_and_draft_lattice(
+        const int32_t* accepted_drafts,
+        int n_accepted,
+        int32_t bonus_token,
+        int32_t first_draft_pos,
+        int k_steps,
+        float p_min,
+        float margin_min,
+        float cost_ratio,
+        bool use_target_h_from_last_eval,
+        std::vector<DraftSlotCandidate>& out_lattice,
+        int32_t seq_id = 0
+    ) override;
 
     llama_model* raw_model() const { return model_; }
     llama_context* raw_context() const { return ctx_; }
@@ -248,6 +272,14 @@ private:
     std::vector<float> mtp_cur_h_;
     std::vector<float> mtp_chain_h_;
     uint32_t mtp_min_n_kv_ = 0;
+    ggml_backend_t        mtp_h_backend_    = nullptr;
+    ggml_context*         mtp_h_ggml_ctx_   = nullptr;
+    ggml_backend_buffer_t mtp_h_dev_buf_    = nullptr;
+    ggml_tensor*          d_mtp_h_          = nullptr;
+    int32_t               mtp_gpu_h_cap_    = 0;
+    bool                  mtp_gpu_h_active_ = false;
+    bool                  tree_verify_supported_ = false;
+    int32_t               batch_n_seq_max_  = 1;
 #if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
     kernels::ReduceLogitsCudaWorkspace* mtp_logits_cuda_ws_ = nullptr;
 #endif

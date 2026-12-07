@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace diffusion {
@@ -18,6 +19,7 @@ class DiffusionSpeculator : public IDiffusionSpeculator {
 public:
     enum class DraftMode {
         NONE = 0,
+        SUFFIX_ONLY,
         NGRAM_ONLY,
         AR_MODEL,
         DFLASH,
@@ -54,7 +56,8 @@ public:
         const int32_t* toks,
         const int32_t* pos,
         int n_tokens,
-        int32_t seq_id = 0
+        int32_t seq_id = 0,
+        const int32_t* src_rows = nullptr
     ) override;
     void on_feedback(int drafted, int accepted, int32_t seq_id = 0) override;
     bool is_block_parallel() const override { return mode_ == DraftMode::DFLASH; }
@@ -73,7 +76,24 @@ public:
         const std::function<float(int, int32_t, int32_t)>& pair_bonus = nullptr
     );
 
+    // Builds a compact Top-2 speculative tree (W <= max_nodes <= 32, B <= max_branches <= 8)
+    // from a candidate lattice by forking at the highest expected-gain low-margin positions.
+    static void build_compact_tree(
+        int32_t anchor_tok,
+        int32_t base_pos,
+        const std::vector<DraftSlotCandidate>& lattice,
+        int32_t max_nodes,
+        int32_t max_branches,
+        SpecTreeBatch& out_tree
+    );
+
 private:
+    int propose_suffix(
+        const std::vector<int32_t>& prefix,
+        int n_max,
+        std::vector<DraftSlotCandidate>& out_lattice
+    );
+    void index_suffix_range(size_t from_idx);
     bool init_feature_draft(const BackendConfig& target_cfg);
     int propose_dflash(
         const std::vector<int32_t>& prefix,
@@ -130,12 +150,22 @@ private:
     std::vector<float> eagle3_last_g_;
     int32_t feature_kv_synced_pos_ = 0;
 
-    // N-gram lookup cache
+    // N-gram lookup cache & Tier-0 rolling suffix-hash automaton
+    struct SuffixEntry {
+        uint32_t latest = UINT32_MAX;
+        uint32_t prev   = UINT32_MAX;
+    };
     bool use_ngram_cache_ = false;
+    bool use_suffix_automaton_ = false;
     common_ngram_cache nc_context_;
     common_ngram_cache nc_dynamic_;
     common_ngram_cache nc_static_;
     size_t nc_context_cursor_ = 0;
+    size_t suffix_indexed_cursor_ = 0;
+    std::unordered_map<uint64_t, SuffixEntry> suffix_map_4_;
+    std::unordered_map<uint64_t, SuffixEntry> suffix_map_6_;
+    std::unordered_map<uint64_t, SuffixEntry> suffix_map_8_;
+    std::unordered_map<uint64_t, SuffixEntry> suffix_map_12_;
 
     // Telemetry
     int total_drafted_ = 0;

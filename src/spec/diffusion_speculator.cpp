@@ -57,7 +57,121 @@ static DraftSlotCandidate reduction_to_candidate(const kernels::LogitsReduction4
     return cand;
 }
 
+static inline uint64_t hash_tok_ngram(const int32_t* data, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL ^ (static_cast<uint64_t>(len) * 0x9e3779b97f4a7c15ULL);
+    for (size_t i = 0; i < len; ++i) {
+        uint64_t x = static_cast<uint64_t>(static_cast<uint32_t>(data[i]));
+        h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h *= 0x100000001b3ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h;
+}
+
 } // namespace
+
+void DiffusionSpeculator::build_compact_tree(
+    int32_t anchor_tok,
+    int32_t base_pos,
+    const std::vector<DraftSlotCandidate>& lattice,
+    int32_t max_nodes,
+    int32_t max_branches,
+    SpecTreeBatch& out_tree
+) {
+    out_tree = SpecTreeBatch{};
+    const int32_t cap_nodes = std::clamp(max_nodes, 1, SpecTreeBatch::MAX_NODES);
+    const int32_t cap_branches = std::clamp(max_branches, 1, SpecTreeBatch::MAX_BRANCHES);
+
+    // Node 0: anchor token at base_pos on branch 0
+    out_tree.n_nodes           = 1;
+    out_tree.n_branches        = 1;
+    out_tree.tokens[0]         = anchor_tok;
+    out_tree.pos[0]            = base_pos;
+    out_tree.parent_idx[0]     = -1;
+    out_tree.depth[0]          = 0;
+    out_tree.n_seq_ids[0]      = 1;
+    out_tree.seq_ids[0][0]     = 0;
+    out_tree.primary_branch[0] = 0;
+
+    if (lattice.empty() || cap_nodes <= 1) return;
+
+    // 1. Main greedy spine (branch 0): nodes 1..L_chain
+    const int32_t L_chain = std::min<int32_t>(static_cast<int32_t>(lattice.size()), cap_nodes - 1);
+    for (int32_t i = 0; i < L_chain; ++i) {
+        const int32_t u = out_tree.n_nodes++;
+        out_tree.tokens[u]         = lattice[static_cast<size_t>(i)].tok[0];
+        out_tree.pos[u]            = base_pos + i + 1;
+        out_tree.parent_idx[u]     = i; // previous spine node
+        out_tree.depth[u]          = i + 1;
+        out_tree.n_seq_ids[u]      = 1;
+        out_tree.seq_ids[u][0]     = 0;
+        out_tree.primary_branch[u] = 0;
+    }
+
+    if (cap_branches <= 1 || out_tree.n_nodes >= cap_nodes) return;
+
+    // 2. Rank fork candidates along the spine by expected gain = p_surv(t) * prob[1]
+    struct ForkCand {
+        int32_t spine_idx; // lattice index t in [0..L_chain-1], parent node is t
+        float   gain;
+    };
+    std::vector<ForkCand> forks;
+    forks.reserve(static_cast<size_t>(L_chain));
+    float p_surv = 1.0f;
+    for (int32_t t = 0; t < L_chain; ++t) {
+        const auto& slot = lattice[static_cast<size_t>(t)];
+        if (slot.tok[1] >= 0 && slot.tok[1] != slot.tok[0] && slot.prob[1] >= 0.08f && slot.margin < 0.70f) {
+            forks.push_back({ t, p_surv * slot.prob[1] });
+        }
+        p_surv *= std::clamp(slot.prob[0], 0.05f, 1.0f);
+    }
+    std::sort(forks.begin(), forks.end(), [](const ForkCand& a, const ForkCand& b) {
+        return a.gain > b.gain;
+    });
+
+    // 3. Attach Top-2 alternative branches within node & branch budgets
+    for (const auto& fc : forks) {
+        if (out_tree.n_branches >= cap_branches || out_tree.n_nodes >= cap_nodes) break;
+        const int32_t branch_id = out_tree.n_branches++;
+        const int32_t t         = fc.spine_idx;
+        const auto& slot        = lattice[static_cast<size_t>(t)];
+
+        // Share ancestor spine nodes [0..t] with branch_id
+        for (int32_t anc = 0; anc <= t; ++anc) {
+            int32_t& ns = out_tree.n_seq_ids[anc];
+            if (ns < SpecTreeBatch::MAX_BRANCHES) {
+                out_tree.seq_ids[anc][ns++] = branch_id;
+            }
+        }
+
+        // Fork node for tok[1] at pos = base_pos + t + 1
+        const int32_t u = out_tree.n_nodes++;
+        out_tree.tokens[u]         = slot.tok[1];
+        out_tree.pos[u]            = base_pos + t + 1;
+        out_tree.parent_idx[u]     = t;
+        out_tree.depth[u]          = t + 1;
+        out_tree.n_seq_ids[u]      = 1;
+        out_tree.seq_ids[u][0]     = branch_id;
+        out_tree.primary_branch[u] = branch_id;
+
+        // Optional 1-token continuation on the alternative branch if budget permits
+        if (out_tree.n_nodes < cap_nodes && t + 1 < L_chain) {
+            const auto& next_slot = lattice[static_cast<size_t>(t + 1)];
+            if (next_slot.tok[0] >= 0 && next_slot.prob[0] >= 0.35f) {
+                const int32_t v = out_tree.n_nodes++;
+                out_tree.tokens[v]         = next_slot.tok[0];
+                out_tree.pos[v]            = base_pos + t + 2;
+                out_tree.parent_idx[v]     = u;
+                out_tree.depth[v]          = t + 2;
+                out_tree.n_seq_ids[v]      = 1;
+                out_tree.seq_ids[v][0]     = branch_id;
+                out_tree.primary_branch[v] = branch_id;
+            }
+        }
+    }
+}
 
 void DiffusionSpeculator::select_coherent_candidate_path(
     int32_t anchor_tok,
@@ -170,6 +284,18 @@ DiffusionSpeculator::DiffusionSpeculator(
 ) : cfg_(cfg), target_backend_(target_backend) {
     if (!cfg_.is_enabled()) {
         return;
+    }
+
+    const bool has_suffix_spec =
+        cfg_.suffix_automaton ||
+        cfg_.spec_type == "suffix" ||
+        cfg_.spec_type == "suffix-automaton";
+
+    if (has_suffix_spec) {
+        use_suffix_automaton_ = true;
+        if (cfg_.spec_type == "suffix" || cfg_.spec_type == "suffix-automaton") {
+            mode_ = DraftMode::SUFFIX_ONLY;
+        }
     }
 
     const bool has_ngram_spec =
@@ -374,13 +500,18 @@ DiffusionSpeculator::~DiffusionSpeculator() {
 }
 
 bool DiffusionSpeculator::is_ready() const {
-    return (draft_ctx_ != nullptr) || (draft_backend_ != nullptr) || use_ngram_cache_;
+    return (draft_ctx_ != nullptr) || (draft_backend_ != nullptr) || use_ngram_cache_ || use_suffix_automaton_;
 }
 
 void DiffusionSpeculator::reset_sequence(int32_t seq_id) {
     draft_kv_tokens_.clear();
     observed_tokens_.clear();
     nc_context_cursor_ = 0;
+    suffix_indexed_cursor_ = 0;
+    suffix_map_4_.clear();
+    suffix_map_6_.clear();
+    suffix_map_8_.clear();
+    suffix_map_12_.clear();
     feature_kv_synced_pos_ = 0;
     eagle3_last_g_.clear();
     draft_min_n_kv_ = 0;
@@ -397,19 +528,100 @@ void DiffusionSpeculator::reset_sequence(int32_t seq_id) {
     }
 }
 
-void DiffusionSpeculator::observe(const std::vector<int32_t>& tokens) {
-    if (!use_ngram_cache_ || tokens.empty()) return;
-    observed_tokens_.insert(observed_tokens_.end(), tokens.begin(), tokens.end());
-    const int n_new = static_cast<int>(observed_tokens_.size() - nc_context_cursor_);
-    if (n_new > 0 && observed_tokens_.size() >= 4) {
-        const int n_min = 2;
-        const int n_max = std::clamp(cfg_.spec_ngram_size_n, 4, 16);
-        std::vector<llama_token> data(observed_tokens_.begin(), observed_tokens_.end());
-        common_ngram_cache_update(nc_context_, n_min, n_max, data, n_new, false);
-        if (!cfg_.lookup_cache_dynamic.empty()) {
-            common_ngram_cache_update(nc_dynamic_, n_min, n_max, data, n_new, false);
+void DiffusionSpeculator::index_suffix_range(size_t from_idx) {
+    const size_t n = observed_tokens_.size();
+    auto insert_k = [](std::unordered_map<uint64_t, SuffixEntry>& m, uint64_t h, uint32_t end_pos) {
+        auto& e = m[h];
+        if (e.latest != end_pos) {
+            e.prev   = e.latest;
+            e.latest = end_pos;
         }
-        nc_context_cursor_ = observed_tokens_.size();
+    };
+    const size_t start = std::max<size_t>(from_idx, 3);
+    for (size_t e = start; e < n; ++e) {
+        if (e + 1 >= 4)  insert_k(suffix_map_4_,  hash_tok_ngram(observed_tokens_.data() + e - 3,  4),  static_cast<uint32_t>(e));
+        if (e + 1 >= 6)  insert_k(suffix_map_6_,  hash_tok_ngram(observed_tokens_.data() + e - 5,  6),  static_cast<uint32_t>(e));
+        if (e + 1 >= 8)  insert_k(suffix_map_8_,  hash_tok_ngram(observed_tokens_.data() + e - 7,  8),  static_cast<uint32_t>(e));
+        if (e + 1 >= 12) insert_k(suffix_map_12_, hash_tok_ngram(observed_tokens_.data() + e - 11, 12), static_cast<uint32_t>(e));
+    }
+    suffix_indexed_cursor_ = n;
+}
+
+int DiffusionSpeculator::propose_suffix(
+    const std::vector<int32_t>& prefix,
+    int n_max,
+    std::vector<DraftSlotCandidate>& out_lattice
+) {
+    if (!use_suffix_automaton_ || prefix.size() < 4 || observed_tokens_.size() < 5 || n_max <= 0) {
+        return 0;
+    }
+    const size_t P = prefix.size();
+    const size_t obs_n = observed_tokens_.size();
+
+    auto try_k = [&](const std::unordered_map<uint64_t, SuffixEntry>& mp, size_t k) -> int {
+        if (P < k || mp.empty()) return 0;
+        const int32_t* needle = prefix.data() + (P - k);
+        const uint64_t h = hash_tok_ngram(needle, k);
+        auto it = mp.find(h);
+        if (it == mp.end()) return 0;
+
+        const uint32_t candidates[2] = { it->second.latest, it->second.prev };
+        for (uint32_t end_pos : candidates) {
+            if (end_pos == UINT32_MAX) continue;
+            if (static_cast<size_t>(end_pos) + 1 >= obs_n) continue;
+            // Avoid self-matching the exact live tail of prefix
+            if (static_cast<size_t>(end_pos) + 1 == P) continue;
+            if (static_cast<size_t>(end_pos) + 1 < k) continue;
+            const int32_t* hay = observed_tokens_.data() + (static_cast<size_t>(end_pos) + 1 - k);
+            if (std::memcmp(hay, needle, k * sizeof(int32_t)) != 0) continue;
+
+            const size_t avail = obs_n - (static_cast<size_t>(end_pos) + 1);
+            const int take = std::min<int>(std::min<int>(n_max, 24), static_cast<int>(avail));
+            if (take <= 0) continue;
+
+            out_lattice.clear();
+            out_lattice.reserve(static_cast<size_t>(take));
+            const float base_conf = (k >= 12) ? 0.94f : ((k >= 8) ? 0.90f : ((k >= 6) ? 0.86f : 0.80f));
+            for (int i = 0; i < take; ++i) {
+                DraftSlotCandidate cand{};
+                const float conf = std::clamp(base_conf - 0.015f * static_cast<float>(i), 0.50f, 0.96f);
+                cand.tok[0]  = observed_tokens_[static_cast<size_t>(end_pos) + 1 + static_cast<size_t>(i)];
+                cand.prob[0] = conf;
+                cand.margin  = conf * 0.85f;
+                cand.entropy = 1.0f - conf;
+                out_lattice.push_back(cand);
+            }
+            return take;
+        }
+        return 0;
+    };
+
+    if (int n = try_k(suffix_map_12_, 12); n > 0) return n;
+    if (int n = try_k(suffix_map_8_,  8);  n > 0) return n;
+    if (int n = try_k(suffix_map_6_,  6);  n > 0) return n;
+    if (int n = try_k(suffix_map_4_,  4);  n > 0) return n;
+    return 0;
+}
+
+void DiffusionSpeculator::observe(const std::vector<int32_t>& tokens) {
+    if ((!use_ngram_cache_ && !use_suffix_automaton_) || tokens.empty()) return;
+    const size_t prev_sz = observed_tokens_.size();
+    observed_tokens_.insert(observed_tokens_.end(), tokens.begin(), tokens.end());
+    if (use_suffix_automaton_) {
+        index_suffix_range(prev_sz);
+    }
+    if (use_ngram_cache_) {
+        const int n_new = static_cast<int>(observed_tokens_.size() - nc_context_cursor_);
+        if (n_new > 0 && observed_tokens_.size() >= 4) {
+            const int n_min = 2;
+            const int n_max = std::clamp(cfg_.spec_ngram_size_n, 4, 16);
+            std::vector<llama_token> data(observed_tokens_.begin(), observed_tokens_.end());
+            common_ngram_cache_update(nc_context_, n_min, n_max, data, n_new, false);
+            if (!cfg_.lookup_cache_dynamic.empty()) {
+                common_ngram_cache_update(nc_dynamic_, n_min, n_max, data, n_new, false);
+            }
+            nc_context_cursor_ = observed_tokens_.size();
+        }
     }
 }
 
@@ -422,7 +634,8 @@ void DiffusionSpeculator::on_target_eval(
     const int32_t* toks,
     const int32_t* pos,
     int n_tokens,
-    int32_t seq_id
+    int32_t seq_id,
+    const int32_t* src_rows
 ) {
     if (!draft_ctx_ || !target_backend_ || !target_backend_->raw_context() || n_tokens <= 0 || !pos) {
         return;
@@ -464,8 +677,9 @@ void DiffusionSpeculator::on_target_eval(
                 const float* layer = llama_get_embeddings_layer_inp(ctx_tgt, static_cast<uint32_t>(target_layer_ids_[k]));
                 if (!layer) return;
                 for (int32_t i = 0; i < n_chunk; ++i) {
+                    const int32_t srow = src_rows ? src_rows[offset + i] : (offset + i);
                     float* dst = features_buf_.data() + static_cast<size_t>(i) * n_embd_enc_ + static_cast<size_t>(k) * n_embd_tgt_;
-                    const float* src = layer + static_cast<size_t>(offset + i) * n_embd_tgt_;
+                    const float* src = layer + static_cast<size_t>(srow) * n_embd_tgt_;
                     std::memcpy(dst, src, static_cast<size_t>(n_embd_tgt_) * sizeof(float));
                 }
             }
@@ -509,8 +723,9 @@ void DiffusionSpeculator::on_target_eval(
             const float* layer = llama_get_embeddings_layer_inp(ctx_tgt, static_cast<uint32_t>(target_layer_ids_[k]));
             if (!layer) return;
             for (int32_t i = 0; i < n_tokens; ++i) {
+                const int32_t srow = src_rows ? src_rows[i] : i;
                 float* dst = features_buf_.data() + static_cast<size_t>(i) * n_embd_enc_ + static_cast<size_t>(k) * n_embd_tgt_;
-                const float* src = layer + static_cast<size_t>(i) * n_embd_tgt_;
+                const float* src = layer + static_cast<size_t>(srow) * n_embd_tgt_;
                 std::memcpy(dst, src, static_cast<size_t>(n_embd_tgt_) * sizeof(float));
             }
         }
@@ -638,18 +853,55 @@ int DiffusionSpeculator::propose_dflash(
         out_lattice.push_back(cand);
     }
 
-    // DFlash2 low-rank bilinear candidate path selector (or training-free CPS fallback)
+    // DFlash2 batched low-rank bilinear candidate path selector (or training-free CPS fallback)
     if (cfg_.candidate_path_search && !out_lattice.empty()) {
         if (dflash2_sel_rank_ > 0) {
             const float* h_ctx_all = llama_get_embeddings_nextn(draft_ctx_);
             const uint32_t rank = dflash2_sel_rank_;
-            auto dflash2_bonus = [&](int pos_idx, int32_t pred_tok, int32_t succ_tok) -> float {
+            const int L = static_cast<int>(out_lattice.size());
+            // Precompute all L transition score matrices in batched 4x4 calls (16x fewer FFI/dequant calls)
+            std::vector<float> trans_scores(static_cast<size_t>(L) * 16, 0.0f);
+            std::vector<uint8_t> trans_valid(static_cast<size_t>(L), 0);
+            for (int pos_idx = 0; pos_idx < L; ++pos_idx) {
                 const float* h_ctx = h_ctx_all ? (h_ctx_all + static_cast<size_t>(pos_idx) * rank) : nullptr;
-                float score = 0.0f;
-                if (llama_model_dflash2_score_transitions(draft_model_, h_ctx, &pred_tok, 1, &succ_tok, 1, &score)) {
-                    return score;
+                int32_t pred_toks[4];
+                int32_t succ_toks[4];
+                int32_t n_pred = (pos_idx == 0) ? 1 : 4;
+                if (pos_idx == 0) {
+                    pred_toks[0] = prefix.back();
+                } else {
+                    for (int p = 0; p < 4; ++p) {
+                        pred_toks[p] = (out_lattice[static_cast<size_t>(pos_idx - 1)].tok[p] >= 0)
+                            ? out_lattice[static_cast<size_t>(pos_idx - 1)].tok[p]
+                            : out_lattice[static_cast<size_t>(pos_idx - 1)].tok[0];
+                    }
                 }
-                return 0.0f;
+                for (int c = 0; c < 4; ++c) {
+                    succ_toks[c] = (out_lattice[static_cast<size_t>(pos_idx)].tok[c] >= 0)
+                        ? out_lattice[static_cast<size_t>(pos_idx)].tok[c]
+                        : out_lattice[static_cast<size_t>(pos_idx)].tok[0];
+                }
+                if (llama_model_dflash2_score_transitions(
+                        draft_model_, h_ctx, pred_toks, n_pred, succ_toks, 4,
+                        trans_scores.data() + static_cast<size_t>(pos_idx) * 16)) {
+                    trans_valid[static_cast<size_t>(pos_idx)] = 1;
+                }
+            }
+            auto dflash2_bonus = [&](int pos_idx, int32_t pred_tok, int32_t succ_tok) -> float {
+                if (pos_idx < 0 || pos_idx >= L || !trans_valid[static_cast<size_t>(pos_idx)]) return 0.0f;
+                int p_i = 0;
+                if (pos_idx > 0) {
+                    const auto& prev_slot = out_lattice[static_cast<size_t>(pos_idx - 1)];
+                    for (int p = 0; p < 4; ++p) {
+                        if (prev_slot.tok[p] == pred_tok) { p_i = p; break; }
+                    }
+                }
+                int c_i = 0;
+                const auto& cur_slot = out_lattice[static_cast<size_t>(pos_idx)];
+                for (int c = 0; c < 4; ++c) {
+                    if (cur_slot.tok[c] == succ_tok) { c_i = c; break; }
+                }
+                return trans_scores[static_cast<size_t>(pos_idx) * 16 + static_cast<size_t>(p_i) * 4 + static_cast<size_t>(c_i)];
             };
             select_coherent_candidate_path(prefix.back(), out_lattice, dflash2_bonus);
         } else {
@@ -811,7 +1063,17 @@ int DiffusionSpeculator::propose_lattice(
         return 0;
     }
 
-    const int target_n = (cfg_.draft_max > 0) ? std::min(n_max, cfg_.draft_max) : std::min(n_max, 4);
+    const int target_n = (cfg_.draft_max > 0)
+        ? std::min(n_max, cfg_.draft_max)
+        : std::min(n_max, (mode_ == DraftMode::DFLASH) ? std::max(1, dflash_block_size_ - 1) : 16);
+
+    // 0. Tier-0 rolling suffix-hash automaton (<5 us, 0 GPU cost on verbatim prompt/output spans!)
+    if (use_suffix_automaton_) {
+        const int n_sfx = propose_suffix(prefix, target_n, out_lattice);
+        if (n_sfx > 0) {
+            return n_sfx;
+        }
+    }
 
     // 1. N-gram lookup cache drafting (zero GPU latency when hit!)
     if (use_ngram_cache_ && (!nc_context_.empty() || !nc_dynamic_.empty() || !nc_static_.empty())) {

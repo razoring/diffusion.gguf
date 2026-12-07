@@ -772,8 +772,10 @@ void ggml_cuda_deltalog_prepare_blocks(
         ctrl_tmp.plans[j].from_pos   = best_pos;
         ctrl_tmp.plans[j].to_pos     = p_start;
         ctrl_tmp.plans[j].cache_slot = -1;
-        // Cache replayed state if replay span >= 8 tokens so subsequent blocks start at p_start with 0 replay!
-        if (p_start - best_pos >= 8) {
+        // Cache replayed state so subsequent passes start near p_start with minimal replay
+        // (n_blocks == 1 is sequential speculative verify: cache every >=2 tokens for near-0 replay).
+        const int32_t cache_thresh = (n_blocks == 1) ? 2 : 8;
+        if (p_start - best_pos >= cache_thresh) {
             int32_t cslot = -1;
             for (int c = 0; c < g.n_chk; ++c) {
                 if (!pinned_chk[c] && (g.chk_pos[c] < 0 || g.chk_dirty[c])) { cslot = c; break; }

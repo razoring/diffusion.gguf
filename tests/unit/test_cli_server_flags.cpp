@@ -232,8 +232,45 @@ int main() {
         CHECK(p1.speculative.draft_cache_type_k == "q8_0" && f1.draft_cache_type_k);
         CHECK(p1.speculative.draft_cache_type_v == "q8_0" && f1.draft_cache_type_v);
         CHECK(b1.enable_mtp == false);
+        CHECK(b1.enable_spec_tree == true);
     }
 
-    std::cout << "test_cli_server_flags PASSED (all 5 cases)\n";
+    // 6. SpecTree / SpecSuffix / SpecVerifyMax non-activating guard + standalone --spec-type suffix
+    {
+        std::vector<std::string> s0;
+        std::vector<char*> argv0;
+        make_argv({"diffusion-cli", "-m", "dummy.gguf", "--no-spec-tree", "--no-spec-suffix", "--spec-verify-max", "24"}, s0, argv0);
+        BackendConfig b0;
+        GenParams p0;
+        os::ExplicitFlags f0;
+        CliOptions c0;
+        std::string err0;
+        CHECK(parse_diffusion_args(static_cast<int>(argv0.size()), argv0.data(), DiffusionTarget::CLI,
+                                   b0, p0, f0, &c0, nullptr, err0));
+        CHECK(p0.speculative.is_enabled() == false);
+        CHECK(b0.enable_mtp == false);
+        CHECK(b0.enable_spec_tree == false);
+        CHECK(p0.speculative.tree_verify == false && f0.spec_tree);
+        CHECK(p0.speculative.suffix_automaton == false && f0.spec_suffix);
+        CHECK(p0.speculative.spec_verify_max == 24 && f0.spec_verify_max);
+
+        std::vector<std::string> s1;
+        std::vector<char*> argv1;
+        make_argv({"diffusion-cli", "-m", "dummy.gguf", "--spec-type", "suffix", "--spec-verify-max", "16"}, s1, argv1);
+        BackendConfig b1;
+        GenParams p1;
+        os::ExplicitFlags f1;
+        CliOptions c1;
+        std::string err1;
+        CHECK(parse_diffusion_args(static_cast<int>(argv1.size()), argv1.data(), DiffusionTarget::CLI,
+                                   b1, p1, f1, &c1, nullptr, err1));
+        CHECK(p1.speculative.is_enabled() == true);
+        CHECK(p1.speculative.spec_type == "suffix");
+        CHECK(p1.speculative.spec_verify_max == 16);
+        CHECK(b1.enable_spec_tree == true);
+        CHECK(b1.enable_mtp == false);
+    }
+
+    std::cout << "test_cli_server_flags PASSED (all 6 cases)\n";
     return 0;
 }

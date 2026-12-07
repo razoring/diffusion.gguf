@@ -59,7 +59,10 @@ See [deploy.txt](deploy.txt) for additional launch presets.
 
 - **Zero Token Locking**: No `SOFT_LOCKED` or `HARD_LOCKED` token states. Every canvas slot `[0, L)` remains 100% overwritable across passes until global convergence.
 - **Zero Autoregressive Collapse**: Never falls back to sequential `B=1` decoding (`--debug-ar-oracle` is unit-test-only and strictly off by default).
-- **Opt-In Speculative & MTP Acceleration**: Base generation runs purely on the unmodified target model with zero auxiliary overhead by default. Draft models (`-md`, including DFlash / DFlash2 parallel block-diffusion and EAGLE3), lookup caches (`-lcs`/`-lcd`), and Multi-Token Prediction (`--enable-mtp`) activate **only when explicitly requested**, using Top-4 lattice seeding, DFlash2/DiffuSpec Causal-Consistency Path Search (CPS), DiffuSpec Adaptive Draft-Length (ADL), Prophet top-2 confidence margins, and DMTP first-token anchoring.
+- **Opt-In Speculative & MTP Acceleration**: Base generation runs purely on Lock-Free Whole-Output Diffusion with zero auxiliary overhead by default. When explicitly enabled (`--enable-mtp`, `-md` for DFlash/DFlash2/EAGLE3/AR draft, `--spec-type suffix`, or `-lcs`/`-lcd`), the engine routes to a dedicated **1-Pass Wide-Batch & Compact Top-2 Tree Speculative-Verify-Commit Fast Path** with:
+  - **Fused MTP Sync+Draft & Zero-PCIe GPU `h_nextn` Handoff**: Fuses accepted-prefix KV sync + anchor drafting into a single `mtp_ctx_` forward pass, keeps `h_nextn` device-resident via async GPU→GPU copies across CUDA/ROCm/Metal/Vulkan/SYCL, eliminates CPU `tok_embd` graph splits on `qwen4exp`/`qwen35`/`qwen35moe`/`cohere2moe` MTP for 100% GPU graph capture, and applies online cost-aware survival early stopping.
+  - **Fused CUDA 13 On-Device Verify & Multi-Vendor Fallback**: `spec_verify_cuda.cu` runs Split-K warp-argmax + `sm_90+` guarded PDL on GPU and copies only a 16-byte `SpecVerifyResult` D2H (`spec_verify_cpu.cpp` provides SIMD greedy & exact lossless stochastic rejection sampling for all other vendors).
+  - **Tier-0 Rolling Suffix Automaton, Batched DFlash2 Bilinear Selector & Top-2 Tree Verification**: Sub-5 µs zero-GPU verbatim span drafting (`--spec-type suffix` / `--spec-suffix`), 4×4 batched DFlash2 transition scoring, and vendor-neutral `seq_id`-masked Top-2 tree verification (`W <= 32`, `B <= 8`) on pure-attention models.
 - **Unmodified GGUF Weights**: Loads standard GGUF models directly; Marlin Tensor Core weight repacking executes in-VRAM at load time (`0 MB` net VRAM overhead).
 
 ![Parallel Wave Diffusion Pipeline](docs/images/wave_diffusion_pipeline.png)
@@ -162,7 +165,10 @@ Both `diffusion-cli` and `diffusion-server` share a unified parser ([src/common/
 | `--draft-margin-min M` | Prophet top-2 confidence margin cutoff (`p1 - p2`) |
 | `--spec-adl / --no-spec-adl` | Toggle DiffuSpec Adaptive Draft-Length controller (active only when spec/MTP enabled) |
 | `--spec-cps / --no-spec-cps` | Toggle DFlash2/DiffuSpec Causal-Consistency Path Search (active only when spec/MTP enabled) |
-| `--spec-type TYPE / -ng N / -lcs PATH / -lcd PATH` | Speculative method (`draft-dflash`, `draft-eagle3`, `draft-simple`, `ngram-*`) and static/dynamic lookup caches |
+| `--spec-tree / --no-spec-tree` | Toggle compact Top-2 speculative tree verification on pure-attention models (active only when spec/MTP enabled) |
+| `--spec-suffix / --no-spec-suffix` | Toggle Tier-0 rolling suffix-hash automaton drafting (active only when spec/MTP enabled) |
+| `--spec-verify-max N` | Max 1-pass target verification width `W` (`2..32`, `0=auto`; active only when spec/MTP enabled) |
+| `--spec-type TYPE / -ng N / -lcs PATH / -lcd PATH` | Speculative method (`draft-dflash`, `draft-eagle3`, `draft-simple`, `suffix`, `ngram-*`) and static/dynamic lookup caches |
 
 ### Diffusion Tuning
 

@@ -205,6 +205,10 @@ SchedulerDiffusion::~SchedulerDiffusion() {
         kernels::reduce_logits_cuda_workspace_destroy(logits_cuda_ws_);
         logits_cuda_ws_ = nullptr;
     }
+    if (spec_verify_cuda_ws_) {
+        kernels::spec_verify_cuda_workspace_destroy(spec_verify_cuda_ws_);
+        spec_verify_cuda_ws_ = nullptr;
+    }
     if (d_reductions_) {
         kernels::reduce_logits_cuda_free(d_reductions_, d_reductions_dev_);
         d_reductions_ = nullptr;
@@ -311,9 +315,9 @@ GenResult SchedulerDiffusion::run(
     // 1. Prompt Prefill
     const auto t_start = std::chrono::steady_clock::now();
     LogitsView prefill_logits;
-    const bool prefill_all = (params.prefilled_pos_end <= 0) && pure_greedy && !params.debug_ar_oracle && (reuse_prefix_len == 0) && (prompt_len <= 64);
     const bool use_speculator = (speculator_ != nullptr && params.speculative.is_enabled());
     const bool use_mtp = (params.enable_mtp && backend_.has_mtp());
+    const bool prefill_all = (params.prefilled_pos_end <= 0) && pure_greedy && !params.debug_ar_oracle && !use_speculator && !use_mtp && (reuse_prefix_len == 0) && (prompt_len <= 64);
     const bool sync_features = (use_mtp || (use_speculator && speculator_->needs_target_features()));
 
     auto eval_prefill = [&](int start, int len, bool want_all_logits) -> LogitsView {
@@ -462,6 +466,592 @@ GenResult SchedulerDiffusion::run(
             ev.committed_new = toks;
             ev.canvas = toks;
             ev.active_len = static_cast<int>(toks.size());
+            ev.done = true;
+            ev.reason = stop_reason;
+            ev.tok_per_s = result.tok_per_s;
+            ev.tok_per_iter = result.tok_per_iter;
+            callback(ev);
+        }
+        return result;
+    }
+
+    // 1b. Strictly Opt-In Dedicated 1-Pass Wide-Batch & Tree Speculative-Verify-Commit Fast Path
+    // Active ONLY when user explicitly enabled MTP (--enable-mtp) or Speculative Decoding (-md / --spec-type / -lcs / -lcd).
+    // Default mode (!use_mtp && !use_speculator) bypasses this completely and runs Lock-Free Whole-Output Diffusion.
+    if (use_mtp || use_speculator) {
+        const bool profile_spec = (std::getenv("DIFFUSION_PROFILE_SPEC") != nullptr);
+        const int32_t fallback_tok = std::max<int32_t>(0, tokenizer_.pad_or_fallback());
+        const bool spec_needs_features = use_speculator && speculator_->needs_target_features();
+        const bool spec_block_parallel = use_speculator && speculator_->is_block_parallel();
+
+        const int max_verify_w = (params.speculative.spec_verify_max >= 2)
+            ? std::min(32, params.speculative.spec_verify_max)
+            : (use_speculator ? (spec_block_parallel ? 24 : 16) : 12);
+
+        const int draft_span_max = use_speculator
+            ? std::clamp(params.speculative.draft_max > 0 ? params.speculative.draft_max : (spec_block_parallel ? 15 : 8), 1, max_verify_w - 1)
+            : std::clamp(params.nextn > 0 ? params.nextn : std::max(1, backend_.nextn_layers()), 1, max_verify_w - 1);
+        const int draft_span_min = std::clamp(params.speculative.draft_min > 0 ? params.speculative.draft_min : 1, 1, draft_span_max);
+        const float draft_p_min = params.speculative.draft_p_min;
+        const float draft_margin_min = params.speculative.draft_margin_min;
+        const bool adl_enabled = params.speculative.adaptive_draft_len;
+        const bool has_grammar = !params.sampling.grammar.empty() || !params.sampling.json_schema.empty();
+
+        int cur_draft_span = draft_span_max;
+        float accept_ewma = 0.70f;
+        float cost_ratio_ewma = 0.0f; // EWMA of T_mtp_step / T_tgt_pass for cost-aware MTP early stop
+
+        // Configure Async Sparse DeltaLog for recurrent/hybrid models (exact per-token rollback!)
+        bool deltalog_ok = false;
+        int dl_max_tokens = 0;
+        int dl_base_pos = 0;
+        if (backend_.is_recurrent_or_hybrid()) {
+            const int n_chk = (params.deltalog_checkpoints > 0) ? params.deltalog_checkpoints : 6;
+            const int req_dl_toks = std::min(n_predict + 64, 2048);
+            deltalog_ok = backend_.deltalog_configure(req_dl_toks, n_chk);
+            if (deltalog_ok) {
+                backend_.deltalog_capture_prompt();
+                dl_max_tokens = backend_.deltalog_max_tokens();
+            } else if (!backend_.supports_kv_truncate()) {
+                throw std::runtime_error("DeltaLog failed to configure on recurrent/hybrid model");
+            }
+        }
+
+        // Static 256-token KV padding so kq_mask->ne[0] stays fixed -> ~100% ggml CUDA Graph hits
+        uint32_t cur_min_n_kv = static_cast<uint32_t>(
+            std::min(backend_.n_ctx(), ((P_0 + std::min(n_predict, 256) + 255) / 256) * 256));
+        backend_.kv_set_min_n_kv(cur_min_n_kv);
+
+        std::vector<int32_t> committed_toks;
+        committed_toks.reserve(static_cast<size_t>(n_predict));
+        std::string committed_text;
+        committed_text.reserve(static_cast<size_t>(n_predict) * 4);
+
+        std::vector<int32_t> full_prefix;
+        full_prefix.reserve(static_cast<size_t>(P_0 + n_predict));
+        full_prefix.insert(full_prefix.end(), effective_prompt.begin(), effective_prompt.end());
+
+        StopReason stop_reason = StopReason::MAX_TOKENS;
+        bool finished = false;
+
+        // Commit first generated token y_0 from exact prefill logits
+        int32_t y0 = first_red.tok[0];
+        committed_toks.push_back(y0);
+        full_prefix.push_back(y0);
+        sampler_.accept(y0);
+        if (tokenizer_.is_eog(y0)) {
+            stop_reason = StopReason::EOG;
+            finished = true;
+        } else {
+            committed_text += tokenizer_.piece(y0);
+            if (!params.stop_strings.empty() && check_stop_strings(committed_text, params.stop_strings)) {
+                stop_reason = StopReason::STOP_STRING;
+                finished = true;
+            }
+        }
+        if (static_cast<int>(committed_toks.size()) >= n_predict) {
+            finished = true;
+        }
+
+        if (use_speculator) {
+            speculator_->observe(effective_prompt);
+            speculator_->observe({ y0 });
+        }
+
+        auto verify_linear_cuda_or_cpu = [&](const LogitsView& L, const int32_t* draft_toks, const float* draft_probs, int32_t n_draft, int32_t base_abs_pos) -> kernels::SpecVerifyResult {
+            if (pure_greedy) {
+#if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
+                std::vector<BackendLogitsShard> shards;
+                const int n_shards = backend_.get_logits_shards(shards);
+                if (n_shards > 0) {
+                    if (!spec_verify_cuda_ws_) {
+                        spec_verify_cuda_ws_ = kernels::spec_verify_cuda_workspace_create();
+                    }
+                    if (spec_verify_cuda_ws_) {
+                        kernels::LogitsShardInput inputs[16];
+                        const int use_n = std::min(n_shards, 16);
+                        for (int s = 0; s < use_n; ++s) {
+                            inputs[s].d_logits      = shards[s].device_ptr;
+                            inputs[s].n_vocab_shard = static_cast<size_t>(shards[s].vocab_count);
+                            inputs[s].vocab_offset  = shards[s].vocab_offset;
+                            inputs[s].device_id     = shards[s].device_id;
+                            inputs[s].cuda_stream   = shards[s].cuda_stream;
+                        }
+                        return kernels::spec_verify_greedy_cuda_shards(
+                            spec_verify_cuda_ws_, inputs, static_cast<size_t>(use_n), draft_toks, n_draft);
+                    }
+                }
+                const float* d_ptr = backend_.get_logits_device_ptr();
+                const int dev_id   = backend_.get_logits_device_id();
+                if (d_ptr != nullptr && L.data == d_ptr && dev_id >= 0) {
+                    if (!spec_verify_cuda_ws_) {
+                        spec_verify_cuda_ws_ = kernels::spec_verify_cuda_workspace_create();
+                    }
+                    if (spec_verify_cuda_ws_) {
+                        return kernels::spec_verify_greedy_cuda(
+                            spec_verify_cuda_ws_, d_ptr, static_cast<size_t>(n_vocab),
+                            draft_toks, n_draft, dev_id, backend_.get_logits_cuda_stream());
+                    }
+                }
+#endif
+                return kernels::spec_verify_greedy_cpu(L.data, static_cast<size_t>(n_vocab), draft_toks, n_draft);
+            }
+
+            // Stochastic / constrained sampling verification
+            if (has_grammar || L.data == nullptr) {
+                kernels::SpecVerifyResult res{};
+                auto reds = reduce_rows_top4(L, n_draft + 1);
+                int32_t acc = 0;
+                for (int32_t i = 0; i < n_draft; ++i) {
+                    const int32_t pred = sample_row(L, i, base_abs_pos + i + 1, reds[static_cast<size_t>(i)]);
+                    if (draft_toks && pred == draft_toks[i]) {
+                        acc++;
+                    } else {
+                        res.n_accepted       = acc;
+                        res.bonus_token      = pred;
+                        res.bonus_prob       = 1.0f;
+                        res.first_reject_pos = acc;
+                        return res;
+                    }
+                }
+                res.n_accepted       = n_draft;
+                res.bonus_token      = sample_row(L, n_draft, base_abs_pos + n_draft + 1, reds[static_cast<size_t>(n_draft)]);
+                res.bonus_prob       = 1.0f;
+                res.first_reject_pos = n_draft;
+                return res;
+            }
+
+            // Exact lossless speculative rejection sampling (temp > 0)
+            float u_rand[64];
+            uint32_t st = params.sampling.seed ^ static_cast<uint32_t>(base_abs_pos * 2654435761u);
+            for (int32_t i = 0; i <= n_draft && i < 64; ++i) {
+                st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+                u_rand[i] = static_cast<float>(st & 0x00FFFFFFu) / static_cast<float>(0x01000000u);
+            }
+            return kernels::spec_verify_stochastic_cpu(
+                L.data, static_cast<size_t>(n_vocab), draft_toks, draft_probs, n_draft, params.sampling.temp, u_rand);
+        };
+
+        auto argmax_rows_cuda_or_cpu = [&](const LogitsView& L, int32_t n_rows, int32_t* out_argmax) {
+#if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
+            std::vector<BackendLogitsShard> shards;
+            const int n_shards = backend_.get_logits_shards(shards);
+            if (n_shards > 0) {
+                if (!spec_verify_cuda_ws_) {
+                    spec_verify_cuda_ws_ = kernels::spec_verify_cuda_workspace_create();
+                }
+                if (spec_verify_cuda_ws_) {
+                    kernels::LogitsShardInput inputs[16];
+                    const int use_n = std::min(n_shards, 16);
+                    for (int s = 0; s < use_n; ++s) {
+                        inputs[s].d_logits      = shards[s].device_ptr;
+                        inputs[s].n_vocab_shard = static_cast<size_t>(shards[s].vocab_count);
+                        inputs[s].vocab_offset  = shards[s].vocab_offset;
+                        inputs[s].device_id     = shards[s].device_id;
+                        inputs[s].cuda_stream   = shards[s].cuda_stream;
+                    }
+                    kernels::spec_argmax_rows_cuda_shards(
+                        spec_verify_cuda_ws_, inputs, static_cast<size_t>(use_n), n_rows, out_argmax);
+                    return;
+                }
+            }
+            const float* d_ptr = backend_.get_logits_device_ptr();
+            const int dev_id   = backend_.get_logits_device_id();
+            if (d_ptr != nullptr && L.data == d_ptr && dev_id >= 0) {
+                if (!spec_verify_cuda_ws_) {
+                    spec_verify_cuda_ws_ = kernels::spec_verify_cuda_workspace_create();
+                }
+                if (spec_verify_cuda_ws_) {
+                    kernels::spec_argmax_rows_cuda(
+                        spec_verify_cuda_ws_, d_ptr, static_cast<size_t>(n_vocab),
+                        n_rows, out_argmax, dev_id, backend_.get_logits_cuda_stream());
+                    return;
+                }
+            }
+#endif
+            kernels::spec_argmax_rows_cpu(L.data, static_cast<size_t>(n_vocab), n_rows, out_argmax);
+        };
+
+        auto snap_verify_bucket = [&](int w_actual, int w_max) -> int {
+            if (w_actual <= 1) return 1;
+            // For MTP (small fixed draft_span_max <= 7), keep ONE constant verify width W_fixed = draft_span_max + 1
+            // so target graph topology NEVER changes (100% CUDA Graph hits even under Meta() multi-GPU TP!).
+            if (!use_speculator && draft_span_max <= 7) {
+                const int w_fixed = std::min(draft_span_max + 1, w_max);
+                if (w_fixed >= w_actual) return w_fixed;
+            }
+            static constexpr int kBuckets[] = { 4, 8, 12, 16, 24, 32 };
+            for (int bk : kBuckets) {
+                if (bk >= w_actual && bk <= w_max) return bk;
+            }
+            return w_actual;
+        };
+
+        // Initial draft proposal before Cycle 0
+        std::vector<DraftSlotCandidate> cur_lattice;
+        double t_tgt_total_ms = 0.0;
+        double t_ver_total_ms = 0.0;
+        double t_rb_total_ms  = 0.0;
+        double t_dft_total_ms = 0.0;
+        int cycles = 0;
+        int tree_cycles = 0;
+        int total_eval_tokens = 0;
+        int total_spec_drafted = 0;
+        int total_spec_accepted = 0;
+        int total_spec_calls = 0;
+
+        if (!finished) {
+            const auto td0 = std::chrono::steady_clock::now();
+            if (use_speculator) {
+                speculator_->propose_lattice(full_prefix, cur_draft_span, cur_lattice, params.seq_id);
+            }
+            if (use_mtp) {
+                std::vector<DraftSlotCandidate> mtp_lat;
+                const int mtp_k = use_speculator ? 1 : cur_draft_span;
+                backend_.mtp_sync_and_draft_lattice(
+                    nullptr, 0, y0, P_0, mtp_k,
+                    use_speculator ? 0.0f : draft_p_min,
+                    use_speculator ? 0.0f : draft_margin_min,
+                    0.0f, /*use_target_h=*/false, mtp_lat, params.seq_id);
+                if (!use_speculator) {
+                    cur_lattice = std::move(mtp_lat);
+                } else if (!mtp_lat.empty()) {
+                    if (cur_lattice.empty()) {
+                        cur_lattice.push_back(mtp_lat[0]);
+                    } else if (mtp_lat[0].margin >= cur_lattice[0].margin) {
+                        cur_lattice[0] = mtp_lat[0]; // DMTP slot-0 anchor override
+                    }
+                }
+            }
+            t_dft_total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+            if (!cur_lattice.empty()) total_spec_calls++;
+        }
+
+        // Emit initial y_0 event if streaming
+        if (callback && !finished) {
+            StepEvent ev;
+            ev.step = 0;
+            ev.committed_upto = 1;
+            ev.committed_new = { y0 };
+            ev.canvas = committed_toks;
+            ev.active_len = 1;
+            callback(ev);
+        }
+
+        std::vector<int32_t> verify_toks(36, 0);
+        std::vector<float>   verify_probs(36, 1.0f);
+        std::vector<int32_t> newly_committed;
+        newly_committed.reserve(36);
+        std::vector<int32_t> eval_kept_toks;
+        std::vector<int32_t> eval_kept_pos;
+        eval_kept_toks.reserve(36);
+        eval_kept_pos.reserve(36);
+
+        while (!finished) {
+            const int32_t anchor_tok = committed_toks.back();
+            const int32_t cur_pos    = P_0 + static_cast<int32_t>(committed_toks.size()) - 1;
+            const int rem_predict    = n_predict - static_cast<int>(committed_toks.size());
+            const int rem_ctx        = (backend_.n_ctx() > 0) ? (backend_.n_ctx() - cur_pos - 2) : max_verify_w;
+            if (rem_predict <= 0 || rem_ctx <= 0) {
+                finished = true;
+                break;
+            }
+
+            const int max_k = std::max(0, std::min({ static_cast<int>(cur_lattice.size()), rem_predict, max_verify_w - 1, rem_ctx - 1 }));
+
+            // Decide compact Top-2 tree verify vs 1-pass linear verify
+            SpecTreeBatch tree{};
+            bool use_tree = false;
+            if (use_speculator && !use_mtp && pure_greedy && params.speculative.tree_verify &&
+                params.seq_id == 0 && backend_.supports_tree_verify() && max_k >= 2 &&
+                rem_ctx >= max_verify_w) {
+                std::vector<DraftSlotCandidate> trimmed(cur_lattice.begin(), cur_lattice.begin() + max_k);
+                DiffusionSpeculator::build_compact_tree(anchor_tok, cur_pos, trimmed, max_verify_w, 8, tree);
+                if (tree.n_branches >= 2 && tree.n_nodes <= max_verify_w && tree.n_nodes <= rem_ctx) {
+                    use_tree = true;
+                }
+            }
+
+            const int w_needed = use_tree ? tree.n_nodes : (max_k + 1);
+            const uint32_t req_kv = static_cast<uint32_t>(
+                std::min(backend_.n_ctx(), ((cur_pos + std::max(w_needed, max_verify_w) + 255) / 256) * 256));
+            if (req_kv > cur_min_n_kv) {
+                cur_min_n_kv = req_kv;
+                backend_.kv_set_min_n_kv(cur_min_n_kv);
+            }
+
+            int32_t n_accepted = 0;
+            int32_t bonus_tok  = fallback_tok;
+            int32_t W_eval     = w_needed;
+            int32_t accepted_nodes[SpecTreeBatch::MAX_NODES] = {};
+            const int32_t* kept_src_rows = nullptr;
+
+            double cycle_tgt_ms = 0.0;
+            if (use_tree) {
+                tree_cycles++;
+                const auto tt0 = std::chrono::steady_clock::now();
+                for (int b = 1; b < tree.n_branches; ++b) {
+                    backend_.kv_cp(0, b, 0, cur_pos);
+                }
+                const int32_t* seq_ptrs[SpecTreeBatch::MAX_NODES];
+                for (int i = 0; i < tree.n_nodes; ++i) {
+                    seq_ptrs[i] = tree.seq_ids[i];
+                }
+                LogitsView lv = backend_.eval_tree(tree.tokens, tree.pos, seq_ptrs, tree.n_seq_ids, tree.n_nodes, true);
+                const auto tt1 = std::chrono::steady_clock::now();
+                cycle_tgt_ms = std::chrono::duration<double, std::milli>(tt1 - tt0).count();
+                t_tgt_total_ms += cycle_tgt_ms;
+
+                int32_t row_argmax[SpecTreeBatch::MAX_NODES] = {};
+                argmax_rows_cuda_or_cpu(lv, tree.n_nodes, row_argmax);
+                const int32_t n_path = kernels::spec_verify_walk_tree_greedy(
+                    tree.tokens, tree.parent_idx, row_argmax, tree.n_nodes, accepted_nodes, &bonus_tok);
+                n_accepted = std::max(0, n_path - 1);
+                const auto tt2 = std::chrono::steady_clock::now();
+                t_ver_total_ms += std::chrono::duration<double, std::milli>(tt2 - tt1).count();
+
+                // Compact winning branch KV back onto seq_id 0 (zero KV data duplication)
+                const int32_t last_node = accepted_nodes[n_accepted];
+                const int32_t win_b = tree.primary_branch[last_node];
+                if (win_b == 0) {
+                    for (int b = 1; b < tree.n_branches; ++b) {
+                        backend_.kv_clear(b);
+                    }
+                    backend_.kv_rm_range(cur_pos + n_accepted + 1, -1, 0);
+                } else {
+                    for (int b = 1; b < tree.n_branches; ++b) {
+                        if (b != win_b) backend_.kv_clear(b);
+                    }
+                    backend_.kv_rm_range(cur_pos, -1, 0);
+                    backend_.kv_cp(win_b, 0, cur_pos, cur_pos + n_accepted + 1);
+                    backend_.kv_clear(win_b);
+                }
+                t_rb_total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tt2).count();
+
+                eval_kept_toks.clear();
+                eval_kept_pos.clear();
+                for (int32_t i = 0; i <= n_accepted; ++i) {
+                    eval_kept_toks.push_back(tree.tokens[accepted_nodes[i]]);
+                    eval_kept_pos.push_back(cur_pos + i);
+                }
+                kept_src_rows = accepted_nodes;
+            } else {
+                // 1-Pass Wide Linear Verification (fixed bucket width for >98% CUDA Graph hits)
+                const int max_dl_w = (deltalog_ok && dl_max_tokens > 4) ? std::min(max_verify_w, dl_max_tokens / 2) : max_verify_w;
+                W_eval = snap_verify_bucket(max_k + 1, std::min({ max_verify_w, rem_ctx, max_dl_w }));
+                if (W_eval < max_k + 1) W_eval = max_k + 1;
+
+                verify_toks[0] = anchor_tok;
+                for (int i = 0; i < max_k; ++i) {
+                    verify_toks[static_cast<size_t>(i + 1)] = cur_lattice[static_cast<size_t>(i)].tok[0];
+                    verify_probs[static_cast<size_t>(i)]    = std::max(1e-6f, cur_lattice[static_cast<size_t>(i)].prob[0]);
+                }
+                for (int i = max_k + 1; i < W_eval; ++i) {
+                    verify_toks[static_cast<size_t>(i)] = fallback_tok;
+                }
+
+                int32_t rel_start = 0;
+                if (deltalog_ok) {
+                    rel_start = (cur_pos - P_0) - dl_base_pos;
+                    if (rel_start + W_eval > dl_max_tokens && rel_start > 0) {
+                        const int32_t adv = std::min(rel_start, std::max(1, dl_max_tokens / 2));
+                        if (backend_.deltalog_advance_anchor(adv)) {
+                            dl_base_pos += adv;
+                            rel_start = (cur_pos - P_0) - dl_base_pos;
+                        }
+                    }
+                    backend_.deltalog_prepare_blocks(&rel_start, 1, W_eval);
+                }
+
+                const auto tt0 = std::chrono::steady_clock::now();
+                LogitsView lv = backend_.eval(verify_toks.data(), W_eval, cur_pos, true, params.seq_id);
+                const auto tt1 = std::chrono::steady_clock::now();
+                cycle_tgt_ms = std::chrono::duration<double, std::milli>(tt1 - tt0).count();
+                t_tgt_total_ms += cycle_tgt_ms;
+
+                const kernels::SpecVerifyResult vr = verify_linear_cuda_or_cpu(
+                    lv, (max_k > 0) ? (verify_toks.data() + 1) : nullptr,
+                    (max_k > 0) ? verify_probs.data() : nullptr,
+                    max_k, cur_pos);
+                n_accepted = std::clamp(vr.n_accepted, 0, max_k);
+                bonus_tok  = vr.bonus_token;
+                const auto tt2 = std::chrono::steady_clock::now();
+                t_ver_total_ms += std::chrono::duration<double, std::milli>(tt2 - tt1).count();
+
+                // Exact suffix rollback for rejected drafts & any bucket padding
+                if (n_accepted + 1 < W_eval) {
+                    backend_.kv_rm_range(cur_pos + n_accepted + 1, -1, params.seq_id);
+                    if (deltalog_ok) {
+                        backend_.deltalog_invalidate_from(rel_start + n_accepted + 1);
+                    }
+                }
+                t_rb_total_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tt2).count();
+
+                eval_kept_toks.clear();
+                eval_kept_pos.clear();
+                for (int32_t i = 0; i <= n_accepted; ++i) {
+                    eval_kept_toks.push_back(verify_toks[static_cast<size_t>(i)]);
+                    eval_kept_pos.push_back(cur_pos + i);
+                }
+                kept_src_rows = nullptr;
+            }
+
+            cycles++;
+            total_eval_tokens += W_eval;
+            total_spec_drafted += max_k;
+            total_spec_accepted += n_accepted;
+
+            // Commit the n_accepted draft tokens + 1 free bonus/correction token
+            newly_committed.clear();
+            auto try_commit_tok = [&](int32_t tok) -> bool {
+                if (static_cast<int>(committed_toks.size()) >= n_predict) {
+                    finished = true;
+                    return false;
+                }
+                committed_toks.push_back(tok);
+                full_prefix.push_back(tok);
+                newly_committed.push_back(tok);
+                sampler_.accept(tok);
+                if (tokenizer_.is_eog(tok)) {
+                    stop_reason = StopReason::EOG;
+                    finished = true;
+                    return false;
+                }
+                committed_text += tokenizer_.piece(tok);
+                if (!params.stop_strings.empty() && check_stop_strings(committed_text, params.stop_strings)) {
+                    stop_reason = StopReason::STOP_STRING;
+                    finished = true;
+                    return false;
+                }
+                if (static_cast<int>(committed_toks.size()) >= n_predict) {
+                    finished = true;
+                    return false;
+                }
+                return true;
+            };
+
+            bool keep_going = true;
+            for (int32_t i = 1; i <= n_accepted && keep_going; ++i) {
+                keep_going = try_commit_tok(eval_kept_toks[static_cast<size_t>(i)]);
+            }
+            if (keep_going) {
+                try_commit_tok(bonus_tok);
+            }
+
+            // DiffuSpec Adaptive Draft Length (ADL) controller & speculator feedback
+            if (use_speculator) {
+                speculator_->on_feedback(max_k, n_accepted, params.seq_id);
+            }
+            if (adl_enabled && max_k > 0) {
+                const float rate = static_cast<float>(n_accepted) / static_cast<float>(max_k);
+                accept_ewma = 0.72f * accept_ewma + 0.28f * rate;
+                if (accept_ewma > 0.78f && cur_draft_span < draft_span_max) {
+                    cur_draft_span = std::min(draft_span_max, cur_draft_span + (spec_block_parallel ? 2 : 1));
+                } else if (accept_ewma < 0.28f && cur_draft_span > draft_span_min) {
+                    cur_draft_span = std::max(draft_span_min, cur_draft_span - 1);
+                }
+            }
+
+            if (callback && !newly_committed.empty()) {
+                const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+                StepEvent ev;
+                ev.step = cycles;
+                ev.committed_upto = static_cast<int>(committed_toks.size());
+                ev.committed_new = newly_committed;
+                ev.canvas = committed_toks;
+                ev.active_len = static_cast<int>(committed_toks.size());
+                ev.tok_per_s = elapsed_ms > 0.0 ? (committed_toks.size() * 1000.0 / elapsed_ms) : 0.0;
+                ev.tok_per_iter = cycles > 0 ? (static_cast<double>(committed_toks.size()) / cycles) : 0.0;
+                callback(ev);
+            }
+
+            if (finished) break;
+
+            // Sync accepted features/KV and draft next cycle's candidates
+            const auto td0 = std::chrono::steady_clock::now();
+            cur_lattice.clear();
+            if (use_speculator) {
+                speculator_->observe(newly_committed);
+                if (spec_needs_features && !eval_kept_toks.empty()) {
+                    speculator_->on_target_eval(
+                        eval_kept_toks.data(), eval_kept_pos.data(),
+                        static_cast<int>(eval_kept_toks.size()), params.seq_id, kept_src_rows);
+                }
+                speculator_->propose_lattice(full_prefix, cur_draft_span, cur_lattice, params.seq_id);
+            }
+            if (use_mtp) {
+                std::vector<DraftSlotCandidate> mtp_lat;
+                const int32_t* acc_ptr = (n_accepted > 0) ? (eval_kept_toks.data() + 1) : nullptr;
+                const int mtp_k = use_speculator ? 1 : cur_draft_span;
+                backend_.mtp_sync_and_draft_lattice(
+                    acc_ptr, n_accepted, bonus_tok, cur_pos + 1,
+                    mtp_k,
+                    use_speculator ? 0.0f : draft_p_min,
+                    use_speculator ? 0.0f : draft_margin_min,
+                    use_speculator ? 0.0f : cost_ratio_ewma,
+                    /*use_target_h=*/true, mtp_lat, params.seq_id);
+                if (!use_speculator) {
+                    cur_lattice = std::move(mtp_lat);
+                } else if (!mtp_lat.empty()) {
+                    if (cur_lattice.empty()) {
+                        cur_lattice.push_back(mtp_lat[0]);
+                    } else if (mtp_lat[0].margin >= cur_lattice[0].margin) {
+                        cur_lattice[0] = mtp_lat[0]; // DMTP slot-0 anchor override
+                    }
+                }
+            }
+            const double dft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+            t_dft_total_ms += dft_ms;
+            if (!cur_lattice.empty()) {
+                total_spec_calls++;
+                if (use_mtp && cycle_tgt_ms > 0.05) {
+                    const float step_ratio = static_cast<float>((dft_ms / static_cast<double>(cur_lattice.size())) / cycle_tgt_ms);
+                    cost_ratio_ewma = (cost_ratio_ewma <= 0.0f) ? step_ratio : (0.80f * cost_ratio_ewma + 0.20f * step_ratio);
+                }
+            }
+        }
+
+        const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+        result.tokens = committed_toks;
+        result.text   = committed_text;
+        result.iterations = std::max(1, cycles);
+        result.total_diffusion_passes = std::max(1, cycles);
+        result.cumulative_active_work = std::max(1, total_eval_tokens);
+        result.total_blocks = std::max(1, cycles);
+        result.avg_active_tokens_per_pass = cycles > 0 ? (static_cast<double>(total_eval_tokens) / cycles) : 1.0;
+        result.avg_passes_per_block = 1.0;
+        result.tok_per_iter = cycles > 0 ? (static_cast<double>(committed_toks.size()) / cycles) : static_cast<double>(committed_toks.size());
+        result.total_time_ms = total_ms;
+        result.tok_per_s = total_ms > 0.0 ? (committed_toks.size() * 1000.0 / total_ms) : 0.0;
+        result.stop_reason = stop_reason;
+        result.spec_drafted_tokens = total_spec_drafted;
+        result.spec_accepted_tokens = total_spec_accepted;
+        result.spec_accept_rate = total_spec_drafted > 0
+            ? (static_cast<double>(total_spec_accepted) / static_cast<double>(total_spec_drafted))
+            : 0.0;
+        result.spec_avg_draft_len = total_spec_calls > 0
+            ? (static_cast<double>(total_spec_drafted) / static_cast<double>(total_spec_calls))
+            : 0.0;
+
+        if (profile_spec) {
+            const double avg_commit = cycles > 0 ? (static_cast<double>(committed_toks.size()) / cycles) : 0.0;
+            fprintf(stderr,
+                "[profile-spec] mode=%s cycles=%d (tree=%d) toks=%zu avg_commit=%.2f accept=%d/%d (%.1f%%) "
+                "t_tgt=%.1fms t_ver=%.1fms t_rb=%.1fms t_dft=%.1fms cost_ratio=%.3f speed=%.2f tok/s\n",
+                use_speculator ? "specdec" : "mtp",
+                cycles, tree_cycles, committed_toks.size(), avg_commit,
+                total_spec_accepted, total_spec_drafted, result.spec_accept_rate * 100.0,
+                t_tgt_total_ms, t_ver_total_ms, t_rb_total_ms, t_dft_total_ms,
+                cost_ratio_ewma, result.tok_per_s);
+            fflush(stderr);
+        }
+
+        if (callback) {
+            StepEvent ev;
+            ev.step = cycles;
+            ev.committed_upto = static_cast<int>(committed_toks.size());
+            ev.canvas = committed_toks;
+            ev.active_len = static_cast<int>(committed_toks.size());
             ev.done = true;
             ev.reason = stop_reason;
             ev.tok_per_s = result.tok_per_s;

@@ -130,6 +130,9 @@ struct ExplicitFlags {
     bool spec_type = false;
     bool spec_adl = false;
     bool spec_cps = false;
+    bool spec_tree = false;
+    bool spec_suffix = false;
+    bool spec_verify_max = false;
     bool jinja = false;
     bool reasoning = false;
     bool reasoning_format = false;

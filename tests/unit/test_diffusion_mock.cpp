@@ -452,6 +452,67 @@ int main() {
         std::cout << "[Test 7: DFlash Lattice + ADL + DMTP Anchor] drafted=" << r_df.spec_drafted_tokens
                   << " accepted=" << r_df.spec_accepted_tokens
                   << " mtp_sync=" << mtp_backend.sync_calls << " Passed!\n";
+
+        // 7d. 1-Pass Fused MTP Sync+Draft Parity + Wide SpecDec + Top-2 Tree Builder & Greedy Walk + SpecVerify CPU
+        {
+            // Verify pure MTP mode via 1-pass verify loop (strictly matches No-MTP baseline tokens!)
+            MockMtpBackend pure_mtp_be;
+            MockSampler s_mtp;
+            SchedulerDiffusion sched_mtp(pure_mtp_be, tokenizer, s_mtp, 4);
+            GenParams p_mtp = p_off;
+            p_mtp.enable_mtp = true;
+            p_mtp.nextn = 4;
+            GenResult r_mtp = sched_mtp.run({1}, p_mtp);
+            assert(r_mtp.tokens == r_off.tokens);
+            assert(r_mtp.spec_accepted_tokens > 0);
+            assert(r_mtp.tok_per_iter > 2.0); // Multi-token acceptance per target verify pass!
+
+            // Verify compact Top-2 tree builder & greedy tree walk recovery on wrong tok[0] / right tok[1]
+            std::vector<DraftSlotCandidate> tree_lat(4);
+            for (int i = 0; i < 4; ++i) {
+                tree_lat[i].tok[0] = (i == 1) ? 777 : (10 * (i + 1));
+                tree_lat[i].tok[1] = (i == 1) ? 20 : 5;
+                tree_lat[i].prob[0] = (i == 1) ? 0.52f : 0.90f;
+                tree_lat[i].prob[1] = (i == 1) ? 0.40f : 0.05f;
+                tree_lat[i].margin  = tree_lat[i].prob[0] - tree_lat[i].prob[1];
+            }
+            SpecTreeBatch tb{};
+            DiffusionSpeculator::build_compact_tree(1, 10, tree_lat, 16, 8, tb);
+            assert(tb.n_branches >= 2);
+            assert(tb.n_nodes >= 6 && tb.n_nodes <= 16);
+
+            // Simulate target argmax matching root->10->20 (fork branch!)->30, then bonus 40
+            int32_t row_argmax[SpecTreeBatch::MAX_NODES] = {};
+            for (int u = 0; u < tb.n_nodes; ++u) {
+                if (tb.tokens[u] == 1)       row_argmax[u] = 10;
+                else if (tb.tokens[u] == 10) row_argmax[u] = 20;
+                else if (tb.tokens[u] == 20) row_argmax[u] = 30;
+                else if (tb.tokens[u] == 30) row_argmax[u] = 40;
+                else                         row_argmax[u] = 99;
+            }
+            int32_t acc_nodes[SpecTreeBatch::MAX_NODES] = {};
+            int32_t bonus = -1;
+            const int32_t n_path = kernels::spec_verify_walk_tree_greedy(
+                tb.tokens, tb.parent_idx, row_argmax, tb.n_nodes, acc_nodes, &bonus);
+            assert(n_path == 4); // anchor(1) + 10 + 20(fork!) + 30(continuation!)
+            assert(bonus == 40);
+
+            // Verify Tier-0 Suffix Automaton standalone (--spec-type suffix)
+            SpeculativeConfig sfx_cfg;
+            sfx_cfg.spec_type = "suffix";
+            sfx_cfg.draft_max = 16;
+            sfx_cfg.suffix_automaton = true;
+            BackendConfig dummy_bcfg;
+            DiffusionSpeculator sfx_spec(sfx_cfg, dummy_bcfg, nullptr);
+            assert(sfx_spec.is_ready());
+            sfx_spec.observe({ 10, 20, 30, 40, 50, 60, 70, 80, 90 });
+            std::vector<DraftSlotCandidate> sfx_lat;
+            const int n_sfx = sfx_spec.propose_lattice({ 5, 6, 10, 20, 30, 40 }, 8, sfx_lat, 0);
+            assert(n_sfx == 5);
+            assert(sfx_lat[0].tok[0] == 50 && sfx_lat[4].tok[0] == 90);
+            std::cout << "[Test 7d: 1-Pass Fused MTP + Top-2 Tree Walk + Tier-0 Suffix] mtp_tok/iter="
+                      << r_mtp.tok_per_iter << " tree_path=" << n_path << " sfx=" << n_sfx << " Passed!\n";
+        }
     }
 
     std::cout << "[test_diffusion_mock] ALL TESTS PASSED!\n";

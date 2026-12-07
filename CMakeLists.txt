@@ -87,6 +87,7 @@ add_library(diffusion_core STATIC
     src/os/os_tuning.cpp
     src/os/system_tuner.cpp
     src/kernels/reduce_logits_cpu.cpp
+    src/kernels/spec_verify_cpu.cpp
     src/kernels/diff_device_cpu.cpp
 )
 
@@ -94,6 +95,7 @@ if (GGML_CUDA)
     enable_language(CUDA)
     target_sources(diffusion_core PRIVATE 
         src/kernels/reduce_logits_cuda.cu
+        src/kernels/spec_verify_cuda.cu
         src/kernels/diff_device.cu
         src/kernels/diff_graph_loop.cu
         src/os/system_tuner_cuda.cu

@@ -114,7 +114,7 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     }
     if (tokens_2) {
         res &= (params.ubatch.token != nullptr) && (params.ubatch.embd != nullptr);
-    } else {
+    } else if (!embd) {
         res &= (params.ubatch.embd == nullptr);
     }
 
@@ -124,7 +124,29 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
 void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
 
-    if (ubatch->token && tokens) {
+    if (ubatch->token && tok_embd_host && embd) {
+        GGML_ASSERT(n_embd == embd->ne[0]);
+        GGML_ASSERT(n_embd == tok_embd_host->ne[0]);
+        host_embd_buf.resize((size_t) n_tokens * (size_t) n_embd);
+        const size_t row_nb = tok_embd_host->nb[1];
+        const char * base   = (const char *) tok_embd_host->data;
+        const auto * traits = ggml_get_type_traits(tok_embd_host->type);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            int32_t tok = ubatch->token[i];
+            if (tok < 0 || tok >= tok_embd_host->ne[1]) {
+                tok = 0;
+            }
+            float * dst = host_embd_buf.data() + (size_t) i * (size_t) n_embd;
+            const void * src = base + (size_t) tok * row_nb;
+            if (tok_embd_host->type == GGML_TYPE_F32) {
+                std::memcpy(dst, src, (size_t) n_embd * sizeof(float));
+            } else {
+                GGML_ASSERT(traits && traits->to_float);
+                traits->to_float(src, dst, n_embd);
+            }
+        }
+        ggml_backend_tensor_set(embd, host_embd_buf.data(), 0, (size_t) n_tokens * (size_t) n_embd * sizeof(float));
+    } else if (ubatch->token && tokens) {
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
         if (ubatch->embd && tokens_2) {
             int32_t v_t2[64], v_tm[64], v_t4[64];
@@ -160,7 +182,7 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     // TODO: extend llama_ubatch to differentiate between token embeddings and hidden states
     //       for now, we assume that the hidden state is always provided as an embedding
     //       ref: https://github.com/ggml-org/llama.cpp/pull/23643
-    if (ubatch->embd) {
+    if (ubatch->embd && h) {
         GGML_ASSERT(n_embd_h == h->ne[0]);
 
         ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd_h*ggml_element_size(h));
@@ -170,9 +192,15 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
 bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
-    res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
-    res &= (!params.ubatch.embd)  || (embd   && embd->ne[1]   == params.ubatch.n_tokens);
-    res &= (!params.ubatch.embd)  || (h      && h->ne[1]      == params.ubatch.n_tokens);
+    if (tok_embd_host) {
+        res &= (params.ubatch.token != nullptr) && (embd && embd->ne[1] == params.ubatch.n_tokens);
+    } else {
+        res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
+        res &= (!params.ubatch.embd || params.ubatch.token) || (embd && embd->ne[1] == params.ubatch.n_tokens);
+    }
+    if (h) {
+        res &= (h->ne[1] == params.ubatch.n_tokens);
+    }
 
     return res;
 }
