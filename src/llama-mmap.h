@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <cstdio>
 
@@ -41,8 +42,11 @@ private:
 };
 
 struct llama_mmap {
+    using ranges = std::vector<std::pair<size_t, size_t>>;
+
     llama_mmap(const llama_mmap &) = delete;
-    llama_mmap(struct llama_file * file, size_t prefetch = (size_t) -1, bool numa = false);
+    llama_mmap(struct llama_file * file, size_t prefetch = (size_t) -1, bool numa = false,
+               const ranges & lazy_ranges = {});
     ~llama_mmap();
 
     size_t size() const;
@@ -72,3 +76,12 @@ private:
 };
 
 size_t llama_path_max();
+
+struct llama_memory_range {
+    const void * addr = nullptr;
+    size_t size = 0;
+};
+
+using llama_memory_ranges = std::vector<llama_memory_range>;
+
+void llama_prefetch(llama_memory_ranges mr);

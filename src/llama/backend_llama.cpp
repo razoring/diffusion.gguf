@@ -155,6 +155,8 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
     n_embd_ = llama_model_n_embd(model_);
     n_embd_inp_ = llama_model_n_embd_inp(model_);
     if (n_embd_inp_ <= 0) n_embd_inp_ = n_embd_;
+    n_embd_out_ = llama_model_n_embd_out(model_);
+    if (n_embd_out_ <= 0) n_embd_out_ = n_embd_;
     const size_t init_sp_elems = 64 * static_cast<size_t>(std::max(1, n_embd_inp_));
     superpos_embd_buf_.resize(init_sp_elems, 0.0f);
 
@@ -242,6 +244,13 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
     cond_graph_loop_mode_ = (config.cuda_tuning.struct_size > 0)
         ? config.cuda_tuning.enable_cond_graph_loop
         : (config.cond_graph_loop ? 1 : 0);
+    {
+        char arch_buf[64] = {};
+        if (llama_model_meta_val_str(model_, "general.architecture", arch_buf, sizeof(arch_buf)) > 0 &&
+            std::string(arch_buf) == "qwen4exp") {
+            cond_graph_loop_mode_ = 0;
+        }
+    }
     graph_burst_iters_ = (config.cuda_tuning.struct_size > 0 && config.cuda_tuning.graph_burst_iters > 0)
         ? config.cuda_tuning.graph_burst_iters
         : 8;
@@ -276,12 +285,12 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
 
                 // Pre-allocate persistent dual token+embd batch (zero heap alloc per rollout/sync)
                 mtp_batch_cap_ = mtp_cparams.n_batch;
-                mtp_batch_ = llama_batch_init(mtp_batch_cap_, n_embd_, 1);
+                mtp_batch_ = llama_batch_init(mtp_batch_cap_, n_embd_out_, 1);
                 mtp_batch_.token = static_cast<llama_token*>(std::malloc(sizeof(llama_token) * static_cast<size_t>(mtp_batch_cap_)));
                 mtp_batch_initialized_ = (mtp_batch_.token != nullptr);
-                mtp_cur_h_.resize(static_cast<size_t>(n_embd_), 0.0f);
+                mtp_cur_h_.resize(static_cast<size_t>(n_embd_out_), 0.0f);
                 if (mtp_chain_heads_) {
-                    mtp_chain_h_.reserve(static_cast<size_t>(mtp_nextn_ + 1) * static_cast<size_t>(n_embd_));
+                    mtp_chain_h_.reserve(static_cast<size_t>(mtp_nextn_ + 1) * static_cast<size_t>(n_embd_out_));
                 }
 #if defined(GGML_USE_CUDA) || defined(DIFFUSION_USE_CUDA)
                 if (config.n_gpu_layers > 0 && kernels::has_gpu_reduction()) {
@@ -1019,7 +1028,7 @@ bool BackendLlama::mtp_sync_prefix(
     int n_tokens,
     int32_t seq_id
 ) {
-    if (!has_mtp() || !toks || !pos || n_tokens <= 0 || n_embd_ <= 0 || last_decode_n_tokens_ <= 0) return false;
+    if (!has_mtp() || !toks || !pos || n_tokens <= 0 || n_embd_out_ <= 0 || last_decode_n_tokens_ <= 0) return false;
 
     const float* h_tgt_base = llama_get_embeddings_nextn(ctx_);
     if (!h_tgt_base) {
@@ -1034,10 +1043,10 @@ bool BackendLlama::mtp_sync_prefix(
     }
 
     auto& pend = mtp_pending_h_[seq_id];
-    if (pend.size() != static_cast<size_t>(n_embd_)) {
-        pend.assign(static_cast<size_t>(n_embd_), 0.0f);
+    if (pend.size() != static_cast<size_t>(n_embd_out_)) {
+        pend.assign(static_cast<size_t>(n_embd_out_), 0.0f);
     }
-    const size_t row_bytes = static_cast<size_t>(n_embd_) * sizeof(float);
+    const size_t row_bytes = static_cast<size_t>(n_embd_out_) * sizeof(float);
 
     if (!mtp_mem_shared_) {
         llama_memory_t mem_mtp = llama_get_memory(mtp_ctx_);
@@ -1071,8 +1080,8 @@ bool BackendLlama::mtp_sync_prefix(
                     mtp_batch_.logits[i]   = 0;
                     const float* h_src = (idx == 0)
                         ? carry.data()
-                        : (h_tgt_base + static_cast<size_t>(idx - 1) * static_cast<size_t>(n_embd_));
-                    std::memcpy(mtp_batch_.embd + static_cast<size_t>(i) * static_cast<size_t>(n_embd_),
+                        : (h_tgt_base + static_cast<size_t>(idx - 1) * static_cast<size_t>(n_embd_out_));
+                    std::memcpy(mtp_batch_.embd + static_cast<size_t>(i) * static_cast<size_t>(n_embd_out_),
                                 h_src, row_bytes);
                 }
                 mtp_batch_.n_tokens = cur_n;
@@ -1088,7 +1097,7 @@ bool BackendLlama::mtp_sync_prefix(
     }
 
     // Stash last hidden state h_{last} for pairing with the next frontier anchor token
-    const float* h_last = h_tgt_base + static_cast<size_t>(n_tokens - 1) * static_cast<size_t>(n_embd_);
+    const float* h_last = h_tgt_base + static_cast<size_t>(n_tokens - 1) * static_cast<size_t>(n_embd_out_);
     std::memcpy(pend.data(), h_last, row_bytes);
     mtp_pending_valid_[seq_id] = true;
     mtp_kv_synced_pos_[seq_id] = pos[n_tokens - 1] + 1;
@@ -1105,13 +1114,13 @@ bool BackendLlama::predict_nextn_lattice(
     int32_t seq_id
 ) {
     out_lattice.clear();
-    if (!has_mtp() || k_steps <= 0 || n_embd_ <= 0) return false;
+    if (!has_mtp() || k_steps <= 0 || n_embd_out_ <= 0) return false;
 
     const float* h_init = nullptr;
     auto it_v = mtp_pending_valid_.find(seq_id);
     if (it_v != mtp_pending_valid_.end() && it_v->second) {
         auto it_h = mtp_pending_h_.find(seq_id);
-        if (it_h != mtp_pending_h_.end() && it_h->second.size() == static_cast<size_t>(n_embd_)) {
+        if (it_h != mtp_pending_h_.end() && it_h->second.size() == static_cast<size_t>(n_embd_out_)) {
             h_init = it_h->second.data();
         }
     }
@@ -1123,7 +1132,7 @@ bool BackendLlama::predict_nextn_lattice(
     const int steps = mtp_chain_heads_ ? std::min(k_steps, mtp_model_layers_) : std::min(k_steps, 16);
     if (steps <= 0) return false;
 
-    const size_t row_bytes = static_cast<size_t>(n_embd_) * sizeof(float);
+    const size_t row_bytes = static_cast<size_t>(n_embd_out_) * sizeof(float);
     llama_memory_t mem_mtp = llama_get_memory(mtp_ctx_);
     if (!mtp_mem_shared_) {
         llama_memory_seq_rm(mem_mtp, seq_id, pos, -1);
@@ -1134,14 +1143,14 @@ bool BackendLlama::predict_nextn_lattice(
         }
     }
 
-    if (mtp_cur_h_.size() != static_cast<size_t>(n_embd_)) {
-        mtp_cur_h_.resize(static_cast<size_t>(n_embd_));
+    if (mtp_cur_h_.size() != static_cast<size_t>(n_embd_out_)) {
+        mtp_cur_h_.resize(static_cast<size_t>(n_embd_out_));
     }
     std::memcpy(mtp_cur_h_.data(), h_init, row_bytes);
 
     std::vector<int32_t> chain_toks;
     if (mtp_chain_heads_) {
-        mtp_chain_h_.assign(h_init, h_init + n_embd_);
+        mtp_chain_h_.assign(h_init, h_init + n_embd_out_);
         chain_toks.reserve(static_cast<size_t>(steps + 1));
         chain_toks.push_back(last_token);
     }
@@ -1163,8 +1172,8 @@ bool BackendLlama::predict_nextn_lattice(
                 mtp_batch_.n_seq_id[c]  = 1;
                 mtp_batch_.seq_id[c][0] = seq_id;
                 mtp_batch_.logits[c]    = (c == n_chain - 1) ? 1 : 0;
-                std::memcpy(mtp_batch_.embd + static_cast<size_t>(c) * static_cast<size_t>(n_embd_),
-                            mtp_chain_h_.data() + static_cast<size_t>(c) * static_cast<size_t>(n_embd_),
+                std::memcpy(mtp_batch_.embd + static_cast<size_t>(c) * static_cast<size_t>(n_embd_out_),
+                            mtp_chain_h_.data() + static_cast<size_t>(c) * static_cast<size_t>(n_embd_out_),
                             row_bytes);
             }
             mtp_batch_.n_tokens = n_chain;
@@ -1259,7 +1268,7 @@ bool BackendLlama::predict_nextn_lattice(
             if (!next_h) break;
             if (mtp_chain_heads_) {
                 chain_toks.push_back(cur_tok);
-                mtp_chain_h_.insert(mtp_chain_h_.end(), next_h, next_h + n_embd_);
+                mtp_chain_h_.insert(mtp_chain_h_.end(), next_h, next_h + n_embd_out_);
             } else {
                 std::memcpy(mtp_cur_h_.data(), next_h, row_bytes);
             }

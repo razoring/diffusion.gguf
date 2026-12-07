@@ -148,6 +148,9 @@ struct ModelMetaHint {
     uint32_t n_vocab = 0;
     uint32_t ssm_state_size = 0;
     uint32_t ssm_time_step_rank = 0;
+    uint32_t hc_mult = 1;
+    uint32_t indexer_head_size = 0;
+    size_t   ple_table_bytes = 0;
     size_t   cpu_overridden_tensor_bytes = 0;
     size_t   mmproj_bytes = 0;
     size_t   draft_model_bytes = 0;

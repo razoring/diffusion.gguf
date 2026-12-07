@@ -93,3 +93,10 @@ add_executable(test_chat_template
 target_include_directories(test_chat_template PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(test_chat_template PRIVATE diffusion_core)
 add_test(NAME test_chat_template COMMAND test_chat_template)
+
+add_executable(test_qwen4exp_ops
+    unit/test_qwen4exp_ops.cpp
+)
+target_include_directories(test_qwen4exp_ops PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
+target_link_libraries(test_qwen4exp_ops PRIVATE ggml ggml-base)
+add_test(NAME test_qwen4exp_ops COMMAND test_qwen4exp_ops)

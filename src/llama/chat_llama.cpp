@@ -86,7 +86,9 @@ std::string ChatLlama::apply(
             inputs.chat_template_kwargs["enable_thinking"] = "false";
         }
         if (opts.reasoning_preserve_set) {
-            inputs.chat_template_kwargs["preserve_reasoning"] = opts.reasoning_preserve ? "true" : "false";
+            const char* pval = opts.reasoning_preserve ? "true" : "false";
+            inputs.chat_template_kwargs["preserve_reasoning"] = pval;
+            inputs.chat_template_kwargs["preserve_thinking"] = pval;
         }
 
         for (const auto& t : tools) {

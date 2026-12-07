@@ -255,6 +255,7 @@ private:
     int n_ctx_ = 0;
     int n_embd_ = 0;
     int n_embd_inp_ = 0;
+    int n_embd_out_ = 0;
     int last_decode_n_tokens_ = 0;
     bool skip_host_logits_copy_ = false;
     std::vector<float> superpos_embd_buf_;

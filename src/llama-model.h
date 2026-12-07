@@ -114,6 +114,7 @@ enum llm_type {
     LLM_TYPE_57B_A14B,
     LLM_TYPE_17B_16E, // llama4 Scout
     LLM_TYPE_17B_128E, // llama4 Maverick
+    LLM_TYPE_A3B,
     LLM_TYPE_A13B,
     LLM_TYPE_7B_A1B,
     LLM_TYPE_8B_A1B, // lfm2moe
@@ -219,6 +220,9 @@ struct llama_layer_nextn {
     struct ggml_tensor * shared_head_head_s    = nullptr;
     struct ggml_tensor * shared_head_head_in_s = nullptr;
     struct ggml_tensor * shared_head_norm      = nullptr;
+    struct ggml_tensor * hc_head_norm          = nullptr;
+    struct ggml_tensor * hc_head_down          = nullptr;
+    struct ggml_tensor * hc_head_up            = nullptr;
 };
 
 struct llama_layer {
@@ -525,6 +529,30 @@ struct llama_layer {
     struct ggml_tensor * indexer_attn_k   = nullptr;
     struct ggml_tensor * indexer_attn_q_b = nullptr; // note: for lora a/b, not bias
 
+    // qwen4exp (QSA, low-rank HC, PLE, merged GDN)
+    struct ggml_tensor * index_q_proj        = nullptr;
+    struct ggml_tensor * index_k_proj        = nullptr;
+    struct ggml_tensor * index_q_norm        = nullptr;
+    struct ggml_tensor * index_k_norm        = nullptr;
+    struct ggml_tensor * hc_attn_norm        = nullptr;
+    struct ggml_tensor * hc_attn_down        = nullptr;
+    struct ggml_tensor * hc_attn_up          = nullptr;
+    struct ggml_tensor * hc_attn_inject      = nullptr;
+    struct ggml_tensor * hc_attn_down_inject = nullptr;
+    struct ggml_tensor * hc_ffn_norm         = nullptr;
+    struct ggml_tensor * hc_ffn_down         = nullptr;
+    struct ggml_tensor * hc_ffn_up           = nullptr;
+    struct ggml_tensor * hc_ffn_inject       = nullptr;
+    struct ggml_tensor * hc_ffn_down_inject  = nullptr;
+    struct ggml_tensor * wqkv_z              = nullptr;
+    struct ggml_tensor * ssm_beta_alpha_cat  = nullptr;
+    struct ggml_tensor * ple_key             = nullptr;
+    struct ggml_tensor * ple_value           = nullptr;
+    struct ggml_tensor * ple_norm_key        = nullptr;
+    struct ggml_tensor * ple_norm_query      = nullptr;
+    struct ggml_tensor * ple_norm_conv       = nullptr;
+    struct ggml_tensor * ple_conv1d          = nullptr;
+
     // gemma4 layer output scale, reused for talkie embedding skip scale
     struct ggml_tensor * out_scale = nullptr;
 
@@ -583,10 +611,13 @@ struct llama_model {
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;
 
-    // DeepSeek-V4
+    // DeepSeek-V4 & Qwen4exp
     struct ggml_tensor * hc_head_fn    = nullptr;
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
+    struct ggml_tensor * hc_head_norm  = nullptr;
+    struct ggml_tensor * hc_head_down  = nullptr;
+    struct ggml_tensor * hc_head_up    = nullptr;
 
     // classifier
     struct ggml_tensor * cls       = nullptr;
@@ -602,6 +633,8 @@ struct llama_model {
     struct ggml_tensor * altup_proj           = nullptr;
     struct ggml_tensor * altup_unembd_proj    = nullptr;
     struct ggml_tensor * per_layer_tok_embd   = nullptr;
+    struct ggml_tensor * per_layer_tok_embd_s = nullptr;
+    float per_layer_tok_embd_scale            = 1.0f;
     struct ggml_tensor * per_layer_model_proj = nullptr;
     struct ggml_tensor * per_layer_proj_norm  = nullptr;
 
@@ -635,6 +668,9 @@ struct llama_model {
 
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
+
+    // which tensors can be prefetched (driven by TENSOR_READ_LAZY)
+    std::unordered_set<const ggml_tensor *> can_prefetch;
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
@@ -718,6 +754,14 @@ struct llama_model_base : public llama_model {
     const int TENSOR_NOT_REQUIRED;
     const int TENSOR_SKIP;
     const int TENSOR_SKIP_IF_VIRTUAL;
+    const int TENSOR_ALLOW_RESHAPE;
+    const int TENSOR_READ_LAZY;
+
+    struct nextn_flags_t {
+        int trunk = 0;
+        int mtp   = 0;
+    };
+    nextn_flags_t nextn_flags(llama_model_loader & ml, llm_tensor trunk_probe = LLM_TENSOR_ATTN_NORM) const;
 
     explicit llama_model_base(const llama_model_params & params);
     virtual ~llama_model_base() = default;

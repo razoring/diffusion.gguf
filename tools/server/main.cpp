@@ -1636,9 +1636,15 @@ int main(int argc, char **argv) {
     }
     if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
       std::string eff = body["reasoning_effort"].get<std::string>();
-      if (eff == "none" || eff == "off") chat_opts.enable_reasoning = 0;
-      else chat_opts.enable_reasoning = 1;
-      chat_opts.chat_template_kwargs["reasoning_effort"] = json(eff).dump();
+      if (eff == "none" || eff == "off") {
+        chat_opts.enable_reasoning = 0;
+        if (eff == "off") {
+          chat_opts.chat_template_kwargs["reasoning_effort"] = json(eff).dump();
+        }
+      } else {
+        chat_opts.enable_reasoning = 1;
+        chat_opts.chat_template_kwargs["reasoning_effort"] = json(eff).dump();
+      }
     }
     if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
       for (auto &kv : body["chat_template_kwargs"].items()) {

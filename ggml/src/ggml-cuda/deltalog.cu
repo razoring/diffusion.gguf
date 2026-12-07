@@ -34,6 +34,7 @@ struct DeltaLogLayerDevDesc {
     int32_t         d_conv_m1;
     int32_t         conv_dim;
     int32_t         is_kda;
+    int32_t         ple_kern;
 };
 
 struct DeltaLogDevChkState {
@@ -150,6 +151,7 @@ __global__ void deltalog_replay_batched_kernel(
     if (layer_idx >= n_layers) return;
 
     const DeltaLogLayerDevDesc L = layers[layer_idx];
+    if (L.S_v <= 0) return;
     const uint32_t h_idx   = blockIdx.x;
     const uint32_t seq_idx = blockIdx.y;
     if (h_idx >= (uint32_t) L.H_v) return;
@@ -321,6 +323,43 @@ __global__ void deltalog_save_conv_q8_0_kernel(
     blk->qs[lane] = (int8_t) __float2int_rn(val * inv_d);
 }
 
+__global__ void deltalog_save_ple_q8_0_kernel(
+        const float                       * __restrict__ ple_im2col,
+        int64_t                                          nb1_floats,
+        int64_t                                          nb2_floats,
+        int64_t                                          nb3_floats,
+        block_q8_0_dl                     * __restrict__ d_log_conv,
+        uint8_t                           * __restrict__ d_log_valid,
+        const ggml_cuda_deltalog_pass_dev * __restrict__ d_pass,
+        int32_t                                          ple_kern,
+        int32_t                                          conv_dim) {
+    const int32_t seq_idx = blockIdx.x;
+    const int32_t t       = blockIdx.y;
+    const int32_t c_blk   = blockIdx.z;
+    const int32_t lane    = threadIdx.x;
+
+    const int32_t p = d_pass->block_starts[seq_idx] + t;
+    if (p < 0 || p >= d_pass->max_tokens) return;
+
+    const int32_t c = c_blk * 32 + lane;
+    float val = 0.0f;
+    if (c < conv_dim) {
+        val = ple_im2col[(int64_t) seq_idx * nb3_floats + (int64_t) c * nb2_floats + (int64_t) t * nb1_floats + (ple_kern - 1)];
+    }
+
+    float amax = fabsf(val);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+    const float d     = amax / 127.0f;
+    const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+
+    const int32_t n_blk_c = (conv_dim + 31) / 32;
+    block_q8_0_dl * blk = &d_log_conv[(int64_t) p * n_blk_c + c_blk];
+    if (lane == 0) blk->d = __float2half(d);
+    blk->qs[lane] = (int8_t) __float2int_rn(val * inv_d);
+    if (c_blk == 0 && lane == 0) d_log_valid[p] = 1;
+}
+
 template <int SV>
 static void launch_batched_replay_sv(const DeltaLogDeviceGroup & grp, int32_t n_blocks, cudaStream_t stream) {
     const int num_warps = 4;
@@ -376,19 +415,26 @@ bool ggml_cuda_deltalog_configure(
 
     for (int i = 0; i < n_layers; ++i) {
         const auto & d = layers[i];
-        if (d.device_id < 0 || d.S_v <= 0 || (d.S_v % 32) != 0) return false;
-        const size_t s_elems = (size_t) d.S_v * d.S_v * d.H_v;
+        if (d.device_id < 0) return false;
+        if (d.ple_kern > 0) {
+            if (d.conv_dim <= 0 || d.d_conv_m1 <= 0 || !d.r_base || !d.conv_w) return false;
+        } else {
+            if (d.S_v <= 0 || (d.S_v % 32) != 0) return false;
+        }
+        const size_t s_elems = d.S_v > 0 ? (size_t) d.S_v * d.S_v * d.H_v : 0;
         const size_t r_elems = (size_t) d.d_conv_m1 * d.conv_dim;
-        const size_t n_blk_s = (size_t) d.S_v / 32;
+        const size_t n_blk_s = d.S_v > 0 ? (size_t) d.S_v / 32 : 0;
         const size_t n_blk_c = ((size_t) d.conv_dim + 31) / 32;
 
         bytes_fixed_dev[d.device_id] += s_elems * sizeof(float)
                                       + r_elems * sizeof(float)
-                                      + (size_t) GGML_CUDA_DELTALOG_MAX_BLOCKS * 8 * d.H_v * d.S_v * sizeof(float)
+                                      + (d.S_v > 0 ? (size_t) GGML_CUDA_DELTALOG_MAX_BLOCKS * 8 * d.H_v * d.S_v * sizeof(float) : 0)
                                       + 4096;
-        bytes_per_chk_dev[d.device_id] += s_elems * sizeof(half);
-        bytes_per_tok_dev[d.device_id] += ((size_t) d.H_k * n_blk_s + (size_t) d.H_v * n_blk_s + n_blk_c) * sizeof(block_q8_0_dl)
-                                        + (size_t) d.H_v * (d.is_kda ? d.S_v : 1) * sizeof(half) + 1;
+        if (d.S_v > 0) {
+            bytes_per_chk_dev[d.device_id] += s_elems * sizeof(half);
+        }
+        bytes_per_tok_dev[d.device_id] += ((d.S_v > 0 ? ((size_t) d.H_k * n_blk_s + (size_t) d.H_v * n_blk_s) : 0) + n_blk_c) * sizeof(block_q8_0_dl)
+                                        + (d.S_v > 0 ? (size_t) d.H_v * (d.is_kda ? d.S_v : 1) * sizeof(half) : 0) + 1;
     }
 
     for (int dev = 0; dev <= max_dev; ++dev) {
@@ -421,9 +467,9 @@ bool ggml_cuda_deltalog_configure(
 
         const auto & d = st.desc;
         ggml_cuda_set_device(d.device_id);
-        const size_t s_elems = (size_t) d.S_v * d.S_v * d.H_v;
+        const size_t s_elems = d.S_v > 0 ? (size_t) d.S_v * d.S_v * d.H_v : 0;
         const size_t r_elems = (size_t) d.d_conv_m1 * d.conv_dim;
-        const size_t n_blk_s = (size_t) d.S_v / 32;
+        const size_t n_blk_s = d.S_v > 0 ? (size_t) d.S_v / 32 : 0;
         const size_t n_blk_c = ((size_t) d.conv_dim + 31) / 32;
 
         auto alloc = [&](auto ** ptr, size_t bytes) -> bool {
@@ -432,16 +478,19 @@ bool ggml_cuda_deltalog_configure(
             return true;
         };
 
+        if (d.S_v > 0) {
+            ok = ok
+                && alloc(&st.d_s_prompt,      s_elems * sizeof(float))
+                && alloc(&st.d_s_pool,        (size_t) n_checkpoints * s_elems * sizeof(half))
+                && alloc(&st.d_log_k,         (size_t) max_tokens * d.H_k * n_blk_s * sizeof(block_q8_0_dl))
+                && alloc(&st.d_log_delta,     (size_t) max_tokens * d.H_v * n_blk_s * sizeof(block_q8_0_dl))
+                && alloc(&st.d_delta_scratch, (size_t) GGML_CUDA_DELTALOG_MAX_BLOCKS * 8 * d.H_v * d.S_v * sizeof(float))
+                && alloc(&st.d_log_g,         (size_t) max_tokens * d.H_v * (d.is_kda ? d.S_v : 1) * sizeof(half));
+        }
         ok = ok
-            && alloc(&st.d_s_prompt,      s_elems * sizeof(float))
-            && alloc(&st.d_r_prompt,      r_elems * sizeof(float))
-            && alloc(&st.d_s_pool,        (size_t) n_checkpoints * s_elems * sizeof(half))
-            && alloc(&st.d_log_k,         (size_t) max_tokens * d.H_k * n_blk_s * sizeof(block_q8_0_dl))
-            && alloc(&st.d_log_delta,     (size_t) max_tokens * d.H_v * n_blk_s * sizeof(block_q8_0_dl))
-            && alloc(&st.d_delta_scratch, (size_t) GGML_CUDA_DELTALOG_MAX_BLOCKS * 8 * d.H_v * d.S_v * sizeof(float))
-            && alloc(&st.d_log_g,         (size_t) max_tokens * d.H_v * (d.is_kda ? d.S_v : 1) * sizeof(half))
-            && alloc(&st.d_log_conv,      (size_t) max_tokens * n_blk_c * sizeof(block_q8_0_dl))
-            && alloc(&st.d_log_valid,     (size_t) max_tokens * sizeof(uint8_t));
+            && alloc(&st.d_r_prompt,  r_elems * sizeof(float))
+            && alloc(&st.d_log_conv,  (size_t) max_tokens * n_blk_c * sizeof(block_q8_0_dl))
+            && alloc(&st.d_log_valid, (size_t) max_tokens * sizeof(uint8_t));
         if (!ok) break;
     }
 
@@ -469,12 +518,15 @@ bool ggml_cuda_deltalog_configure(
                 dd.d_conv_m1   = st.desc.d_conv_m1;
                 dd.conv_dim    = st.desc.conv_dim;
                 dd.is_kda      = st.desc.is_kda;
+                dd.ple_kern    = st.desc.ple_kern;
                 host_descs.push_back(dd);
 
-                grp.max_S_v      = std::max(grp.max_S_v, dd.S_v);
-                grp.max_H_v      = std::max(grp.max_H_v, dd.H_v);
+                if (dd.S_v > 0) {
+                    grp.max_S_v = std::max(grp.max_S_v, dd.S_v);
+                    grp.max_H_v = std::max(grp.max_H_v, dd.H_v);
+                    grp.is_kda  = dd.is_kda;
+                }
                 grp.max_conv_dim = std::max(grp.max_conv_dim, dd.conv_dim);
-                grp.is_kda       = dd.is_kda;
             }
             if (host_descs.empty()) continue;
 
@@ -528,9 +580,11 @@ void ggml_cuda_deltalog_capture_prompt(void * const * streams_by_dev, int32_t n_
         cudaStream_t stream = (streams_by_dev && d.device_id < n_devs)
                               ? (cudaStream_t) streams_by_dev[d.device_id]
                               : nullptr;
-        const size_t s_bytes = (size_t) d.S_v * d.S_v * d.H_v * sizeof(float);
         const size_t r_bytes = (size_t) d.d_conv_m1 * d.conv_dim * sizeof(float);
-        cudaMemcpyAsync(st.d_s_prompt, d.s_base, s_bytes, cudaMemcpyDeviceToDevice, stream);
+        if (d.S_v > 0) {
+            const size_t s_bytes = (size_t) d.S_v * d.S_v * d.H_v * sizeof(float);
+            cudaMemcpyAsync(st.d_s_prompt, d.s_base, s_bytes, cudaMemcpyDeviceToDevice, stream);
+        }
         cudaMemcpyAsync(st.d_r_prompt, d.r_base, r_bytes, cudaMemcpyDeviceToDevice, stream);
         cudaMemsetAsync(st.d_log_valid, 0, (size_t) st.max_tokens * sizeof(uint8_t), stream);
     }
@@ -762,16 +816,20 @@ bool ggml_cuda_deltalog_advance_anchor(
                               ? (cudaStream_t) streams_by_dev[d.device_id]
                               : nullptr;
 
-        const size_t s_bytes = (size_t) d.S_v * d.S_v * d.H_v * sizeof(float);
         const size_t r_bytes = (size_t) d.d_conv_m1 * d.conv_dim * sizeof(float);
-        cudaMemcpyAsync(st.d_s_prompt, d.s_base, s_bytes, cudaMemcpyDeviceToDevice, stream);
+        if (d.S_v > 0) {
+            const size_t s_bytes = (size_t) d.S_v * d.S_v * d.H_v * sizeof(float);
+            cudaMemcpyAsync(st.d_s_prompt, d.s_base, s_bytes, cudaMemcpyDeviceToDevice, stream);
+        }
         cudaMemcpyAsync(st.d_r_prompt, d.r_base, r_bytes, cudaMemcpyDeviceToDevice, stream);
 
-        const size_t n_blk_s = (size_t) d.S_v / 32;
         const size_t n_blk_c = ((size_t) d.conv_dim + 31) / 32;
-        shift_buf(st.d_log_k,     d.H_k * n_blk_s * sizeof(block_q8_0_dl),       advance_tokens, keep, st.max_tokens, stream);
-        shift_buf(st.d_log_delta, d.H_v * n_blk_s * sizeof(block_q8_0_dl),       advance_tokens, keep, st.max_tokens, stream);
-        shift_buf(st.d_log_g,     d.H_v * (d.is_kda ? d.S_v : 1) * sizeof(half), advance_tokens, keep, st.max_tokens, stream);
+        if (d.S_v > 0) {
+            const size_t n_blk_s = (size_t) d.S_v / 32;
+            shift_buf(st.d_log_k,     d.H_k * n_blk_s * sizeof(block_q8_0_dl),       advance_tokens, keep, st.max_tokens, stream);
+            shift_buf(st.d_log_delta, d.H_v * n_blk_s * sizeof(block_q8_0_dl),       advance_tokens, keep, st.max_tokens, stream);
+            shift_buf(st.d_log_g,     d.H_v * (d.is_kda ? d.S_v : 1) * sizeof(half), advance_tokens, keep, st.max_tokens, stream);
+        }
         shift_buf(st.d_log_conv,  n_blk_c * sizeof(block_q8_0_dl),               advance_tokens, keep, st.max_tokens, stream);
         shift_buf(st.d_log_valid, sizeof(uint8_t),                               advance_tokens, keep, st.max_tokens, stream);
     }
@@ -808,6 +866,7 @@ static void fill_layer_view(const DeltaLogGlobal & g, const DeltaLogLayerState &
     out->H_k             = st.desc.H_k;
     out->d_conv_m1       = st.desc.d_conv_m1;
     out->conv_dim        = st.desc.conv_dim;
+    out->ple_kern        = st.desc.ple_kern;
     out->max_tokens      = st.max_tokens;
     out->d_pass          = &g.dev_groups[st.desc.device_id].d_ctrl->pass;
     out->d_log_k         = st.d_log_k;
@@ -835,7 +894,19 @@ bool ggml_cuda_deltalog_lookup_by_conv_w(int device_id, const void * conv_w_ptr,
     auto & g = dl_global();
     if (!g.pass_active || !conv_w_ptr) return false;
     for (const auto & st : g.layers) {
-        if (st.desc.device_id == device_id && st.desc.conv_w == conv_w_ptr) {
+        if (st.desc.device_id == device_id && st.desc.ple_kern == 0 && st.desc.conv_w == conv_w_ptr) {
+            fill_layer_view(g, st, out);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ggml_cuda_deltalog_lookup_by_ple_w(int device_id, const void * conv_w_ptr, ggml_cuda_deltalog_layer_view * out) {
+    auto & g = dl_global();
+    if (!g.pass_active || !conv_w_ptr) return false;
+    for (const auto & st : g.layers) {
+        if (st.desc.device_id == device_id && st.desc.ple_kern > 0 && st.desc.conv_w == conv_w_ptr) {
             fill_layer_view(g, st, out);
             return true;
         }
@@ -862,6 +933,24 @@ void ggml_cuda_deltalog_save_conv_input(
     deltalog_save_conv_q8_0_kernel<<<grid, 32, 0, stream>>>(
         conv_input_d, nb1_bytes / (int64_t) sizeof(float), nb2_bytes / (int64_t) sizeof(float),
         view.d_log_conv, view.d_pass, view.d_conv_m1, view.conv_dim);
+}
+
+void ggml_cuda_deltalog_save_ple_input(
+        const ggml_cuda_deltalog_layer_view & view,
+        const float                         * ple_im2col_d,
+        int64_t                               nb1_bytes,
+        int64_t                               nb2_bytes,
+        int64_t                               nb3_bytes,
+        cudaStream_t                          stream) {
+    if (!view.active || view.n_blocks <= 0 || view.block_len <= 0 || view.ple_kern <= 0) return;
+    const int32_t n_blk_c = (view.conv_dim + 31) / 32;
+    dim3 grid(view.n_blocks, view.block_len, n_blk_c);
+    deltalog_save_ple_q8_0_kernel<<<grid, 32, 0, stream>>>(
+        ple_im2col_d,
+        nb1_bytes / (int64_t) sizeof(float),
+        nb2_bytes / (int64_t) sizeof(float),
+        nb3_bytes / (int64_t) sizeof(float),
+        view.d_log_conv, view.d_log_valid, view.d_pass, view.ple_kern, view.conv_dim);
 }
 
 namespace {

@@ -313,6 +313,16 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     // these are not too big so keep them as it is
     quantize &= name.find("per_layer_model_proj") == std::string::npos;
 
+    if (arch == LLM_ARCH_QWEN4EXP) {
+        quantize &= name.find("hc_")              == std::string::npos;
+        quantize &= name.find("ple_")             == std::string::npos;
+        quantize &= name.find("indexer.")         == std::string::npos;
+        quantize &= name.find("output_hc_")       == std::string::npos;
+        quantize &= name.find("nextn.hc_head_")   == std::string::npos;
+        quantize &= name.find("ssm_a")            == std::string::npos;
+        quantize &= name.find("ssm_dt")           == std::string::npos;
+    }
+
     // do not quantize positional embeddings and token types (BERT)
     quantize &= name != LLM_TN(arch)(LLM_TENSOR_POS_EMBD,    "weight");
     quantize &= name != LLM_TN(arch)(LLM_TENSOR_TOKEN_TYPES, "weight");

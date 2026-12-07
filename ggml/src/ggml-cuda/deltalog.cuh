@@ -30,6 +30,7 @@ struct ggml_cuda_deltalog_layer_desc {
     int32_t      d_conv_m1;
     int32_t      conv_dim;
     int32_t      is_kda;
+    int32_t      ple_kern;     // 0 for GDN/KDA, > 0 for PLE conv1d (S_v == 0)
 };
 
 struct ggml_cuda_deltalog_layer_view {
@@ -41,6 +42,7 @@ struct ggml_cuda_deltalog_layer_view {
     int32_t                             H_k;
     int32_t                             d_conv_m1;
     int32_t                             conv_dim;
+    int32_t                             ple_kern;
     int32_t                             max_tokens;
     const ggml_cuda_deltalog_pass_dev * d_pass;
     block_q8_0_dl                     * d_log_k;
@@ -96,15 +98,23 @@ void ggml_cuda_deltalog_emit_graph_invalidate(
     const int32_t * d_min_dirty_pos,
     void          * cuda_stream);
 
-// Fast O(1) lookup used inside gated_delta_net.cu and ssm-conv.cu
+// Fast O(1) lookup used inside gated_delta_net.cu, ssm-conv.cu, and ggml-cuda.cu (PLE conv)
 bool ggml_cuda_deltalog_lookup_by_s(int device_id, const void * s_ptr, ggml_cuda_deltalog_layer_view * out);
 bool ggml_cuda_deltalog_lookup_by_conv_w(int device_id, const void * conv_w_ptr, ggml_cuda_deltalog_layer_view * out);
+bool ggml_cuda_deltalog_lookup_by_ple_w(int device_id, const void * conv_w_ptr, ggml_cuda_deltalog_layer_view * out);
 
-// Post-GDN delta Q8_0 quantization & post-ssm_conv raw token Q8_0 logging
+// Post-GDN delta Q8_0 quantization & post-ssm_conv / PLE raw token Q8_0 logging
 void ggml_cuda_deltalog_quantize_delta(const ggml_cuda_deltalog_layer_view & view, cudaStream_t stream);
 void ggml_cuda_deltalog_save_conv_input(
     const ggml_cuda_deltalog_layer_view & view,
     const float                         * conv_input_d,
     int64_t                               nb1_bytes,
     int64_t                               nb2_bytes,
+    cudaStream_t                          stream);
+void ggml_cuda_deltalog_save_ple_input(
+    const ggml_cuda_deltalog_layer_view & view,
+    const float                         * ple_im2col_d,
+    int64_t                               nb1_bytes,
+    int64_t                               nb2_bytes,
+    int64_t                               nb3_bytes,
     cudaStream_t                          stream);

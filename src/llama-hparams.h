@@ -3,11 +3,14 @@
 #include "llama.h"
 
 #include <array>
+#include <bitset>
 #include <cassert>
 
 // bump if necessary
 #define LLAMA_MAX_LAYERS  512
 #define LLAMA_MAX_EXPERTS 512 // Qwen3 Next
+#define LLAMA_MAX_PLE_NGRAM 8
+#define LLAMA_MAX_PLE_HEADS 64
 
 enum llama_expert_gating_func_type {
     LLAMA_EXPERT_GATING_FUNC_TYPE_NONE           = 0,
@@ -228,12 +231,16 @@ struct llama_hparams {
     std::array<float, LLAMA_MAX_LAYERS> xielu_beta;
     std::array<float, LLAMA_MAX_LAYERS> xielu_eps;
 
-    // DSA (deepseek sparse attention)
-    uint32_t indexer_n_head    = 0;
-    uint32_t indexer_head_size = 0;
-    uint32_t indexer_top_k     = 0;
+    // DSA (deepseek sparse attention) & QSA k-pool
+    uint32_t indexer_n_head            = 0;
+    uint32_t indexer_head_size         = 0;
+    uint32_t indexer_top_k             = 0;
+    uint32_t indexer_kpool             = 0;
+    bool     indexer_kpool_select_tail = true;
+    uint32_t indexer_kpool_row         = 3;
+    bool     indexer_kpool_by_order    = false;
 
-    // DeepSeek-V4
+    // DeepSeek-V4 & Qwen4exp Hyper-Connections
     uint32_t dsv4_o_group_count        = 0;
     uint32_t dsv4_o_lora_rank          = 0;
     uint32_t dsv4_hc_mult              = 0;
@@ -241,7 +248,25 @@ struct llama_hparams {
     uint32_t dsv4_hash_layer_count     = 0;
     float    dsv4_compress_rope_base   = 0.0f;
     float    dsv4_hc_eps               = 0.0f;
+    uint32_t hc_low_rank               = 0;
     std::array<uint32_t, LLAMA_MAX_LAYERS> dsv4_compress_ratios;
+
+    // PLE n-gram hash embeddings (qwen4exp)
+    uint32_t ple_ngram_size      = 0;
+    uint32_t ple_heads_per_ngram = 0;
+    uint32_t ple_conv_kernel     = 0;
+    uint32_t ple_n_heads         = 0;
+    uint32_t ple_head_dim        = 0;
+    uint32_t ple_eos_token_id    = 0;
+    uint32_t ple_image_token_id  = 0;
+    llama_token ple_embd_token   = LLAMA_TOKEN_NULL;
+    std::bitset<LLAMA_MAX_LAYERS> is_ple_impl;
+    std::array<uint64_t, LLAMA_MAX_PLE_NGRAM> ple_layer_multipliers = {};
+    std::array<uint32_t, LLAMA_MAX_PLE_HEADS> ple_head_offsets      = {};
+    std::array<uint32_t, LLAMA_MAX_PLE_HEADS> ple_head_vocab_sizes  = {};
+
+    bool is_ple(uint32_t il) const;
+    uint32_t ple_conv_state() const;
 
     // qwen3vl deepstack
     // When parsed from GGUF, this implies the first N layers consume the first

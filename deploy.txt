@@ -11,3 +11,6 @@ $env:PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1\bin;C:\Pro
 
 ## 4. Start OpenAI-Compatible Server
 .\build-ninja-cuda\bin\diffusion-server.exe -m models\Qwen3.8-27B-UD-Q4_K_M.gguf -c 16000 --host 0.0.0.0 --port 8080
+
+## 5. Rebuild Server & CLI (cmd.exe or PowerShell)
+cmd /c '"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" && cmake --build build-ninja-cuda --target diffusion-server diffusion-cli'

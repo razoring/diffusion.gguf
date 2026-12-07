@@ -45,6 +45,9 @@ struct llama_cparams {
     bool auto_fgdn;
     bool fused_lid;          // use fused lightning indexer
     bool auto_flid;
+    bool fused_dsv4_hc_pre;  // use fused dsv4 hyper-connection pre-mix
+    bool fused_dsv4_hc_post; // use fused dsv4 hyper-connection post-combine
+    bool fused_top_k_mask;   // use fused top-k mask construction
     bool no_perf;
     bool warmup;             // TODO: remove [TAG_LLAMA_GRAPH_NO_WARMUP]
     bool op_offload;

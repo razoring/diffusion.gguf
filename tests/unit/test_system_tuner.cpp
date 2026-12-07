@@ -431,6 +431,38 @@ int main() {
         }
     }
 
-    std::cout << "test_system_tuner PASSED (all 10 cases)\n";
+    // 11. qwen4exp: host-paged PLE table excluded from VRAM, mirrored idx KV counted, cond_graph_loop forced off
+    {
+        SystemProfile sys_nv;
+        sys_nv.os_name = "Windows";
+        sys_nv.cpu_threads = 16;
+        sys_nv.gpus.push_back(make_gpu(0, "RTX 4090", 8, 9, 24, 128, 2520, 1008.0, 330.0, 72, 48, 26.0, 8.0, true));
+        sys_nv.gpu_count = 1;
+
+        ModelMetaHint m_q4;
+        m_q4.model_bytes = 25ULL << 30;
+        m_q4.ple_table_bytes = 6ULL << 30; // host-paged by default -> 19 GiB GPU weight
+        m_q4.n_layer_all = 40;
+        m_q4.n_head_kv = 4;
+        m_q4.key_length = 128;
+        m_q4.full_attention_interval = 4;
+        m_q4.train_ctx_len = 262144;
+        m_q4.embd = 2048;
+        m_q4.n_vocab = 248320;
+        m_q4.ssm_state_size = 128;
+        m_q4.ssm_time_step_rank = 32;
+        m_q4.hc_mult = 4;
+        m_q4.indexer_head_size = 128;
+        m_q4.model_arch = "qwen4exp";
+
+        BackendConfig b;
+        GenParams p;
+        ExplicitFlags f;
+        auto_tune_system_with_profile(sys_nv, b, p, f, false, &m_q4);
+        assert(b.n_gpu_layers >= 40);                  // fits 24 GB once 6 GiB PLE table excluded
+        assert(b.cuda_tuning.enable_cond_graph_loop == 0); // disabled for qwen4exp host PLE/kpool inputs
+    }
+
+    std::cout << "test_system_tuner PASSED (all 11 cases)\n";
     return 0;
 }

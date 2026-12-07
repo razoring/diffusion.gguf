@@ -43,6 +43,9 @@ enum llm_fused_op {
     LLM_FUSED_OP_GDN_AR,
     LLM_FUSED_OP_GDN_CH,
     LLM_FUSED_OP_LIGHTNING_INDEXER,
+    LLM_FUSED_OP_DSV4_HC_PRE,
+    LLM_FUSED_OP_DSV4_HC_POST,
+    LLM_FUSED_OP_TOP_K_MASK,
 };
 
 enum llm_ffn_op_type : int {
@@ -142,7 +145,8 @@ public:
 // similar to llm_graph_input_embd but with an additional hidden state input
 class llm_graph_input_embd_h : public llm_graph_input_i {
 public:
-    llm_graph_input_embd_h(int64_t n_embd) : n_embd(n_embd) {}
+    llm_graph_input_embd_h(int64_t n_embd, int64_t n_embd_h = -1) :
+        n_embd(n_embd), n_embd_h(n_embd_h > 0 ? n_embd_h : n_embd) {}
     virtual ~llm_graph_input_embd_h() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -158,9 +162,10 @@ public:
     ggml_tensor * weights_2 = nullptr; // F32 [1, n_batch]
     ggml_tensor * weights_m = nullptr; // F32 [1, n_batch]
     ggml_tensor * weights_4 = nullptr; // F32 [1, n_batch]
-    ggml_tensor * h      = nullptr; // F32 [n_embd, n_batch]
+    ggml_tensor * h      = nullptr; // F32 [n_embd_h, n_batch]
 
-    const int64_t n_embd = 0;
+    const int64_t n_embd   = 0;
+    const int64_t n_embd_h = 0;
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {
@@ -1068,9 +1073,12 @@ struct llm_graph_context {
     //
 
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd) const;
+    ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;
     ggml_tensor * build_inp_pos() const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
+    bool          crop_before_nextn(ggml_tensor * inp_out_ids) const;
+    bool          crop_after_nextn(ggml_tensor * inp_out_ids) const;
     ggml_tensor * build_inp_mean() const;
     ggml_tensor * build_inp_cls() const;
 

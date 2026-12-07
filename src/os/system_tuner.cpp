@@ -249,6 +249,9 @@ struct ModelMeta {
     uint32_t n_head = 0;
     uint32_t ssm_state_size = 0;
     uint32_t ssm_time_step_rank = 0;
+    uint32_t hc_mult = 1;
+    uint32_t indexer_head_size = 0;
+    size_t   ple_table_bytes = 0;
     std::string model_arch;
 
     // Draft model metadata (populated strictly when speculative decoding is opted in)
@@ -430,11 +433,24 @@ static ModelMeta inspect_model_meta(
                 m.ssm_state_size = gguf_get_val_u32(gctx, i);
             } else if (str_ends_with(key, ".ssm.time_step_rank") && m.ssm_time_step_rank == 0) {
                 m.ssm_time_step_rank = gguf_get_val_u32(gctx, i);
+            } else if (str_ends_with(key, ".hyper_connection.count") && m.hc_mult <= 1) {
+                m.hc_mult = std::max<uint32_t>(1u, gguf_get_val_u32(gctx, i));
+            } else if (str_ends_with(key, ".attention.indexer.key_length") && m.indexer_head_size == 0) {
+                m.indexer_head_size = gguf_get_val_u32(gctx, i);
             } else if (key == "tokenizer.ggml.tokens") {
                 m.n_vocab = static_cast<uint32_t>(gguf_get_arr_n(gctx, i));
             }
         }
         m.cpu_overridden_tensor_bytes = compute_cpu_overridden_bytes_from_gguf(gctx, backend, flags);
+        if (m.model_arch == "qwen4exp") {
+            const int64_t n_tensors = gguf_get_n_tensors(gctx);
+            for (int64_t t = 0; t < n_tensors; ++t) {
+                const char* tname = gguf_get_tensor_name(gctx, t);
+                if (tname && std::strcmp(tname, "per_layer_token_embd.weight") == 0) {
+                    m.ple_table_bytes += gguf_get_tensor_size(gctx, t);
+                }
+            }
+        }
         gguf_free(gctx);
     } catch (...) {}
     return m;
@@ -466,6 +482,9 @@ void auto_tune_system_with_profile(
         meta.n_vocab                     = model_hint->n_vocab;
         meta.ssm_state_size              = model_hint->ssm_state_size;
         meta.ssm_time_step_rank          = model_hint->ssm_time_step_rank;
+        meta.hc_mult                     = std::max<uint32_t>(1u, model_hint->hc_mult);
+        meta.indexer_head_size           = model_hint->indexer_head_size;
+        meta.ple_table_bytes             = model_hint->ple_table_bytes;
         meta.model_arch                  = model_hint->model_arch;
         meta.draft_arch                  = model_hint->draft_arch;
         meta.draft_n_layer               = model_hint->draft_n_layer;
@@ -481,8 +500,9 @@ void auto_tune_system_with_profile(
             params.speculative.is_enabled() ? params.speculative.draft_model_path : std::string());
     }
 
-    const size_t gpu_model_bytes = (meta.model_bytes > meta.cpu_overridden_tensor_bytes)
-        ? (meta.model_bytes - meta.cpu_overridden_tensor_bytes)
+    const size_t host_paged_bytes = meta.cpu_overridden_tensor_bytes + meta.ple_table_bytes;
+    const size_t gpu_model_bytes = (meta.model_bytes > host_paged_bytes)
+        ? (meta.model_bytes - host_paged_bytes)
         : 0ULL;
 
     // Multimodal projector VRAM footprint (--mmproj / --no-mmproj-offload)
@@ -676,6 +696,7 @@ void auto_tune_system_with_profile(
     // 4. Analytical Scratch Footprint & Micro-batch Scaling
     const uint32_t s_v = (meta.ssm_state_size > 0) ? meta.ssm_state_size : 128u;
     const uint32_t h_v = (meta.ssm_time_step_rank > 0) ? meta.ssm_time_step_rank : 32u;
+    const size_t hc_mult = std::max<size_t>(1u, meta.hc_mult);
     const size_t recurrent_state_bytes = (recurrent_layers > 0)
         ? static_cast<size_t>(recurrent_layers) * h_v * s_v * s_v * sizeof(float) * 4ULL
         : 0ULL;
@@ -684,13 +705,17 @@ void auto_tune_system_with_profile(
         ? static_cast<size_t>(std::max(1, meta.nextn_predict_layers)) * 2ULL * meta.n_head_kv * meta.key_length * static_cast<size_t>(seq_count)
         : 0ULL;
     const size_t mtp_buf_bytes = user_enabled_mtp
-        ? (static_cast<size_t>(std::max(64, backend.n_ubatch)) * meta.embd * sizeof(float) +
+        ? (static_cast<size_t>(std::max(64, backend.n_ubatch)) * (static_cast<size_t>(meta.embd) * hc_mult) * sizeof(float) +
            static_cast<size_t>(std::max(128, backend.n_ctx)) * mtp_kv_elems_per_tok * 2ULL)
         : 0ULL;
 
     const int ctx = std::max(128, backend.n_ctx);
-    const size_t kv_bytes_f16  = backend.no_kv_offload ? 0ULL : static_cast<size_t>(ctx * kv_elems_per_token * 2.0);
-    const size_t kv_bytes_q8_0 = backend.no_kv_offload ? 0ULL : static_cast<size_t>(ctx * kv_elems_per_token * 1.0625);
+    const size_t idx_kv_elems_per_tok = (meta.model_arch == "qwen4exp" && meta.indexer_head_size > 0)
+        ? static_cast<size_t>(num_attn_layers) * 2ULL * meta.indexer_head_size * static_cast<size_t>(seq_count) * static_cast<size_t>(std::max(1, gpu_count))
+        : 0ULL;
+    const size_t kv_total_elems_per_tok = kv_elems_per_token + idx_kv_elems_per_tok;
+    const size_t kv_bytes_f16  = backend.no_kv_offload ? 0ULL : static_cast<size_t>(ctx * kv_total_elems_per_tok * 2.0);
+    const size_t kv_bytes_q8_0 = backend.no_kv_offload ? 0ULL : static_cast<size_t>(ctx * kv_total_elems_per_tok * 1.0625);
     const size_t preliminary_scratch = recurrent_state_bytes + logits_buf_bytes + mtp_buf_bytes + (256ULL << 20);
 
     // 5. KV Cache Quantization Cascade
@@ -717,7 +742,7 @@ void auto_tune_system_with_profile(
     else if (backend.cache_type_k == "q4_0" || backend.cache_type_v == "q4_0" ||
              backend.cache_type_k == "q4_1" || backend.cache_type_v == "q4_1" ||
              backend.cache_type_k == "iq4_nl" || backend.cache_type_v == "iq4_nl") bpe = 0.5625;
-    const size_t selected_kv_bytes = static_cast<size_t>(ctx * kv_elems_per_token * bpe);
+    const size_t selected_kv_bytes = static_cast<size_t>(ctx * kv_total_elems_per_tok * bpe);
     const size_t kv_vram_bytes = backend.no_kv_offload ? 0ULL : selected_kv_bytes;
 
     // Auto-fallback mmproj to CPU if tight VRAM and user didn't force GPU offload
@@ -752,7 +777,7 @@ void auto_tune_system_with_profile(
     }
 
     const size_t compute_graph_bytes =
-        static_cast<size_t>(std::max(64, backend.n_ubatch)) * static_cast<size_t>(meta.embd) * sizeof(float) * 16ULL +
+        static_cast<size_t>(std::max(64, backend.n_ubatch)) * (static_cast<size_t>(meta.embd) * hc_mult) * sizeof(float) * 16ULL +
         (192ULL << 20);
     const size_t scratch_bytes = recurrent_state_bytes + logits_buf_bytes + mtp_buf_bytes + compute_graph_bytes;
 
@@ -1021,7 +1046,7 @@ void auto_tune_system_with_profile(
     }
 
     ct.enable_smem_spilling = 1;
-    if (!backend.cond_graph_loop) {
+    if (!backend.cond_graph_loop || meta.model_arch == "qwen4exp") {
         ct.enable_cond_graph_loop = 0;
     } else if (backend.split_mode == 3 && gpu_count >= 2) {
         ct.enable_cond_graph_loop = 2;

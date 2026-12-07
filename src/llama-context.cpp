@@ -9,6 +9,7 @@
 #include "llama-memory.h"
 #include "llama-kv-cache.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
@@ -62,6 +63,24 @@ static const llm_fused_op_probe llm_fused_op_gdn_ch_probe = {
 static const llm_fused_op_probe llm_fused_op_lid_probe = {
     /*.op               =*/ LLM_FUSED_OP_LIGHTNING_INDEXER,
     /*.name             =*/ "Lightning Indexer",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
+    /*.name             =*/ "fused DSV4 HC pre-mix",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DSV4_HC_POST,
+    /*.name             =*/ "fused DSV4 HC post-combine",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
+    /*.op               =*/ LLM_FUSED_OP_TOP_K_MASK,
+    /*.name             =*/ "fused Top-K mask",
     /*.n_tokens_per_seq =*/ 1,
 };
 
@@ -238,6 +257,10 @@ llama_context::llama_context(
 
     cparams.fused_lid    = true;
     cparams.auto_flid    = true;
+
+    cparams.fused_dsv4_hc_pre  = true;
+    cparams.fused_dsv4_hc_post = true;
+    cparams.fused_top_k_mask   = true;
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -562,6 +585,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_flid) {
         LLAMA_LOG_INFO("%s: resolving fused Lightning Indexer support:\n", func);
         resolve(llm_fused_op_lid_probe, cparams.fused_lid);
+        if (model.arch == LLM_ARCH_QWEN4EXP) {
+            resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
+            resolve(llm_fused_op_dsv4_hc_post_probe, cparams.fused_dsv4_hc_post);
+            resolve(llm_fused_op_top_k_mask_probe,   cparams.fused_top_k_mask);
+        }
         cparams.auto_flid = false;
     }
 }
@@ -3838,6 +3866,7 @@ struct dl_layer_desc_abi {
     int32_t      d_conv_m1;
     int32_t      conv_dim;
     int32_t      is_kda;
+    int32_t      ple_kern;
 };
 
 static ggml_backend_reg_t find_cuda_reg() {
@@ -3971,7 +4000,7 @@ bool llama_context::deltalog_configure(int32_t max_canvas_len, int32_t n_checkpo
                 if (H_v_loc <= 0 || H_k_loc <= 0 || conv_dim_loc <= 0) return false;
                 descs.push_back(dl_layer_desc_abi{
                     dev_id, s_sh[j].data, r_sh[j].data, w_sh[j].data,
-                    S_v, H_v_loc, H_k_loc, d_conv_m1, conv_dim_loc, 0
+                    S_v, H_v_loc, H_k_loc, d_conv_m1, conv_dim_loc, 0, 0
                 });
             }
         } else {
@@ -3982,8 +4011,47 @@ bool llama_context::deltalog_configure(int32_t max_canvas_len, int32_t n_checkpo
             const int32_t conv_dim_loc = (int32_t) w_t->ne[1];
             descs.push_back(dl_layer_desc_abi{
                 dev_id, s_t->data, r_t->data, w_t->data,
-                S_v, H_v_loc, H_k_loc, d_conv_m1, conv_dim_loc, 0
+                S_v, H_v_loc, H_k_loc, d_conv_m1, conv_dim_loc, 0, 0
             });
+        }
+    }
+
+    // Also register per-layer PLE 1D dilated conv state rows (p_l[il]) when present (e.g. qwen4exp)
+    if (hp.ple_conv_state() > 0 && hp.ple_conv_kernel > 1) {
+        const int32_t ple_hist = (int32_t) ((hp.ple_conv_kernel - 1) * hp.ple_ngram_size);
+        for (int32_t il = 0; il < n_layer; ++il) {
+            ggml_tensor * p_t = il < (int32_t) mem_recr->p_l.size() ? mem_recr->p_l[il] : nullptr;
+            ggml_tensor * ple_w_t = model.layers[il].ple_conv1d;
+            if (!p_t || !ple_w_t) continue;
+            if (p_t->type != GGML_TYPE_F32) continue;
+
+            const int32_t ple_dim  = (int32_t) ple_w_t->ne[2];
+            const int32_t ple_kern = (int32_t) ple_w_t->ne[0];
+            if (ple_dim <= 0 || ple_hist <= 0 || ple_kern <= 1) continue;
+
+            ggml_backend_meta_tensor_shard p_sh[GGML_BACKEND_META_MAX_DEVICES];
+            const int32_t np = meta_be ? ggml_backend_meta_get_tensor_shards(meta_be, p_t, p_sh, GGML_BACKEND_META_MAX_DEVICES) : 0;
+            if (np > 0) {
+                ggml_backend_meta_tensor_shard w_sh[GGML_BACKEND_META_MAX_DEVICES];
+                const int32_t nw = ggml_backend_meta_get_tensor_shards(meta_be, ple_w_t, w_sh, GGML_BACKEND_META_MAX_DEVICES);
+                for (int32_t j = 0; j < np; ++j) {
+                    const int32_t dev_id = parse_cuda_dev_id_from_backend(p_sh[j].backend);
+                    void * w_ptr = (nw == np) ? w_sh[j].data : ple_w_t->data;
+                    if (dev_id < 0 || !p_sh[j].data || !w_ptr) continue;
+                    descs.push_back(dl_layer_desc_abi{
+                        dev_id, nullptr, p_sh[j].data, w_ptr,
+                        0, 0, 0, ple_hist, ple_dim, 0, ple_kern
+                    });
+                }
+            } else {
+                const int32_t dev_id = parse_cuda_dev_id_from_buffer(p_t->buffer);
+                if (dev_id >= 0 && p_t->data && ple_w_t->data) {
+                    descs.push_back(dl_layer_desc_abi{
+                        dev_id, nullptr, p_t->data, ple_w_t->data,
+                        0, 0, 0, ple_hist, ple_dim, 0, ple_kern
+                    });
+                }
+            }
         }
     }
 
@@ -4066,6 +4134,11 @@ void llama_context::kv_set_min_n_kv(uint32_t min_n_kv) {
     get_kv_caches_from_memory(memory.get(), kv_base, kv_swa);
     if (kv_base) kv_base->set_min_n_kv(min_n_kv);
     if (kv_swa)  kv_swa->set_min_n_kv(min_n_kv);
+    if (auto * hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
+        if (auto * kv_idx = hyb_idx->get_mem_idx()) {
+            kv_idx->set_min_n_kv(min_n_kv);
+        }
+    }
 }
 
 bool llama_context::diffusion_graph_inspect(llama_diffusion_graph_io * out) {
