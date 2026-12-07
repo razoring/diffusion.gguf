@@ -252,6 +252,8 @@ struct ModelMeta {
     uint32_t hc_mult = 1;
     uint32_t indexer_head_size = 0;
     size_t   ple_table_bytes = 0;
+    size_t   nextn_layer_bytes = 0;
+    size_t   nextn_exps_bytes = 0;
     std::string model_arch;
 
     // Draft model metadata (populated strictly when speculative decoding is opted in)
@@ -442,13 +444,34 @@ static ModelMeta inspect_model_meta(
             }
         }
         m.cpu_overridden_tensor_bytes = compute_cpu_overridden_bytes_from_gguf(gctx, backend, flags);
-        if (m.model_arch == "qwen4exp") {
+        {
             const int64_t n_tensors = gguf_get_n_tensors(gctx);
+            const int main_layers = (m.nextn_predict_layers > 0 && m.n_layer_all > m.nextn_predict_layers)
+                ? (m.n_layer_all - m.nextn_predict_layers)
+                : m.n_layer_all;
+            size_t tensor_sum = 0;
             for (int64_t t = 0; t < n_tensors; ++t) {
+                const size_t tsz = gguf_get_tensor_size(gctx, t);
+                tensor_sum += tsz;
                 const char* tname = gguf_get_tensor_name(gctx, t);
-                if (tname && std::strcmp(tname, "per_layer_token_embd.weight") == 0) {
-                    m.ple_table_bytes += gguf_get_tensor_size(gctx, t);
+                if (!tname) continue;
+                if (m.model_arch == "qwen4exp" &&
+                    (std::strcmp(tname, "per_layer_token_embd.weight") == 0 ||
+                     std::strcmp(tname, "token_embd.weight") == 0)) {
+                    m.ple_table_bytes += tsz;
+                } else if (m.nextn_predict_layers > 0 && std::strncmp(tname, "blk.", 4) == 0) {
+                    char* endp = nullptr;
+                    const long blk_idx = std::strtol(tname + 4, &endp, 10);
+                    if (endp != tname + 4 && *endp == '.' && blk_idx >= main_layers) {
+                        m.nextn_layer_bytes += tsz;
+                        if (std::strstr(endp + 1, "ffn_") == endp + 1 && std::strstr(endp + 1, "_exps") != nullptr) {
+                            m.nextn_exps_bytes += tsz;
+                        }
+                    }
                 }
+            }
+            if (tensor_sum > 0) {
+                m.model_bytes = tensor_sum;
             }
         }
         gguf_free(gctx);
@@ -500,8 +523,13 @@ void auto_tune_system_with_profile(
             params.speculative.is_enabled() ? params.speculative.draft_model_path : std::string());
     }
 
-    const size_t host_paged_bytes = meta.cpu_overridden_tensor_bytes + meta.ple_table_bytes;
-    const size_t gpu_model_bytes = (meta.model_bytes > host_paged_bytes)
+    // Strictly opt-in speculative draft & MTP flags (NEVER enabled automatically by autotuner!)
+    const bool user_enabled_spec = params.speculative.is_enabled();
+    const bool user_enabled_mtp  = (backend.enable_mtp || params.enable_mtp);
+
+    size_t host_paged_bytes = meta.cpu_overridden_tensor_bytes + meta.ple_table_bytes +
+        (!user_enabled_mtp ? meta.nextn_layer_bytes : 0ULL);
+    size_t gpu_model_bytes = (meta.model_bytes > host_paged_bytes)
         ? (meta.model_bytes - host_paged_bytes)
         : 0ULL;
 
@@ -511,9 +539,6 @@ void auto_tune_system_with_profile(
         ? (meta.mmproj_bytes + (256ULL << 20))
         : 0ULL;
 
-    // Strictly opt-in speculative draft & MTP flags (NEVER enabled automatically by autotuner!)
-    const bool user_enabled_spec = params.speculative.is_enabled();
-    const bool user_enabled_mtp  = (backend.enable_mtp || params.enable_mtp);
     size_t draft_vram_reserve = 0ULL;
     const bool has_draft_model = user_enabled_spec &&
         (!params.speculative.draft_model_path.empty() || meta.draft_model_bytes > 0);
@@ -586,10 +611,11 @@ void auto_tune_system_with_profile(
         const size_t total_b = dev.total_vram_bytes > 0 ? dev.total_vram_bytes : dev.free_vram_bytes;
         const size_t free_b  = dev.free_vram_bytes > 0 ? dev.free_vram_bytes : total_b;
 
-        const size_t base_reserve = dev.is_display_gpu
+        const bool is_primary_disp = dev.is_display_gpu && (g == 0 || !dev.is_wddm);
+        const size_t base_reserve = is_primary_disp
             ? (dev.is_wddm ? (384ULL << 20) : (192ULL << 20))
             : (128ULL << 20);
-        const size_t frac_reserve = static_cast<size_t>(static_cast<double>(total_b) * (dev.is_display_gpu ? 0.06 : 0.03));
+        const size_t frac_reserve = static_cast<size_t>(static_cast<double>(total_b) * (is_primary_disp ? 0.06 : 0.03));
         gpu_headroom[g] = std::clamp(base_reserve + frac_reserve, size_t(256ULL << 20), size_t(2048ULL << 20));
         gpu_usable[g] = (free_b > gpu_headroom[g]) ? (free_b - gpu_headroom[g]) : (free_b / 2);
         usable_vram += gpu_usable[g];
@@ -782,8 +808,36 @@ void auto_tune_system_with_profile(
     const size_t scratch_bytes = recurrent_state_bytes + logits_buf_bytes + mtp_buf_bytes + compute_graph_bytes;
 
     // 6. GPU Layer Allocation & Overflow Protection
-    const size_t total_vram_needed = gpu_model_bytes + kv_vram_bytes + mmproj_vram_reserve + draft_vram_reserve + scratch_bytes;
+    size_t total_vram_needed = gpu_model_bytes + kv_vram_bytes + mmproj_vram_reserve + draft_vram_reserve + scratch_bytes;
     bool layers_clamped = false;
+
+    // Preserve full active-layer GPU offload (required for DeltaLog on hybrid/recurrent models)
+    // by staging NextN MoE experts on CPU if NextN weights alone would force active layers onto CPU.
+    const bool has_user_tbo =
+        !backend.tensor_buft_override_specs.empty() || !backend.tensor_buft_overrides.empty();
+    if (user_enabled_mtp && meta.nextn_layer_bytes > 0 && recurrent_layers > 0 &&
+        gpu_count > 0 && !flags.n_gpu_layers && !flags.cpu_moe && !has_user_tbo &&
+        total_vram_needed > usable_vram) {
+        const size_t offload_exps = (meta.nextn_exps_bytes > 0 && total_vram_needed - meta.nextn_exps_bytes <= usable_vram)
+            ? meta.nextn_exps_bytes : 0ULL;
+        const size_t offload_full = (offload_exps == 0ULL && total_vram_needed - meta.nextn_layer_bytes <= usable_vram)
+            ? meta.nextn_layer_bytes : 0ULL;
+        const size_t offload_bytes = (offload_exps > 0) ? offload_exps : offload_full;
+        if (offload_bytes > 0) {
+            const int main_layers = (meta.nextn_predict_layers > 0 && meta.n_layer_all > meta.nextn_predict_layers)
+                ? (meta.n_layer_all - meta.nextn_predict_layers)
+                : meta.n_layer_all;
+            const char* suffix = (offload_exps > 0) ? "\\.ffn_.*_exps=CPU" : "\\.=CPU";
+            for (int nl = main_layers; nl < meta.n_layer_all; ++nl) {
+                backend.tensor_buft_override_specs.push_back(
+                    "blk\\." + std::to_string(nl) + suffix);
+            }
+            meta.cpu_overridden_tensor_bytes += offload_bytes;
+            host_paged_bytes += offload_bytes;
+            gpu_model_bytes = (meta.model_bytes > host_paged_bytes) ? (meta.model_bytes - host_paged_bytes) : 0ULL;
+            total_vram_needed = gpu_model_bytes + kv_vram_bytes + mmproj_vram_reserve + draft_vram_reserve + scratch_bytes;
+        }
+    }
 
     if (gpu_count > 0 && usable_vram > 0) {
         if (total_vram_needed <= usable_vram) {
@@ -1089,10 +1143,14 @@ void auto_tune_system_with_profile(
         if (meta.model_bytes > 0) {
             std::cerr << " Model Weights: " << (meta.model_bytes / (1024 * 1024)) << " MB"
                       << " (" << meta.n_layer_all << " layers, " << num_attn_layers << " attn layers)\n";
-            if (meta.cpu_overridden_tensor_bytes > 0) {
-                std::cerr << "  - cpu_override: " << (meta.cpu_overridden_tensor_bytes / (1024 * 1024))
-                          << " MB pinned to CPU (-ot/-cmoe/-ncmoe), GPU weights: "
-                          << (gpu_model_bytes / (1024 * 1024)) << " MB\n";
+            if (meta.ple_table_bytes > 0 || meta.nextn_layer_bytes > 0 || meta.cpu_overridden_tensor_bytes > 0) {
+                std::cerr << "  - host_paged:   " << (host_paged_bytes / (1024 * 1024))
+                          << " MB (ple/tok=" << (meta.ple_table_bytes / (1024 * 1024))
+                          << ", nextn=" << (meta.nextn_layer_bytes / (1024 * 1024))
+                          << ", ot=" << (meta.cpu_overridden_tensor_bytes / (1024 * 1024))
+                          << "), GPU weights: " << (gpu_model_bytes / (1024 * 1024))
+                          << " MB (est req " << (total_vram_needed / (1024 * 1024))
+                          << " / usable " << (usable_vram / (1024 * 1024)) << " MB)\n";
             }
         }
         if (has_mmproj) {

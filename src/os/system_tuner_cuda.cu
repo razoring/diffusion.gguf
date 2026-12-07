@@ -339,7 +339,7 @@ void query_cuda_specs(SystemProfile& profile, bool force_reprobe) {
 #endif
         }
         if (cudaDeviceGetAttribute(&attr_val, cudaDevAttrKernelExecTimeout, i) == cudaSuccess) {
-            spec.is_display_gpu = (attr_val != 0) || (spec.is_wddm && i == 0);
+            spec.is_display_gpu = spec.is_wddm ? (i == 0) : (attr_val != 0);
         } else {
             spec.is_display_gpu = (spec.is_wddm && i == 0);
         }

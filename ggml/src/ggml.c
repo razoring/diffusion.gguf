@@ -234,6 +234,52 @@ void ggml_print_backtrace(void) {
         waitpid(child_pid, NULL, 0);
     }
 }
+#elif defined(_WIN32)
+void ggml_print_backtrace(void) {
+    const char * GGML_NO_BACKTRACE = getenv("GGML_NO_BACKTRACE");
+    if (GGML_NO_BACKTRACE) {
+        return;
+    }
+    void * stack[64];
+    USHORT frames = CaptureStackBackTrace(0, 64, stack, NULL);
+    HMODULE dbghelp = LoadLibraryA("dbghelp.dll");
+    typedef BOOL (WINAPI * fn_SymInitialize)(HANDLE, PCSTR, BOOL);
+    typedef DWORD (WINAPI * fn_SymSetOptions)(DWORD);
+    typedef BOOL (WINAPI * fn_SymFromAddr)(HANDLE, DWORD64, PDWORD64, void *);
+    typedef BOOL (WINAPI * fn_SymGetLineFromAddr64)(HANDLE, DWORD64, PDWORD, void *);
+    if (dbghelp) {
+        fn_SymSetOptions pSymSetOptions = (fn_SymSetOptions) (void *) GetProcAddress(dbghelp, "SymSetOptions");
+        fn_SymInitialize pSymInitialize = (fn_SymInitialize) (void *) GetProcAddress(dbghelp, "SymInitialize");
+        fn_SymFromAddr   pSymFromAddr   = (fn_SymFromAddr)   (void *) GetProcAddress(dbghelp, "SymFromAddr");
+        fn_SymGetLineFromAddr64 pSymGetLine = (fn_SymGetLineFromAddr64) (void *) GetProcAddress(dbghelp, "SymGetLineFromAddr64");
+        HANDLE proc = GetCurrentProcess();
+        if (pSymSetOptions && pSymInitialize && pSymFromAddr && pSymInitialize(proc, NULL, TRUE)) {
+            pSymSetOptions(0x00000010 /* SYMOPT_LOAD_LINES */ | 0x00000002 /* SYMOPT_UNDNAME */);
+            _Alignas(8) char sym_buf[512 + 256];
+            struct { uint32_t SizeOfStruct; uint32_t TypeIndex; uint64_t Reserved[2]; uint32_t Index; uint32_t Size; uint64_t ModBase; uint32_t Flags; uint64_t Value; uint64_t Address; uint32_t Register; uint32_t Scope; uint32_t Tag; uint32_t NameLen; uint32_t MaxNameLen; char Name[256]; } * sym = (void *) sym_buf;
+            struct { uint32_t SizeOfStruct; void * Key; uint32_t LineNumber; char * FileName; uint64_t Address; } line;
+            for (USHORT i = 0; i < frames; ++i) {
+                memset(sym_buf, 0, sizeof(sym_buf));
+                sym->SizeOfStruct = sizeof(*sym) - sizeof(sym->Name) + 1;
+                sym->MaxNameLen = sizeof(sym->Name);
+                DWORD64 disp = 0;
+                const char * name = pSymFromAddr(proc, (DWORD64) (uintptr_t) stack[i], &disp, sym) ? sym->Name : "?";
+                DWORD ldisp = 0;
+                memset(&line, 0, sizeof(line));
+                line.SizeOfStruct = sizeof(line);
+                if (pSymGetLine && pSymGetLine(proc, (DWORD64) (uintptr_t) stack[i], &ldisp, &line)) {
+                    fprintf(stderr, "  #%02u: %p %s (%s:%lu)\n", (unsigned) i, stack[i], name, line.FileName ? line.FileName : "?", (unsigned long) line.LineNumber);
+                } else {
+                    fprintf(stderr, "  #%02u: %p %s\n", (unsigned) i, stack[i], name);
+                }
+            }
+            return;
+        }
+    }
+    for (USHORT i = 0; i < frames; ++i) {
+        fprintf(stderr, "  #%02u: %p\n", (unsigned) i, stack[i]);
+    }
+}
 #else
 void ggml_print_backtrace(void) {
     // platform not supported

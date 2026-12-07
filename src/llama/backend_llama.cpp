@@ -4,7 +4,9 @@
 #include "llama-ext.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <stdexcept>
 #include <thread>
 
@@ -28,7 +30,8 @@ static enum ggml_type parse_ggml_type(const std::string& s) {
 
 static void backend_log_callback(enum ggml_log_level level, const char* text, void* user_data) {
     (void)user_data;
-    if (level < GGML_LOG_LEVEL_INFO) {
+    static const bool allow_debug = (std::getenv("GGML_SCHED_DEBUG") != nullptr);
+    if (level < (allow_debug ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_INFO)) {
         return;
     }
     fputs(text, stderr);
@@ -75,7 +78,7 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
             local_tbo.push_back(llm_ffn_exps_cpu_override());
         }
         for (int i = 0; i < config.n_cpu_moe; ++i) {
-            static std::vector<std::string> ncmoe_patterns;
+            static std::deque<std::string> ncmoe_patterns;
             ncmoe_patterns.push_back(llm_ffn_exps_block_regex(i));
             local_tbo.push_back({ncmoe_patterns.back().c_str(), ggml_backend_cpu_buffer_type()});
         }
@@ -93,7 +96,7 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
                     }
                 }
                 if (buft) {
-                    static std::vector<std::string> spec_patterns;
+                    static std::deque<std::string> spec_patterns;
                     spec_patterns.push_back(pat);
                     local_tbo.push_back({spec_patterns.back().c_str(), buft});
                 }
