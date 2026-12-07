@@ -1019,7 +1019,7 @@ void BackendLlama::mtp_reset(int32_t seq_id) {
         mtp_pending_valid_.clear();
         mtp_kv_synced_pos_.clear();
     } else {
-        mtp_pending_h_[seq_id].assign(static_cast<size_t>(std::max(1, n_embd_)), 0.0f);
+        mtp_pending_h_[seq_id].assign(static_cast<size_t>(std::max(1, n_embd_out_)), 0.0f);
         mtp_pending_valid_[seq_id] = false;
         mtp_kv_synced_pos_[seq_id] = 0;
     }
