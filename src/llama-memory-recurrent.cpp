@@ -185,6 +185,27 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         return false;
     }
     if (0 <= seq_id) {
+        if (ctxs_bufs.empty()) {
+            // No recurrent layers tracked in this memory (e.g. attention+idx-only MTP context);
+            // update cell tracking and permit attention/indexer KV caches to roll back cleanly.
+            if (rm_all) {
+                clear(false);
+            } else if (seq_id < (int64_t) size && cells[seq_id].tail >= 0) {
+                auto & cell = cells[cells[seq_id].tail];
+                if (p0 <= cell.pos && p1 > cell.pos) {
+                    cell.pos = p0 - 1;
+                    if (cell.pos < 0) {
+                        cell.seq_id.erase(seq_id);
+                        cells[seq_id].tail = -1;
+                        if (cell.seq_id.empty()) {
+                            used--;
+                            cell.src = -1;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         if (deltalog_enabled && !rm_all && p0 > 0) {
             // Async Sparse DeltaLog manages recurrent states across arbitrary canvas positions;
             // allow attention KV cache to selectively remove overwritten blocks.
@@ -651,7 +672,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         const int32_t cell_id = s + min;
         auto & cell = cells[cell_id];
 
-        if (!deltalog_enabled && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
+        if (!ctxs_bufs.empty() && !deltalog_enabled && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
             // What should happen when the pos backtracks or skips a value?
             // Clearing the state mid-batch would require special-casing which isn't done.
             LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",

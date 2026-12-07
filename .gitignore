@@ -38,6 +38,7 @@ scratch_*
 test_gemma_*
 maple_street_coffee.html
 *.bak
+tests/opencode/
 
 # Internal research findings (keep local only)
 docs/p0_findings.md
