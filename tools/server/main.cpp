@@ -103,37 +103,36 @@ inline bool parse_tool_call(const std::string &raw, std::string &name,
   if (fn_tag != std::string::npos) {
     size_t name_start = fn_tag + fn_prefix_len;
     size_t name_end = s.find_first_of("\">\r\n ", name_start);
-    if (name_end != std::string::npos) {
+    size_t fn_end = (name_end != std::string::npos) ? s.find("</function>", name_end) : std::string::npos;
+    if (name_end != std::string::npos && fn_end != std::string::npos) {
       name = s.substr(name_start, name_end - name_start);
 
       json j_args = json::object();
       size_t p_pos = name_end;
-      while (p_pos < s.size()) {
+      while (p_pos < fn_end) {
         size_t param_tag = s.find("<parameter=", p_pos);
         size_t prefix_len = 11;
-        if (param_tag == std::string::npos) {
+        if (param_tag == std::string::npos || param_tag >= fn_end) {
           param_tag = s.find("<parameter name=\"", p_pos);
           prefix_len = 17;
         }
-        if (param_tag == std::string::npos)
+        if (param_tag == std::string::npos || param_tag >= fn_end)
           break;
 
         size_t p_name_start = param_tag + prefix_len;
         size_t p_name_end = s.find_first_of("\">\r\n ", p_name_start);
-        if (p_name_end == std::string::npos)
-          break;
+        if (p_name_end == std::string::npos || p_name_end >= fn_end)
+          return false;
         std::string p_name = s.substr(p_name_start, p_name_end - p_name_start);
 
         size_t tag_close = s.find('>', p_name_end);
-        if (tag_close == std::string::npos)
-          break;
+        if (tag_close == std::string::npos || tag_close >= fn_end)
+          return false;
         size_t val_start = tag_close + 1;
 
         size_t val_end = s.find("</parameter>", val_start);
-        if (val_end == std::string::npos)
-          val_end = s.find("</function>", val_start);
-        if (val_end == std::string::npos)
-          val_end = s.size();
+        if (val_end == std::string::npos || val_end > fn_end)
+          return false;
 
         std::string val = s.substr(val_start, val_end - val_start);
         if (!val.empty() && val.front() == '\r')
@@ -155,7 +154,7 @@ inline bool parse_tool_call(const std::string &raw, std::string &name,
           }
         }
 
-        p_pos = val_end + (s.substr(val_end, 12) == "</parameter>" ? 12 : 0);
+        p_pos = val_end + 12;
       }
 
       args_json = j_args.dump();
@@ -181,12 +180,9 @@ inline bool parse_tool_call(const std::string &raw, std::string &name,
         name.pop_back();
 
       size_t end_brace = s.rfind('}');
-      std::string body;
-      if (end_brace != std::string::npos && end_brace > brace) {
-        body = s.substr(brace, end_brace - brace + 1);
-      } else {
-        body = s.substr(brace) + "}";
-      }
+      if (end_brace == std::string::npos || end_brace <= brace)
+        return false;
+      std::string body = s.substr(brace, end_brace - brace + 1);
 
       // Try robust Gemma key-value parser first (handles <|"|> string wrappers
       // and multiline code)
@@ -583,6 +579,9 @@ struct StreamFilter {
       if (parse_tool_call(tool_call_buf, fn_name, fn_args, tool_defs)) {
         had_tool_call = true;
         out.push_back({OutputItem::TOOL_CALL, "", fn_name, fn_args});
+      } else {
+        std::cout << "[Tool Drop Incomplete] len=" << tool_call_buf.size() << "\n";
+        std::cout.flush();
       }
       tool_call_buf.clear();
       in_tool_call = false;
