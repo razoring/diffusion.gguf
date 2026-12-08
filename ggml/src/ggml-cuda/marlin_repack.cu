@@ -1,4 +1,5 @@
 #include "marlin_repack.cuh"
+#include "mmid.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -964,15 +965,48 @@ bool ggml_cuda_marlin_type_supported(ggml_type type) {
     }
 }
 
-bool ggml_cuda_marlin_repack_tensor(
+static bool repack_marlin_slice(
+        void * d_slice, ggml_type type, int64_t n_tiles_k, int64_t n_tiles_m,
+        void * d_scratch, size_t nbytes, cudaStream_t stream) {
+    dim3 grid((uint32_t) n_tiles_k, (uint32_t) n_tiles_m, 1);
+    dim3 block(32, 1, 1);
+
+    switch (type) {
+        case GGML_TYPE_Q4_K:
+            repack_q4_K_kernel<<<grid, block, 0, stream>>>((const block_q4_K *) d_slice, (marlin_tile_q4_K *) d_scratch, n_tiles_k, n_tiles_m);
+            break;
+        case GGML_TYPE_Q5_K:
+            repack_q5_K_kernel<<<grid, block, 0, stream>>>((const block_q5_K *) d_slice, (marlin_tile_q5_K *) d_scratch, n_tiles_k, n_tiles_m);
+            break;
+        case GGML_TYPE_IQ4_XS:
+            repack_iq4_xs_kernel<<<grid, block, 0, stream>>>((const block_iq4_xs *) d_slice, (marlin_tile_iq4_xs *) d_scratch, n_tiles_k, n_tiles_m);
+            break;
+        case GGML_TYPE_Q6_K:
+            repack_q6_K_kernel<<<grid, block, 0, stream>>>((const block_q6_K *) d_slice, (marlin_tile_q6_K *) d_scratch, n_tiles_k, n_tiles_m);
+            break;
+        case GGML_TYPE_Q8_0:
+            repack_q8_0_kernel<<<grid, block, 0, stream>>>((const block_q8_0 *) d_slice, (marlin_tile_q8_0 *) d_scratch, n_tiles_k, n_tiles_m);
+            break;
+        case GGML_TYPE_Q4_0:
+            repack_q4_0_kernel<<<grid, block, 0, stream>>>((const block_q4_0 *) d_slice, (marlin_tile_q4_0 *) d_scratch, n_tiles_k, n_tiles_m);
+            break;
+        default:
+            return false;
+    }
+
+    return cudaMemcpyAsync(d_slice, d_scratch, nbytes, cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+}
+
+bool ggml_cuda_marlin_repack_tensor_3d(
         int32_t   device_id,
         void    * d_weight,
         ggml_type type,
         int64_t   ne0,
         int64_t   ne1,
+        int64_t   ne2,
         void   ** d_scratch_inout,
         size_t  * scratch_cap_inout) {
-    if (!d_weight || device_id < 0 || !ggml_cuda_marlin_type_supported(type)) {
+    if (!d_weight || device_id < 0 || ne2 <= 0 || !ggml_cuda_marlin_type_supported(type)) {
         return false;
     }
     if (ne0 <= 0 || ne1 <= 0 || (ne0 % 256) != 0 || (ne1 % 16) != 0) {
@@ -983,57 +1017,50 @@ bool ggml_cuda_marlin_repack_tensor(
         return false;
     }
 
-    const size_t nbytes = (size_t) ne1 * ggml_row_size(type, ne0);
+    const size_t slice_bytes = (size_t) ne1 * ggml_row_size(type, ne0);
     ggml_cuda_set_device(device_id);
 
-    if (*scratch_cap_inout < nbytes) {
+    if (*scratch_cap_inout < slice_bytes) {
         if (*d_scratch_inout) {
             cudaFree(*d_scratch_inout);
             *d_scratch_inout = nullptr;
             *scratch_cap_inout = 0;
         }
-        if (cudaMalloc(d_scratch_inout, nbytes) != cudaSuccess) {
+        if (cudaMalloc(d_scratch_inout, slice_bytes) != cudaSuccess) {
             return false;
         }
-        *scratch_cap_inout = nbytes;
+        *scratch_cap_inout = slice_bytes;
     }
 
     const int64_t n_tiles_k = ne0 / 256;
     const int64_t n_tiles_m = ne1 / 16;
-    dim3 grid((uint32_t) n_tiles_k, (uint32_t) n_tiles_m, 1);
-    dim3 block(32, 1, 1);
 
-    switch (type) {
-        case GGML_TYPE_Q4_K:
-            repack_q4_K_kernel<<<grid, block>>>((const block_q4_K *) d_weight, (marlin_tile_q4_K *) *d_scratch_inout, n_tiles_k, n_tiles_m);
-            break;
-        case GGML_TYPE_Q5_K:
-            repack_q5_K_kernel<<<grid, block>>>((const block_q5_K *) d_weight, (marlin_tile_q5_K *) *d_scratch_inout, n_tiles_k, n_tiles_m);
-            break;
-        case GGML_TYPE_IQ4_XS:
-            repack_iq4_xs_kernel<<<grid, block>>>((const block_iq4_xs *) d_weight, (marlin_tile_iq4_xs *) *d_scratch_inout, n_tiles_k, n_tiles_m);
-            break;
-        case GGML_TYPE_Q6_K:
-            repack_q6_K_kernel<<<grid, block>>>((const block_q6_K *) d_weight, (marlin_tile_q6_K *) *d_scratch_inout, n_tiles_k, n_tiles_m);
-            break;
-        case GGML_TYPE_Q8_0:
-            repack_q8_0_kernel<<<grid, block>>>((const block_q8_0 *) d_weight, (marlin_tile_q8_0 *) *d_scratch_inout, n_tiles_k, n_tiles_m);
-            break;
-        case GGML_TYPE_Q4_0:
-            repack_q4_0_kernel<<<grid, block>>>((const block_q4_0 *) d_weight, (marlin_tile_q4_0 *) *d_scratch_inout, n_tiles_k, n_tiles_m);
-            break;
-        default:
+    for (int64_t e = 0; e < ne2; ++e) {
+        void * d_slice = (char *) d_weight + (size_t) e * slice_bytes;
+        if (!repack_marlin_slice(d_slice, type, n_tiles_k, n_tiles_m, *d_scratch_inout, slice_bytes, 0)) {
             return false;
+        }
     }
-
-    if (cudaMemcpy(d_weight, *d_scratch_inout, nbytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+    if (cudaStreamSynchronize(0) != cudaSuccess) {
         return false;
     }
 
     auto & reg = marlin_reg();
     std::lock_guard<std::mutex> lk(reg.mutex);
-    reg.map[MarlinKey{device_id, d_weight}] = ggml_cuda_marlin_meta{type, device_id, ne0, ne1};
+    reg.map[MarlinKey{device_id, d_weight}] = ggml_cuda_marlin_meta{type, device_id, ne0, ne1, ne2};
     return true;
+}
+
+bool ggml_cuda_marlin_repack_tensor(
+        int32_t   device_id,
+        void    * d_weight,
+        ggml_type type,
+        int64_t   ne0,
+        int64_t   ne1,
+        void   ** d_scratch_inout,
+        size_t  * scratch_cap_inout) {
+    return ggml_cuda_marlin_repack_tensor_3d(
+        device_id, d_weight, type, ne0, ne1, 1, d_scratch_inout, scratch_cap_inout);
 }
 
 void ggml_cuda_marlin_free_scratch(int32_t device_id, void * d_scratch) {
@@ -1280,4 +1307,287 @@ bool ggml_cuda_marlin_fused_glu(
     if (tg == GGML_TYPE_IQ4_XS && tu == GGML_TYPE_Q5_K)   return launch_marlin_fused_glu_pair<GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_K>  (d_wg, d_wu, d_x, d_y, K, M, N, op, st);
     if (tg == GGML_TYPE_Q5_K   && tu == GGML_TYPE_IQ4_XS) return launch_marlin_fused_glu_pair<GGML_TYPE_Q5_K,   GGML_TYPE_IQ4_XS>(d_wg, d_wu, d_x, d_y, K, M, N, op, st);
     return false;
+}
+
+namespace {
+
+struct SingleVecBLoader {
+    const float * __restrict__ d_vec;
+    int64_t k_tile_base;
+
+    __device__ __forceinline__ void load(
+            int sb, int group, int tid,
+            uint32_t b0[1], uint32_t b1[1], uint32_t b2[1], uint32_t b3[1]) const {
+        if (group == 0) {
+            const float * xp = d_vec + k_tile_base + sb * 32 + tid * 2;
+            b0[0] = h2_to_u32(__float22half2_rn(__ldg(reinterpret_cast<const float2 *>(xp))));
+            b1[0] = h2_to_u32(__float22half2_rn(__ldg(reinterpret_cast<const float2 *>(xp + 8))));
+            b2[0] = h2_to_u32(__float22half2_rn(__ldg(reinterpret_cast<const float2 *>(xp + 16))));
+            b3[0] = h2_to_u32(__float22half2_rn(__ldg(reinterpret_cast<const float2 *>(xp + 24))));
+        } else {
+            b0[0] = 0u; b1[0] = 0u; b2[0] = 0u; b3[0] = 0u;
+        }
+    }
+};
+
+template <ggml_type TYPE>
+__global__ void __launch_bounds__(128, 6)
+marlin_mmid_w1_kernel(
+        const void    * __restrict__ d_w,
+        const float   * __restrict__ d_x,
+        const int32_t * __restrict__ ids,
+        float         * __restrict__ d_y,
+        int64_t K,
+        int64_t M,
+        int64_t nchannels_y,
+        int64_t s11,
+        int64_t dst_s1) {
+    using tile_t = typename marlin_tile_traits<TYPE>::tile_t;
+
+    const int warp_id = threadIdx.y; // 0..3 K-split rank
+    const int lane    = threadIdx.x; // 0..31
+    const int group   = lane >> 2;   // 0..7
+    const int tid     = lane & 3;    // 0..3
+
+    const int64_t tm         = blockIdx.x;
+    const int     iex        = (int) blockIdx.y;
+    const int     expert     = ids[iex];
+    const int64_t n_tiles_k  = K / 256;
+    const int64_t n_tiles_m  = M / 16;
+
+    const float * x_vec = d_x + (int64_t) (iex % nchannels_y) * s11;
+    const tile_t * w_row = ((const tile_t *) d_w) + ((int64_t) expert * n_tiles_m + tm) * n_tiles_k;
+
+    float c0[1] = {0.0f}, c1[1] = {0.0f}, c2[1] = {0.0f}, c3[1] = {0.0f};
+    float iq4_lut_reg = 0.0f;
+    if constexpr (TYPE == GGML_TYPE_IQ4_XS) iq4_lut_reg = init_iq4nl_lane_val(lane);
+
+    for (int64_t tk = warp_id; tk < n_tiles_k; tk += 4) {
+        SingleVecBLoader bl{x_vec, tk * 256};
+        exec_tile_typed<TYPE, 1>(w_row + tk, bl, lane, iq4_lut_reg, c0, c1, c2, c3);
+    }
+
+    __shared__ float s_red[4][2][32];
+    s_red[warp_id][0][lane] = c0[0];
+    s_red[warp_id][1][lane] = c2[0];
+    __syncthreads();
+
+    if (warp_id == 0 && tid == 0) {
+        const float sum0 = s_red[0][0][lane] + s_red[1][0][lane] + s_red[2][0][lane] + s_red[3][0][lane];
+        const float sum2 = s_red[0][1][lane] + s_red[1][1][lane] + s_red[2][1][lane] + s_red[3][1][lane];
+        const int64_t out_base = (int64_t) iex * dst_s1 + tm * 16;
+        d_y[out_base + group]     = sum0;
+        d_y[out_base + group + 8] = sum2;
+    }
+}
+
+__global__ void __launch_bounds__(32, 1)
+marlin_compact_active_experts_kernel(
+        const int32_t * __restrict__ expert_bounds,
+        int32_t n_experts,
+        int32_t * __restrict__ active_experts,
+        int32_t * __restrict__ d_n_active) {
+    int32_t cnt = 0;
+    const int lane = threadIdx.x;
+    for (int e_base = 0; e_base < n_experts; e_base += 32) {
+        const int e = e_base + lane;
+        const bool active = (e < n_experts) && (expert_bounds[e + 1] > expert_bounds[e]);
+        const uint32_t mask = __ballot_sync(0xffffffffu, active);
+        if (active) {
+            const int off = __popc(mask & ((1u << lane) - 1u));
+            active_experts[cnt + off] = e;
+        }
+        cnt += __popc(mask);
+    }
+    if (lane == 0) {
+        *d_n_active = cnt;
+    }
+}
+
+template <ggml_type TYPE>
+__global__ void __launch_bounds__(128, 6)
+marlin_mmid_batch_kernel(
+        const void    * __restrict__ d_w,
+        const float   * __restrict__ d_x,
+        const int32_t * __restrict__ ids_src1,
+        const int32_t * __restrict__ ids_dst,
+        const int32_t * __restrict__ expert_bounds,
+        const int32_t * __restrict__ active_experts,
+        const int32_t * __restrict__ d_n_active,
+        float         * __restrict__ d_y,
+        int64_t K,
+        int64_t M,
+        int64_t n_expert_used,
+        int64_t s11,
+        int64_t dst_s1,
+        int64_t dst_s2) {
+    if ((int) blockIdx.y >= *d_n_active) return;
+
+    using tile_t = typename marlin_tile_traits<TYPE>::tile_t;
+
+    const int warp_id    = threadIdx.y; // 0..3 -> 4 * 16 = 64 output rows per CTA
+    const int lane       = threadIdx.x; // 0..31
+    const int tid_linear = warp_id * 32 + lane;
+    const int group      = lane >> 2;
+    const int tid        = lane & 3;
+
+    const int     expert    = active_experts[blockIdx.y];
+    const int     start     = expert_bounds[expert];
+    const int     n_e       = expert_bounds[expert + 1] - start;
+    const int64_t n_tiles_m = M / 16;
+    const int64_t n_tiles_k = K / 256;
+    const int64_t tm        = (int64_t) blockIdx.x * 4 + warp_id;
+    const bool    active_row = (tm < n_tiles_m);
+    const tile_t * w_row    = active_row ? (((const tile_t *) d_w) + ((int64_t) expert * n_tiles_m + tm) * n_tiles_k) : nullptr;
+
+    __shared__ half s_b[2][8][MARLIN_SB_STRIDE];
+    __shared__ const float * s_x_ptrs[8];
+    __shared__ int32_t s_dst_idx[8];
+
+    float iq4_lut_reg = 0.0f;
+    if constexpr (TYPE == GGML_TYPE_IQ4_XS) iq4_lut_reg = init_iq4nl_lane_val(lane);
+
+    const int col_k4   = tid_linear & 63;
+    const int row_base = tid_linear >> 6;
+    const int k_off    = col_k4 * 4;
+
+    for (int c0 = 0; c0 < n_e; c0 += 8) {
+        const int n_chunk = (n_e - c0 < 8) ? (n_e - c0) : 8;
+        if (tid_linear < 8) {
+            s_x_ptrs[tid_linear]  = (tid_linear < n_chunk) ? (d_x + (int64_t) ids_src1[start + c0 + tid_linear] * s11) : nullptr;
+            s_dst_idx[tid_linear] = (tid_linear < n_chunk) ? ids_dst[start + c0 + tid_linear] : 0;
+        }
+        __syncthreads();
+
+        auto load_chunk_x = [&](int64_t k_base, half dst_s[8][MARLIN_SB_STRIDE], bool clear_pad) {
+#pragma unroll
+            for (int r = row_base; r < 8; r += 2) {
+                uint2 packed = make_uint2(0u, 0u);
+                if (r < n_chunk) {
+                    const float4 v = __ldg(reinterpret_cast<const float4 *>(s_x_ptrs[r] + k_base + k_off));
+                    packed.x = h2_to_u32(__float22half2_rn(make_float2(v.x, v.y)));
+                    packed.y = h2_to_u32(__float22half2_rn(make_float2(v.z, v.w)));
+                } else if (!clear_pad) {
+                    continue;
+                }
+                *reinterpret_cast<uint2 *>(&dst_s[r][k_off]) = packed;
+            }
+        };
+
+        float c0_acc[1] = {0.0f}, c1_acc[1] = {0.0f}, c2_acc[1] = {0.0f}, c3_acc[1] = {0.0f};
+        load_chunk_x(0, s_b[0], true);
+        __syncthreads();
+
+        for (int64_t tk = 0; tk < n_tiles_k; ++tk) {
+            const int cur_buf = (int) (tk & 1);
+            const int nxt_buf = cur_buf ^ 1;
+            if (tk + 1 < n_tiles_k) {
+                load_chunk_x((tk + 1) * 256, s_b[nxt_buf], tk == 0);
+            }
+            if (active_row) {
+                exec_tile_typed<TYPE, 1>(w_row + tk, SmemBLoader<1>{s_b[cur_buf]}, lane, iq4_lut_reg, c0_acc, c1_acc, c2_acc, c3_acc);
+            }
+            __syncthreads();
+        }
+
+        if (active_row) {
+            const int64_t row0 = tm * 16 + group;
+            const int64_t row1 = row0 + 8;
+            const int col0 = tid * 2;
+            const int col1 = col0 + 1;
+            if (col0 < n_chunk) {
+                const int didx = s_dst_idx[col0];
+                const int64_t off = (int64_t) (didx % n_expert_used) * dst_s1 + (int64_t) (didx / n_expert_used) * dst_s2;
+                d_y[off + row0] = c0_acc[0];
+                d_y[off + row1] = c2_acc[0];
+            }
+            if (col1 < n_chunk) {
+                const int didx = s_dst_idx[col1];
+                const int64_t off = (int64_t) (didx % n_expert_used) * dst_s1 + (int64_t) (didx / n_expert_used) * dst_s2;
+                d_y[off + row0] = c1_acc[0];
+                d_y[off + row1] = c3_acc[0];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <ggml_type TYPE>
+static void launch_marlin_mmid_typed(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0,
+        const ggml_tensor * src1,
+        const ggml_tensor * ids,
+        ggml_tensor * dst) {
+    const int64_t K = src0->ne[0];
+    const int64_t M = src0->ne[1];
+    const int64_t n_experts = src0->ne[2];
+    const int64_t nchannels_y = src1->ne[1];
+    const int64_t n_tokens = src1->ne[2];
+    const int64_t n_expert_used = ids->ne[0];
+    const int64_t s11 = src1->nb[1] / sizeof(float);
+    const int64_t dst_s1 = dst->nb[1] / sizeof(float);
+    const int64_t dst_s2 = dst->nb[2] / sizeof(float);
+    cudaStream_t stream = ctx.stream();
+
+    if (n_tokens == 1) {
+        dim3 grid((uint32_t) (M / 16), (uint32_t) n_expert_used, 1);
+        dim3 block(32, 4, 1);
+        marlin_mmid_w1_kernel<TYPE><<<grid, block, 0, stream>>>(
+            src0->data, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data,
+            K, M, nchannels_y, s11, dst_s1);
+        return;
+    }
+
+    const int64_t ne_get_rows = n_tokens * n_expert_used;
+    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
+    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows);
+    ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), n_experts + 1);
+    ggml_cuda_pool_alloc<int32_t> active_experts(ctx.pool(), n_experts);
+    ggml_cuda_pool_alloc<int32_t> d_n_active(ctx.pool(), 1);
+
+    const int si1  = (int) (ids->nb[1] / ggml_element_size(ids));
+    const int sis1 = (int) (src1->nb[2] / src1->nb[1]);
+    ggml_cuda_launch_mm_ids_helper(
+        (const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
+        (int) n_experts, (int) n_tokens, (int) n_expert_used, (int) nchannels_y, si1, sis1, stream);
+
+    marlin_compact_active_experts_kernel<<<1, 32, 0, stream>>>(
+        expert_bounds.get(), (int32_t) n_experts, active_experts.get(), d_n_active.get());
+
+    const uint32_t grid_m = (uint32_t) ((M / 16 + 3) / 4);
+    const uint32_t grid_y = (uint32_t) std::min(n_experts, ne_get_rows);
+    dim3 grid(grid_m, grid_y, 1);
+    dim3 block(32, 4, 1);
+    marlin_mmid_batch_kernel<TYPE><<<grid, block, 0, stream>>>(
+        src0->data, (const float *) src1->data,
+        ids_src1.get(), ids_dst.get(), expert_bounds.get(),
+        active_experts.get(), d_n_active.get(),
+        (float *) dst->data,
+        K, M, n_expert_used, s11, dst_s1, dst_s2);
+}
+
+} // namespace
+
+void ggml_cuda_marlin_mul_mat_id(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor         * src0,
+        const ggml_tensor         * src1,
+        const ggml_tensor         * ids,
+        ggml_tensor               * dst) {
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->ne[3] == 1 && src1->ne[3] == 1 && dst->ne[3] == 1);
+    GGML_ASSERT(ids && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t));
+    GGML_ASSERT((src0->ne[0] % 256) == 0 && (src0->ne[1] % 16) == 0);
+    GGML_ASSERT(src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
+
+    switch (src0->type) {
+        case GGML_TYPE_Q4_K:   launch_marlin_mmid_typed<GGML_TYPE_Q4_K>(ctx, src0, src1, ids, dst);   break;
+        case GGML_TYPE_Q5_K:   launch_marlin_mmid_typed<GGML_TYPE_Q5_K>(ctx, src0, src1, ids, dst);   break;
+        case GGML_TYPE_IQ4_XS: launch_marlin_mmid_typed<GGML_TYPE_IQ4_XS>(ctx, src0, src1, ids, dst); break;
+        case GGML_TYPE_Q6_K:   launch_marlin_mmid_typed<GGML_TYPE_Q6_K>(ctx, src0, src1, ids, dst);   break;
+        case GGML_TYPE_Q8_0:   launch_marlin_mmid_typed<GGML_TYPE_Q8_0>(ctx, src0, src1, ids, dst);   break;
+        case GGML_TYPE_Q4_0:   launch_marlin_mmid_typed<GGML_TYPE_Q4_0>(ctx, src0, src1, ids, dst);   break;
+        default: GGML_ABORT("unsupported type for ggml_cuda_marlin_mul_mat_id");
+    }
 }

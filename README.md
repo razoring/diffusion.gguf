@@ -134,7 +134,8 @@ Both `diffusion-cli` and `diffusion-server` share a unified parser ([src/common/
 | `--no-extra-bufts / --no-host` | Disable extra weight-repack/host buffers | Passed directly to `llama_model_params` |
 | `-nkvo, --no-kv-offload` | Keep KV cache in host RAM | Excluded from GPU VRAM demand |
 | `--load-mode mmap\|direct\|no-mmap\|eager` | Compatibility loader preset | Maps directly without overriding GPU tuning |
-| `--lazy-mode / --no-lazy-mode` | Defer weight paging / skip warmup | Compatibility alias (`mmap` + `no-warmup`) |
+| `--lazy-mode [on\|off] / --no-lazy-mode` | Defer weight paging / skip warmup | Compatibility alias (`mmap` + `no-warmup`) |
+| `--ple PATH` | External PLE n-gram sidecar GGUF path | Loaded via `llama_model_params::ple_path` with host pre-gather |
 
 ### Multimodal, Templating & Reasoning
 
@@ -165,8 +166,9 @@ Both `diffusion-cli` and `diffusion-server` share a unified parser ([src/common/
 | `--draft-margin-min M` | Prophet top-2 confidence margin cutoff (`p1 - p2`) |
 | `--spec-adl / --no-spec-adl` | Toggle DiffuSpec Adaptive Draft-Length controller (active only when spec/MTP enabled) |
 | `--spec-cps / --no-spec-cps` | Toggle DFlash2/DiffuSpec Causal-Consistency Path Search (active only when spec/MTP enabled) |
-| `--spec-tree / --no-spec-tree` | Toggle compact Top-2 speculative tree verification on pure-attention models (active only when spec/MTP enabled) |
-| `--spec-suffix / --no-spec-suffix` | Toggle Tier-0 rolling suffix-hash automaton drafting (active only when spec/MTP enabled) |
+| `--spec-tree / --no-spec-tree` | Toggle compact Top-2 speculative tree verification (pure-attention & hybrid-recurrent `equal_length_2branch` when `n_rs_seq >= 2`; active only when spec/MTP enabled) |
+| `--spec-suffix / --no-spec-suffix` | Toggle Tier-0 `O(N)` `SuffixAutomaton` context drafting (active only when spec/MTP enabled) |
+| `--mtp-vocab-limit N` | MTP FR-Spec LM head 0-VRAM vocab shortlist (`0`=full vocab, default `auto` 32768 when vocab > 65536 and non-Meta) |
 | `--spec-verify-max N` | Max 1-pass target verification width `W` (`2..32`, `0=auto`; active only when spec/MTP enabled) |
 | `--spec-type TYPE / -ng N / -lcs PATH / -lcd PATH` | Speculative method (`draft-dflash`, `draft-eagle3`, `draft-simple`, `suffix`, `ngram-*`) and static/dynamic lookup caches |
 

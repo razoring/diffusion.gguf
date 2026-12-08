@@ -382,8 +382,19 @@ bool parse_diffusion_args(
             user_set_load_mode = true;
             continue;
         }
+        if (arg == "--ple") {
+            out_backend.ple_path = need_val("--ple");
+            continue;
+        }
         if (arg == "--lazy-mode") {
             pending_lazy_mode = true;
+            if (i + 1 < tokens.size()) {
+                std::string nxt = to_lower_copy(tokens[i + 1]);
+                if (nxt == "on" || nxt == "off" || nxt == "true" || nxt == "false" || nxt == "1" || nxt == "0") {
+                    ++i;
+                    pending_lazy_mode = (nxt == "on" || nxt == "true" || nxt == "1");
+                }
+            }
             user_set_lazy_mode = true;
             continue;
         }
@@ -406,6 +417,11 @@ bool parse_diffusion_args(
             out_params.enable_mtp = true;
             out_flags.enable_mtp = true;
             out_flags.nextn = true;
+            continue;
+        }
+        if (arg == "--mtp-vocab-limit") {
+            out_backend.mtp_vocab_limit = std::max(0, need_int("--mtp-vocab-limit"));
+            out_flags.mtp_vocab_limit = true;
             continue;
         }
         if (arg == "--mode") {
@@ -1004,7 +1020,8 @@ void print_diffusion_help(DiffusionTarget target) {
               << "  -ncmoe, --n-cpu-moe N           Keep first N layers' MoE expert weights on CPU\n"
               << "  -cram, --cache-ram N            Prompt RAM cache limit in MiB (-1=unlimited, 0=disable)\n"
               << "  --load-mode MODE                Loader compat alias: mmap, direct, no-mmap, eager\n"
-              << "  --lazy-mode / --no-lazy-mode    Defer weight paging / skip eager warmup\n"
+              << "  --ple PATH                      External PLE n-gram embedding GGUF sidecar path\n"
+              << "  --lazy-mode [on|off] / --no-lazy-mode Defer weight paging / skip eager warmup\n"
               << "  -dio, --direct-io / --no-direct-io Toggle direct disk I/O\n"
               << "  --mmap / --no-mmap              Toggle memory-mapped weights\n"
               << "  --mlock                         Force lock model weights in RAM\n"
@@ -1030,6 +1047,7 @@ void print_diffusion_help(DiffusionTarget target) {
               << "  --extract-reasoning             Extract <think>...</think> into reasoning_content\n\n"
               << "Opt-In Speculative & MTP Options (OFF by default):\n"
               << "  --enable-mtp, --mtp             Enable Multi-Token Prediction (NextN) layers\n"
+              << "  --mtp-vocab-limit N             MTP FR-Spec LM head vocab shortlist (0=full vocab, default=auto)\n"
               << "  --nextn N                       Number of NextN prediction steps/layers\n"
               << "  -md, --model-draft PATH         Draft model GGUF for speculative diffusion\n"
               << "  -ngld, --gpu-layers-draft N     GPU layers for draft model (auto when enabled)\n"

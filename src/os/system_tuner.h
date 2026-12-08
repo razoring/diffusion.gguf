@@ -108,6 +108,7 @@ struct ExplicitFlags {
     bool deltalog_checkpoints = false;
     bool enable_mtp = false;
     bool nextn = false;
+    bool mtp_vocab_limit = false;
     bool cond_graph = false;
     bool use_mmap = false;
     bool use_direct_io = false;
@@ -153,6 +154,9 @@ struct ModelMetaHint {
     uint32_t ssm_time_step_rank = 0;
     uint32_t hc_mult = 1;
     uint32_t indexer_head_size = 0;
+    uint32_t n_expert = 0;
+    uint32_t n_expert_used = 0;
+    size_t   moe_exps_bytes = 0;
     size_t   ple_table_bytes = 0;
     size_t   cpu_overridden_tensor_bytes = 0;
     size_t   mmproj_bytes = 0;

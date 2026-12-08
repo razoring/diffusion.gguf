@@ -131,6 +131,37 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
+// Zero-PCIe GPU feature gather & encode->decode device handoff helpers
+LLAMA_API void llama_set_skip_host_layer_inp_copy(struct llama_context * ctx, bool skip);
+LLAMA_API bool llama_get_layer_inp_device_ptrs(
+        const struct llama_context * ctx,
+        ggml_backend_t               preferred_be,
+        const uint32_t             * layer_ids,
+        uint32_t                     n_layers,
+        const float               ** out_ptrs,
+        int32_t                    * out_dev_ids,
+        ggml_backend_t             * out_backends,
+        void                      ** out_streams,
+        int64_t                    * out_row_floats,
+        int64_t                    * out_n_rows);
+LLAMA_API bool llama_get_nextn_h_device_tensor(
+        const struct llama_context  * ctx,
+        ggml_backend_t              * out_backend,
+        const struct ggml_tensor   ** out_tensor,
+        int32_t                     * out_dev_id);
+LLAMA_API void llama_set_embd_device_input(
+        struct llama_context     * dst_ctx,
+        ggml_backend_t             src_backend,
+        const struct ggml_tensor * src_tensor,
+        int64_t                    src_row_off);
+
+LLAMA_API int32_t llama_get_graph_n_splits(const struct llama_context * ctx);
+LLAMA_API int32_t llama_get_logits_vocab_count(const struct llama_context * ctx);
+LLAMA_API void    llama_get_cuda_graph_stats(uint64_t * out_hits, uint64_t * out_misses);
+LLAMA_API void    llama_reset_cuda_graph_stats(void);
+LLAMA_API bool    llama_model_is_moe(const struct llama_model * model);
+LLAMA_API bool    llama_context_has_meta_backend(const struct llama_context * ctx);
+
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 //

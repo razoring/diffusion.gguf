@@ -225,6 +225,13 @@ struct SpecVerifyCudaWorkspace {
         int32_t*          d_row_argmax   = nullptr;
         int32_t*          h_row_argmax   = nullptr;
         size_t            argmax_cap     = 0;
+        void*             d_stoch_part   = nullptr;
+        size_t            stoch_part_cap = 0;
+        void*             d_stoch_rows   = nullptr;
+        void*             h_stoch_pin    = nullptr;
+        float*            d_draft_probs  = nullptr;
+        float*            d_u_rand       = nullptr;
+        size_t            stoch_rows_cap = 0;
         cudaEvent_t       done_event     = nullptr;
         int               cc_major       = -1;
     } devs[SPEC_MAX_DEVS];
@@ -297,9 +304,14 @@ void spec_verify_cuda_workspace_destroy(SpecVerifyCudaWorkspace* ws) {
         if (s.h_result_pin) cudaFreeHost(s.h_result_pin);
         if (s.d_pairs)      cudaFree(s.d_pairs);
         if (s.h_pairs_pin)  cudaFreeHost(s.h_pairs_pin);
-        if (s.d_row_argmax) cudaFree(s.d_row_argmax);
-        if (s.h_row_argmax) cudaFreeHost(s.h_row_argmax);
-        if (s.done_event)   cudaEventDestroy(s.done_event);
+        if (s.d_row_argmax)  cudaFree(s.d_row_argmax);
+        if (s.h_row_argmax)  cudaFreeHost(s.h_row_argmax);
+        if (s.d_stoch_part)  cudaFree(s.d_stoch_part);
+        if (s.d_stoch_rows)  cudaFree(s.d_stoch_rows);
+        if (s.h_stoch_pin)   cudaFreeHost(s.h_stoch_pin);
+        if (s.d_draft_probs) cudaFree(s.d_draft_probs);
+        if (s.d_u_rand)      cudaFree(s.d_u_rand);
+        if (s.done_event)    cudaEventDestroy(s.done_event);
     }
     cudaSetDevice(prev_dev);
     delete ws;
@@ -509,6 +521,421 @@ SpecVerifyResult spec_verify_greedy_cuda_shards(
     out.bonus_token      = row_argmax[acc];
     out.bonus_prob       = 1.0f;
     out.first_reject_pos = acc;
+    return out;
+}
+
+namespace {
+
+struct StochPartial {
+    float   max_z;
+    float   sum_exp;
+    float   gumbel_score;
+    float   q_z;
+    int32_t gumbel_tok;
+    int32_t pad;
+};
+
+__device__ __forceinline__ void stoch_combine_lse(float& m1, float& s1, float m2, float s2) {
+    if (m2 > -1e29f) {
+        if (m1 <= -1e29f) {
+            m1 = m2;
+            s1 = s2;
+        } else {
+            const float nm = fmaxf(m1, m2);
+            s1 = s1 * __expf(m1 - nm) + s2 * __expf(m2 - nm);
+            m1 = nm;
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t pcg_hash32(uint32_t v) {
+    uint32_t state = v * 747796405u + 2891336453u;
+    uint32_t word  = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+__global__ void spec_verify_splitk_stochastic_kernel(
+    const float* __restrict__ d_logits,
+    size_t                    n_vocab,
+    int32_t                   vocab_offset,
+    int32_t                   split_k,
+    const int32_t* __restrict__ d_draft_toks,
+    int32_t                   n_draft,
+    float                     inv_temp,
+    uint32_t                  seed,
+    StochPartial* __restrict__ d_partials
+) {
+    const int32_t row   = static_cast<int32_t>(blockIdx.x);
+    const int32_t slice = static_cast<int32_t>(blockIdx.y);
+    const int32_t tid   = static_cast<int32_t>(threadIdx.x);
+    const int32_t lane  = tid & 31;
+    const int32_t warp  = tid >> 5;
+
+    const int32_t q_tok = (d_draft_toks && row < n_draft) ? d_draft_toks[row] : -1;
+    const uint32_t row_seed = seed ^ (static_cast<uint32_t>(row) * 2654435761u) ^ 0x9e3779b9u;
+
+    const float* row_ptr = d_logits + static_cast<size_t>(row) * n_vocab;
+    const size_t chunk = (n_vocab + static_cast<size_t>(split_k) - 1) / static_cast<size_t>(split_k);
+    const size_t start = static_cast<size_t>(slice) * chunk;
+    const size_t end   = min(n_vocab, start + chunk);
+
+    float   t_max_z  = -1e30f;
+    float   t_sum    = 0.0f;
+    float   t_best_g = -1e30f;
+    int32_t t_best_t = 0;
+    float   t_qz     = -1e30f;
+
+    for (size_t i = start + static_cast<size_t>(tid); i < end; i += 256) {
+        const float lv = row_ptr[i];
+        const float z  = lv * inv_temp;
+        if (z > t_max_z) {
+            t_sum = (t_max_z > -1e29f ? t_sum * __expf(t_max_z - z) : 0.0f) + 1.0f;
+            t_max_z = z;
+        } else {
+            t_sum += __expf(z - t_max_z);
+        }
+        const int32_t g_tok = vocab_offset + static_cast<int32_t>(i);
+        if (g_tok == q_tok) {
+            t_qz = z;
+        } else {
+            const uint32_t h = pcg_hash32(row_seed ^ static_cast<uint32_t>(g_tok));
+            const float u = (static_cast<float>(h & 0x00FFFFFFu) + 0.5f) * (1.0f / 16777216.0f);
+            const float g = z - __logf(-__logf(u));
+            if (g > t_best_g || (g == t_best_g && g_tok < t_best_t)) {
+                t_best_g = g;
+                t_best_t = g_tok;
+            }
+        }
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        const float   om = __shfl_down_sync(0xffffffffu, t_max_z,  off);
+        const float   os = __shfl_down_sync(0xffffffffu, t_sum,    off);
+        const float   og = __shfl_down_sync(0xffffffffu, t_best_g, off);
+        const int32_t ot = __shfl_down_sync(0xffffffffu, t_best_t, off);
+        const float   oq = __shfl_down_sync(0xffffffffu, t_qz,     off);
+        stoch_combine_lse(t_max_z, t_sum, om, os);
+        if (og > t_best_g || (og == t_best_g && ot < t_best_t)) {
+            t_best_g = og;
+            t_best_t = ot;
+        }
+        t_qz = fmaxf(t_qz, oq);
+    }
+
+    __shared__ float   sm_m[8], sm_s[8], sm_g[8], sm_q[8];
+    __shared__ int32_t sm_t[8];
+    if (lane == 0) {
+        sm_m[warp] = t_max_z;
+        sm_s[warp] = t_sum;
+        sm_g[warp] = t_best_g;
+        sm_t[warp] = t_best_t;
+        sm_q[warp] = t_qz;
+    }
+    __syncthreads();
+
+    if (warp == 0 && lane < 8) {
+        float   bm = sm_m[lane];
+        float   bs = sm_s[lane];
+        float   bg = sm_g[lane];
+        int32_t bt = sm_t[lane];
+        float   bq = sm_q[lane];
+        for (int off = 4; off > 0; off >>= 1) {
+            const float   om = __shfl_down_sync(0xffu, bm, off);
+            const float   os = __shfl_down_sync(0xffu, bs, off);
+            const float   og = __shfl_down_sync(0xffu, bg, off);
+            const int32_t ot = __shfl_down_sync(0xffu, bt, off);
+            const float   oq = __shfl_down_sync(0xffu, bq, off);
+            stoch_combine_lse(bm, bs, om, os);
+            if (og > bg || (og == bg && ot < bt)) {
+                bg = og;
+                bt = ot;
+            }
+            bq = fmaxf(bq, oq);
+        }
+        if (lane == 0) {
+            d_partials[row * split_k + slice] = StochPartial{bm, bs, bg, bq, bt, 0};
+        }
+    }
+}
+
+__global__ void spec_verify_stochastic_merge_kernel(
+    const StochPartial* __restrict__ d_partials,
+    int32_t                          split_k,
+    const float*        __restrict__ d_draft_probs,
+    const float*        __restrict__ d_u_rand,
+    int32_t                          n_draft,
+    StochPartial*       __restrict__ d_out_rows,
+    SpecVerifyResult*   __restrict__ d_result
+) {
+    const int32_t r = static_cast<int32_t>(threadIdx.x);
+    const int32_t n_rows = n_draft + 1;
+
+    __shared__ float   s_p[SPEC_MAX_ROWS];
+    __shared__ int32_t s_tok[SPEC_MAX_ROWS];
+
+    if (r < n_rows) {
+        const StochPartial* base = d_partials + r * split_k;
+        StochPartial acc = base[0];
+        for (int32_t k = 1; k < split_k; ++k) {
+            const StochPartial o = base[k];
+            stoch_combine_lse(acc.max_z, acc.sum_exp, o.max_z, o.sum_exp);
+            if (o.gumbel_score > acc.gumbel_score || (o.gumbel_score == acc.gumbel_score && o.gumbel_tok < acc.gumbel_tok)) {
+                acc.gumbel_score = o.gumbel_score;
+                acc.gumbel_tok   = o.gumbel_tok;
+            }
+            acc.q_z = fmaxf(acc.q_z, o.q_z);
+        }
+        if (d_out_rows) {
+            d_out_rows[r] = acc;
+        }
+        s_tok[r] = acc.gumbel_tok;
+        s_p[r]   = (acc.q_z > -1e29f && acc.sum_exp > 0.0f)
+            ? (__expf(acc.q_z - acc.max_z) / acc.sum_exp)
+            : 0.0f;
+    }
+    __syncthreads();
+
+    if (d_result && r == 0) {
+        int32_t n_acc = 0;
+        for (int32_t i = 0; i < n_draft; ++i) {
+            const float p_tgt = s_p[i];
+            const float q_p   = fmaxf(1e-6f, d_draft_probs[i]);
+            if (p_tgt >= q_p || d_u_rand[i] * q_p <= p_tgt) {
+                n_acc++;
+            } else {
+                break;
+            }
+        }
+        SpecVerifyResult out{};
+        out.n_accepted       = n_acc;
+        out.bonus_token      = s_tok[n_acc];
+        out.bonus_prob       = 1.0f;
+        out.first_reject_pos = n_acc;
+        *d_result = out;
+    }
+}
+
+static inline void ensure_stoch_slot(SpecVerifyCudaWorkspace::DevSlot& slot, int dev, size_t n_partials, size_t n_rows) {
+    ensure_slot_buffers(slot, dev, n_partials, n_rows);
+    if (slot.stoch_part_cap < n_partials) {
+        if (slot.d_stoch_part) cudaFree(slot.d_stoch_part);
+        cudaMalloc(&slot.d_stoch_part, n_partials * sizeof(StochPartial));
+        slot.stoch_part_cap = n_partials;
+    }
+    if (slot.stoch_rows_cap < n_rows) {
+        if (slot.d_stoch_rows)  cudaFree(slot.d_stoch_rows);
+        if (slot.h_stoch_pin)   cudaFreeHost(slot.h_stoch_pin);
+        if (slot.d_draft_probs) cudaFree(slot.d_draft_probs);
+        if (slot.d_u_rand)      cudaFree(slot.d_u_rand);
+        cudaMalloc(&slot.d_stoch_rows,  n_rows * sizeof(StochPartial));
+        cudaMallocHost(&slot.h_stoch_pin, n_rows * sizeof(StochPartial));
+        cudaMalloc(&slot.d_draft_probs, n_rows * sizeof(float));
+        cudaMalloc(&slot.d_u_rand,      n_rows * sizeof(float));
+        slot.stoch_rows_cap = n_rows;
+    }
+}
+
+} // namespace
+
+SpecVerifyResult spec_verify_stochastic_cuda(
+    SpecVerifyCudaWorkspace* ws,
+    const float*             d_logits,
+    size_t                   n_vocab,
+    const int32_t*           h_draft_tokens,
+    const float*             h_draft_probs,
+    int32_t                  n_draft,
+    float                    temperature,
+    const float*             h_u_rand,
+    uint32_t                 seed,
+    int                      device_id,
+    void*                    cuda_stream
+) {
+    if (temperature <= 0.0f) {
+        return spec_verify_greedy_cuda(ws, d_logits, n_vocab, h_draft_tokens, n_draft, device_id, cuda_stream);
+    }
+    SpecVerifyResult out{};
+    if (!ws || !d_logits || n_vocab == 0 || n_draft < 0 || n_draft >= SPEC_MAX_ROWS || !h_u_rand) {
+        return out;
+    }
+    const int32_t n_rows = n_draft + 1;
+    const int dev = infer_device_id(d_logits, device_id);
+    if (dev < 0 || dev >= SPEC_MAX_DEVS) return out;
+
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    auto& slot = ws->devs[dev];
+    const int split_k = choose_split_k(n_vocab, n_rows);
+    ensure_stoch_slot(slot, dev, static_cast<size_t>(n_rows) * static_cast<size_t>(split_k), static_cast<size_t>(n_rows));
+
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream);
+    if (n_draft > 0 && h_draft_tokens && h_draft_probs) {
+        cudaMemcpyAsync(slot.d_draft_toks,  h_draft_tokens, static_cast<size_t>(n_draft) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(slot.d_draft_probs, h_draft_probs,  static_cast<size_t>(n_draft) * sizeof(float),   cudaMemcpyHostToDevice, stream);
+    }
+    cudaMemcpyAsync(slot.d_u_rand, h_u_rand, static_cast<size_t>(n_rows) * sizeof(float), cudaMemcpyHostToDevice, stream);
+
+    const float inv_t = 1.0f / std::max(1e-5f, temperature);
+    dim3 grid1(static_cast<unsigned int>(n_rows), static_cast<unsigned int>(split_k), 1);
+    spec_verify_splitk_stochastic_kernel<<<grid1, 256, 0, stream>>>(
+        d_logits, n_vocab, 0, split_k, slot.d_draft_toks, n_draft, inv_t, seed,
+        static_cast<StochPartial*>(slot.d_stoch_part)
+    );
+
+    const unsigned int block2 = (n_rows <= 32) ? 32u : 64u;
+    spec_verify_stochastic_merge_kernel<<<1, block2, 0, stream>>>(
+        static_cast<const StochPartial*>(slot.d_stoch_part), split_k,
+        slot.d_draft_probs, slot.d_u_rand, n_draft,
+        nullptr, slot.d_result
+    );
+
+    cudaMemcpyAsync(slot.h_result_pin, slot.d_result, sizeof(SpecVerifyResult), cudaMemcpyDeviceToHost, stream);
+    cudaEventRecord(slot.done_event, stream);
+    cudaEventSynchronize(slot.done_event);
+    out = *slot.h_result_pin;
+
+    if (prev_dev != dev) cudaSetDevice(prev_dev);
+    return out;
+}
+
+SpecVerifyResult spec_verify_stochastic_cuda_shards(
+    SpecVerifyCudaWorkspace* ws,
+    const LogitsShardInput*  shards,
+    size_t                   n_shards,
+    const int32_t*           h_draft_tokens,
+    const float*             h_draft_probs,
+    int32_t                  n_draft,
+    float                    temperature,
+    const float*             h_u_rand,
+    uint32_t                 seed
+) {
+    if (temperature <= 0.0f) {
+        return spec_verify_greedy_cuda_shards(ws, shards, n_shards, h_draft_tokens, n_draft);
+    }
+    SpecVerifyResult out{};
+    if (!ws || !shards || n_shards == 0 || n_draft < 0 || n_draft >= SPEC_MAX_ROWS || !h_u_rand) {
+        return out;
+    }
+    if (n_shards == 1) {
+        return spec_verify_stochastic_cuda(
+            ws, shards[0].d_logits, shards[0].n_vocab_shard,
+            h_draft_tokens, h_draft_probs, n_draft, temperature, h_u_rand, seed,
+            shards[0].device_id, shards[0].cuda_stream);
+    }
+
+    int prev_dev = 0;
+    cudaGetDevice(&prev_dev);
+    const size_t use_shards = std::min(n_shards, static_cast<size_t>(SPEC_MAX_DEVS));
+    const int32_t n_rows = n_draft + 1;
+    const float inv_t = 1.0f / std::max(1e-5f, temperature);
+
+    bool distinct_devs = true;
+    int shard_devs[SPEC_MAX_DEVS];
+    for (size_t s = 0; s < use_shards; ++s) {
+        const int dev = infer_device_id(shards[s].d_logits, shards[s].device_id);
+        shard_devs[s] = dev;
+        for (size_t p = 0; p < s; ++p) {
+            if (shard_devs[p] == dev) distinct_devs = false;
+        }
+    }
+
+    std::vector<StochPartial> shard_host_rows(use_shards * static_cast<size_t>(n_rows));
+
+    for (size_t s = 0; s < use_shards; ++s) {
+        const auto& sh = shards[s];
+        const int dev = shard_devs[s];
+        if (dev < 0 || dev >= SPEC_MAX_DEVS) continue;
+
+        auto& slot = ws->devs[dev];
+        const int split_k = choose_split_k(sh.n_vocab_shard, n_rows);
+        ensure_stoch_slot(slot, dev, static_cast<size_t>(n_rows) * static_cast<size_t>(split_k), static_cast<size_t>(n_rows));
+
+        cudaStream_t stream = static_cast<cudaStream_t>(sh.cuda_stream);
+        if (n_draft > 0 && h_draft_tokens) {
+            cudaMemcpyAsync(slot.d_draft_toks, h_draft_tokens, static_cast<size_t>(n_draft) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+        }
+
+        dim3 grid1(static_cast<unsigned int>(n_rows), static_cast<unsigned int>(split_k), 1);
+        spec_verify_splitk_stochastic_kernel<<<grid1, 256, 0, stream>>>(
+            sh.d_logits, sh.n_vocab_shard, sh.vocab_offset, split_k,
+            slot.d_draft_toks, n_draft, inv_t, seed,
+            static_cast<StochPartial*>(slot.d_stoch_part)
+        );
+        const unsigned int block2 = (n_rows <= 32) ? 32u : 64u;
+        spec_verify_stochastic_merge_kernel<<<1, block2, 0, stream>>>(
+            static_cast<const StochPartial*>(slot.d_stoch_part), split_k,
+            nullptr, nullptr, n_draft,
+            static_cast<StochPartial*>(slot.d_stoch_rows), nullptr
+        );
+        cudaMemcpyAsync(slot.h_stoch_pin, slot.d_stoch_rows, static_cast<size_t>(n_rows) * sizeof(StochPartial), cudaMemcpyDeviceToHost, stream);
+        cudaEventRecord(slot.done_event, stream);
+        if (!distinct_devs) {
+            cudaEventSynchronize(slot.done_event);
+            std::memcpy(
+                shard_host_rows.data() + s * static_cast<size_t>(n_rows),
+                slot.h_stoch_pin,
+                static_cast<size_t>(n_rows) * sizeof(StochPartial));
+        }
+    }
+
+    if (distinct_devs) {
+        for (size_t s = 0; s < use_shards; ++s) {
+            const int dev = shard_devs[s];
+            if (dev < 0) continue;
+            cudaSetDevice(dev);
+            cudaEventSynchronize(ws->devs[dev].done_event);
+            std::memcpy(
+                shard_host_rows.data() + s * static_cast<size_t>(n_rows),
+                ws->devs[dev].h_stoch_pin,
+                static_cast<size_t>(n_rows) * sizeof(StochPartial));
+        }
+    }
+
+    int32_t n_acc = 0;
+    bool rejected = false;
+    int32_t bonus_tok = 0;
+    for (int32_t r = 0; r < n_rows; ++r) {
+        StochPartial merged{ -1e30f, 0.0f, -1e30f, -1e30f, 0, 0 };
+        for (size_t s = 0; s < use_shards; ++s) {
+            if (shard_devs[s] < 0) continue;
+            const StochPartial& o = shard_host_rows[s * static_cast<size_t>(n_rows) + static_cast<size_t>(r)];
+            if (o.max_z > -1e29f) {
+                if (merged.max_z <= -1e29f) {
+                    merged.max_z   = o.max_z;
+                    merged.sum_exp = o.sum_exp;
+                } else {
+                    const float nm = std::max(merged.max_z, o.max_z);
+                    merged.sum_exp = merged.sum_exp * std::exp(merged.max_z - nm) + o.sum_exp * std::exp(o.max_z - nm);
+                    merged.max_z   = nm;
+                }
+            }
+            if (o.gumbel_score > merged.gumbel_score || (o.gumbel_score == merged.gumbel_score && o.gumbel_tok < merged.gumbel_tok)) {
+                merged.gumbel_score = o.gumbel_score;
+                merged.gumbel_tok   = o.gumbel_tok;
+            }
+            merged.q_z = std::max(merged.q_z, o.q_z);
+        }
+        if (r < n_draft && !rejected) {
+            const float p_tgt = (merged.q_z > -1e29f && merged.sum_exp > 0.0f)
+                ? (std::exp(merged.q_z - merged.max_z) / merged.sum_exp)
+                : 0.0f;
+            const float q_p = h_draft_probs ? std::max(1e-6f, h_draft_probs[r]) : 1e-6f;
+            if (p_tgt >= q_p || h_u_rand[r] * q_p <= p_tgt) {
+                n_acc++;
+            } else {
+                rejected = true;
+                bonus_tok = merged.gumbel_tok;
+                break;
+            }
+        } else if (r == n_draft && !rejected) {
+            bonus_tok = merged.gumbel_tok;
+        }
+    }
+
+    cudaSetDevice(prev_dev);
+    out.n_accepted       = n_acc;
+    out.bonus_token      = bonus_tok;
+    out.bonus_prob       = 1.0f;
+    out.first_reject_pos = n_acc;
     return out;
 }
 

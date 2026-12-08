@@ -26,6 +26,8 @@ struct BackendConfig {
     bool enable_mtp = false; // Strictly OFF by default
     bool enable_spec_tree = false; // Strictly OFF unless user opted into SpecDec tree verify
     int32_t nextn = 0;
+    int32_t mtp_vocab_limit = -1; // -1 = auto (32768 when vocab > 65536), 0 = full vocab, >0 = explicit FR-Spec shortlist
+    uint32_t n_rs_seq = 0; // Native recurrent snapshot ring slots for linear SpecDec/MTP rollback (auto-sized by SystemTuner)
     bool no_perf = true;
     bool no_warmup = false;
     bool offload_kqv = true;
@@ -57,8 +59,9 @@ struct BackendConfig {
     bool use_extra_bufts = true;
     bool no_host = false;
 
-    // Multimodal projector (--mmproj, --no-mmproj-offload)
+    // Multimodal projector (--mmproj, --no-mmproj-offload) and optional PLE sidecar (--ple)
     std::string mmproj_path;
+    std::string ple_path;
     bool mmproj_use_gpu = true;
     bool no_mmproj = false;
 
@@ -178,6 +181,13 @@ public:
     void* raw_llama_context() const override { return ctx_; }
     int cond_graph_loop_mode() const override { return cond_graph_loop_mode_; }
     int graph_burst_iters() const override { return graph_burst_iters_; }
+    bool is_moe_model() const override;
+    bool uses_meta_backend() const override;
+    int graph_n_splits() const override;
+    int marlin_repacked_count() const override { return marlin_repacked_; }
+    int max_rs_rollback() const override;
+    void get_cuda_graph_stats(uint64_t& hits, uint64_t& misses) const override;
+    void reset_cuda_graph_stats() override;
     const float* get_logits_ith(int32_t i) const override;
     bool set_sampler(int32_t seq_id, void* sampler) override;
     int32_t get_sampled_token(int32_t idx = 0) const override;
@@ -300,6 +310,7 @@ private:
     bool gpu_sampler_active_ = false;
     int cond_graph_loop_mode_ = 0;
     int graph_burst_iters_ = 8;
+    int marlin_repacked_ = 0;
 
     std::vector<std::pair<std::string, float>> active_loras_;
     std::vector<std::pair<llama_adapter_lora*, std::string>> loaded_adapters_;

@@ -93,11 +93,15 @@ struct llama_context {
     }
     void * get_logits_cuda_stream() const;
     int32_t get_logits_shards(llama_logits_shard_view * out_shards, int32_t max_shards) const;
-    void set_skip_host_logits_copy(bool skip) { skip_host_logits_copy = skip; }
-    void set_skip_host_nextn_copy(bool skip)  { skip_host_nextn_copy  = skip; }
+    void set_skip_host_logits_copy(bool skip)    { skip_host_logits_copy    = skip; }
+    void set_skip_host_nextn_copy(bool skip)     { skip_host_nextn_copy     = skip; }
+    void set_skip_host_layer_inp_copy(bool skip) { skip_host_layer_inp_copy = skip; }
     ggml_backend_t get_nextn_h_backend() const;
     bool copy_nextn_h_to_tensor(ggml_backend_t dst_backend, ggml_tensor * dst_tensor, int64_t src_row_off, int64_t dst_row_off, int64_t n_rows) const;
     void set_nextn_h_device_input(ggml_backend_t src_backend, const ggml_tensor * src_tensor, int64_t src_row_off);
+    bool get_layer_inp_device_ptrs(ggml_backend_t preferred_be, const uint32_t * layer_ids, uint32_t n_layers, const float ** out_ptrs, int32_t * out_dev_ids, ggml_backend_t * out_backends, void ** out_streams, int64_t * out_row_floats, int64_t * out_n_rows) const;
+    bool get_nextn_h_device_tensor(ggml_backend_t * out_backend, const ggml_tensor ** out_tensor, int32_t * out_dev_id) const;
+    void set_embd_device_input(ggml_backend_t src_backend, const ggml_tensor * src_tensor, int64_t src_row_off);
 
     bool deltalog_configure(int32_t max_canvas_len, int32_t n_checkpoints);
     void deltalog_capture_prompt();
@@ -122,6 +126,9 @@ struct llama_context {
     bool diffusion_deltalog_emit_graph_step(int32_t device_id, const int32_t * d_block_starts, int32_t n_blocks, int32_t block_len, void * cuda_stream);
     void diffusion_deltalog_emit_graph_invalidate(int32_t device_id, const int32_t * d_min_dirty_pos, void * cuda_stream);
     int32_t repack_marlin_weights(double * out_ms);
+    int32_t get_graph_n_splits() const;
+    int32_t get_logits_vocab_count() const;
+    bool    has_meta_backend() const;
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -416,11 +423,15 @@ private:
     std::map<uint64_t, graph_bucket> gf_res_buckets;
     uint64_t active_bucket_key = 0;
     ggml_gallocr_t shared_galloc = nullptr;
-    bool skip_host_logits_copy = false;
-    bool skip_host_nextn_copy  = false;
+    bool skip_host_logits_copy    = false;
+    bool skip_host_nextn_copy     = false;
+    bool skip_host_layer_inp_copy = false;
     ggml_backend_t      nextn_h_dev_src_backend = nullptr;
     const ggml_tensor * nextn_h_dev_src_tensor  = nullptr;
     int64_t             nextn_h_dev_src_row_off = 0;
+    ggml_backend_t      embd_dev_src_backend    = nullptr;
+    const ggml_tensor * embd_dev_src_tensor     = nullptr;
+    int64_t             embd_dev_src_row_off    = 0;
     bool deltalog_has_gpu = false;
     bool deltalog_has_cpu = false;
     std::vector<void *> deltalog_streams_by_dev;

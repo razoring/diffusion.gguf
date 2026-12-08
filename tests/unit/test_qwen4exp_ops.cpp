@@ -265,6 +265,35 @@ static void test_gated_delta_net_mma(ggml_backend_t cpu, ggml_backend_t cuda) {
             ggml_backend_tensor_set(ggml_get_tensor(ctx, "beta"), beta_data.data(), 0, beta_data.size() * sizeof(float));
             ggml_backend_tensor_set(ggml_get_tensor(ctx, "st"),   s0_data.data(),   0, s0_data.size()   * sizeof(float));
         });
+
+    // 7. GATED_DELTA_NET multi-slot rollback snapshot (n_tokens = 4, K = 4 -> exercises target_slot = T - 1 = 3 for n_accepted=0!)
+    constexpr int64_t K_rs = 4;
+    constexpr int64_t T_rs = 4;
+    const auto q_rs   = fill_pattern(S * H * T_rs * B, 0.1f);
+    const auto k_rs   = fill_pattern(S * H * T_rs * B, 0.1f, 0.02f);
+    const auto v_rs   = fill_pattern(S * H * T_rs * B, 0.2f);
+    const auto g_rs   = fill_pattern(H * T_rs * B,     0.2f, -0.3f);
+    const auto b_rs   = fill_pattern(H * T_rs * B,     0.2f,  0.5f);
+    const auto st_rs0 = fill_pattern(S * S * H * B,    0.01f);
+
+    check_parity("gated_delta_net_rs_k4", cpu, cuda, 2e-3f,
+        [&](ggml_context * ctx, ggml_cgraph *) {
+            auto * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, T_rs, B); ggml_set_name(q, "q");
+            auto * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, T_rs, B); ggml_set_name(k, "k");
+            auto * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, H, T_rs, B); ggml_set_name(v, "v");
+            auto * g    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, T_rs, B); ggml_set_name(g, "g");
+            auto * beta = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, T_rs, B); ggml_set_name(beta, "beta");
+            auto * st   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, H, B);    ggml_set_name(st, "st");
+            return ggml_gated_delta_net(ctx, q, k, v, g, beta, st, K_rs);
+        },
+        [&](ggml_context * ctx) {
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "q"),    q_rs.data(),   0, q_rs.size()   * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "k"),    k_rs.data(),   0, k_rs.size()   * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "v"),    v_rs.data(),   0, v_rs.size()   * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "g"),    g_rs.data(),   0, g_rs.size()   * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "beta"), b_rs.data(),   0, b_rs.size()   * sizeof(float));
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "st"),   st_rs0.data(), 0, st_rs0.size() * sizeof(float));
+        });
 }
 
 } // namespace

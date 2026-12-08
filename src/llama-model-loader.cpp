@@ -1413,6 +1413,43 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
 }
 
+bool llama_model_loader::add_sidecar_gguf(const std::string & path) {
+    if (path.empty()) {
+        return false;
+    }
+    struct ggml_context * ctx = NULL;
+    struct gguf_init_params params = {
+        /*.no_alloc = */ true,
+        /*.ctx      = */ &ctx,
+    };
+    gguf_context_ptr ctx_gguf { gguf_init_from_file(path.c_str(), params) };
+    if (!ctx_gguf || !ctx) {
+        throw std::runtime_error(format("%s: failed to load sidecar GGUF from %s", __func__, path.c_str()));
+    }
+    files.emplace_back(new llama_file(path.c_str(), "rb", use_direct_io));
+    const uint16_t sid = (uint16_t) (files.size() - 1);
+    contexts.emplace_back(ctx);
+
+    int added = 0;
+    for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
+        std::string tensor_name(cur->name);
+        auto it = weights_map.find(tensor_name);
+        if (it != weights_map.end()) {
+            n_elements -= ggml_nelements(it->second.tensor);
+            n_bytes    -= ggml_nbytes(it->second.tensor);
+            it->second = llama_tensor_weight(files.back().get(), sid, ctx_gguf.get(), cur);
+        } else {
+            weights_map.emplace(std::move(tensor_name), llama_tensor_weight(files.back().get(), sid, ctx_gguf.get(), cur));
+        }
+        n_elements += ggml_nelements(cur);
+        n_bytes    += ggml_nbytes(cur);
+        added++;
+    }
+    n_tensors = (int) weights_map.size();
+    LLAMA_LOG_INFO("%s: loaded %d sidecar tensor(s) from %s\n", __func__, added, path.c_str());
+    return added > 0;
+}
+
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
     if (use_mmap || lazy.any()) {
         mappings.reserve(files.size());

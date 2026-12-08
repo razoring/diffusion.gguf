@@ -251,6 +251,10 @@ struct ModelMeta {
     uint32_t ssm_time_step_rank = 0;
     uint32_t hc_mult = 1;
     uint32_t indexer_head_size = 0;
+    uint32_t n_expert = 0;
+    uint32_t n_expert_used = 0;
+    size_t   moe_exps_bytes = 0;
+    size_t   cpu_moe_exps_bytes = 0;
     size_t   ple_table_bytes = 0;
     size_t   nextn_layer_bytes = 0;
     size_t   nextn_exps_bytes = 0;
@@ -284,8 +288,10 @@ static bool is_cpu_buffer_type_name(const std::string& buft_name) {
 static size_t compute_cpu_overridden_bytes_from_gguf(
     struct gguf_context* gctx,
     const BackendConfig& backend,
-    const ExplicitFlags& flags
+    const ExplicitFlags& flags,
+    size_t* out_cpu_moe_exps_bytes = nullptr
 ) {
+    if (out_cpu_moe_exps_bytes) *out_cpu_moe_exps_bytes = 0;
     const bool has_explicit_override =
         flags.override_tensor || flags.cpu_moe || flags.n_cpu_moe ||
         backend.cpu_moe || backend.n_cpu_moe > 0 ||
@@ -304,10 +310,10 @@ static size_t compute_cpu_overridden_bytes_from_gguf(
     };
 
     if (backend.cpu_moe) {
-        push_pattern(R"(blk\.[0-9]+\.ffn_(gate|up|down)_exps\..*)");
+        push_pattern(R"(blk\.[0-9]+\.ffn_(gate|up|down|gate_up)_exps\..*)");
     }
     for (int l = 0; l < backend.n_cpu_moe; ++l) {
-        push_pattern("blk\\." + std::to_string(l) + R"(\.ffn_(gate|up|down)_exps\..*)");
+        push_pattern("blk\\." + std::to_string(l) + R"(\.ffn_(gate|up|down|gate_up)_exps\..*)");
     }
     for (const auto& spec : backend.tensor_buft_override_specs) {
         size_t eq = spec.find('=');
@@ -329,17 +335,23 @@ static size_t compute_cpu_overridden_bytes_from_gguf(
     if (patterns.empty()) return 0;
 
     size_t saved_bytes = 0;
+    size_t cpu_moe_bytes = 0;
     const int64_t n_tensors = gguf_get_n_tensors(gctx);
     for (int64_t t = 0; t < n_tensors; ++t) {
         const char* tname = gguf_get_tensor_name(gctx, t);
         if (!tname) continue;
         for (const auto& rx : patterns) {
             if (std::regex_search(tname, rx)) {
-                saved_bytes += gguf_get_tensor_size(gctx, t);
+                const size_t sz = gguf_get_tensor_size(gctx, t);
+                saved_bytes += sz;
+                if (std::strstr(tname, "_exps.") != nullptr) {
+                    cpu_moe_bytes += sz;
+                }
                 break;
             }
         }
     }
+    if (out_cpu_moe_exps_bytes) *out_cpu_moe_exps_bytes = cpu_moe_bytes;
     return saved_bytes;
 }
 
@@ -439,11 +451,15 @@ static ModelMeta inspect_model_meta(
                 m.hc_mult = std::max<uint32_t>(1u, gguf_get_val_u32(gctx, i));
             } else if (str_ends_with(key, ".attention.indexer.key_length") && m.indexer_head_size == 0) {
                 m.indexer_head_size = gguf_get_val_u32(gctx, i);
+            } else if (str_ends_with(key, ".expert_count") && m.n_expert == 0) {
+                m.n_expert = gguf_get_val_u32(gctx, i);
+            } else if (str_ends_with(key, ".expert_used_count") && m.n_expert_used == 0) {
+                m.n_expert_used = gguf_get_val_u32(gctx, i);
             } else if (key == "tokenizer.ggml.tokens") {
                 m.n_vocab = static_cast<uint32_t>(gguf_get_arr_n(gctx, i));
             }
         }
-        m.cpu_overridden_tensor_bytes = compute_cpu_overridden_bytes_from_gguf(gctx, backend, flags);
+        m.cpu_overridden_tensor_bytes = compute_cpu_overridden_bytes_from_gguf(gctx, backend, flags, &m.cpu_moe_exps_bytes);
         {
             const int64_t n_tensors = gguf_get_n_tensors(gctx);
             const int main_layers = (m.nextn_predict_layers > 0 && m.n_layer_all > m.nextn_predict_layers)
@@ -455,6 +471,9 @@ static ModelMeta inspect_model_meta(
                 tensor_sum += tsz;
                 const char* tname = gguf_get_tensor_name(gctx, t);
                 if (!tname) continue;
+                if (std::strstr(tname, "_exps.") != nullptr) {
+                    m.moe_exps_bytes += tsz;
+                }
                 if (m.model_arch == "qwen4exp" &&
                     (std::strcmp(tname, "per_layer_token_embd.weight") == 0 ||
                      std::strcmp(tname, "token_embd.weight") == 0)) {
@@ -507,6 +526,9 @@ void auto_tune_system_with_profile(
         meta.ssm_time_step_rank          = model_hint->ssm_time_step_rank;
         meta.hc_mult                     = std::max<uint32_t>(1u, model_hint->hc_mult);
         meta.indexer_head_size           = model_hint->indexer_head_size;
+        meta.n_expert                    = model_hint->n_expert;
+        meta.n_expert_used               = model_hint->n_expert_used;
+        meta.moe_exps_bytes              = model_hint->moe_exps_bytes;
         meta.ple_table_bytes             = model_hint->ple_table_bytes;
         meta.model_arch                  = model_hint->model_arch;
         meta.draft_arch                  = model_hint->draft_arch;
@@ -656,15 +678,25 @@ void auto_tune_system_with_profile(
         all_peers_p2p = false;
     }
 
-    // 2. Generation defaults (sparse wave width & steps from ridge point)
+    // 2. Generation defaults (MoE-aware sparse wave width & steps from ridge point)
+    const bool has_cpu_moe_work = (meta.cpu_overridden_tensor_bytes > (256ULL << 20)) ||
+                                  backend.cpu_moe || backend.n_cpu_moe > 0;
+    const bool is_moe_model = (meta.n_expert > 0 && meta.n_expert_used > 0);
     if (!flags.diffusion_steps) {
         params.diffusion_steps = 3;
     }
     const double ridge_flops_per_byte = (min_fp16_tflops * 1000.0) / std::max(50.0, min_vram_bw_gbps);
     if (!flags.block_size && !flags.sparse_blocks && gpu_count > 0) {
-        // 4-bit weights perform 4*W FLOPs per byte loaded: if ridge > 240, W=8 sits inside BW regime
-        params.block_size = 4;
-        params.sparse_blocks = (ridge_flops_per_byte >= 240.0) ? 2 : 1;
+        if (is_moe_model) {
+            params.sparse_blocks = 1;
+            params.block_size = has_cpu_moe_work
+                ? 4
+                : ((ridge_flops_per_byte >= 280.0 && meta.n_expert_used <= 4) ? 4 : 2);
+        } else {
+            // 4-bit weights perform 4*W FLOPs per byte loaded: if ridge > 240, W=8 sits inside BW regime
+            params.block_size = 4;
+            params.sparse_blocks = (ridge_flops_per_byte >= 240.0) ? 2 : 1;
+        }
     }
 
     // Draft model opt-in accounting: auto-detect arch, KV/extraction overhead & GPU offload ONLY if user opted in
@@ -723,10 +755,11 @@ void auto_tune_system_with_profile(
     const uint32_t s_v = (meta.ssm_state_size > 0) ? meta.ssm_state_size : 128u;
     const uint32_t h_v = (meta.ssm_time_step_rank > 0) ? meta.ssm_time_step_rank : 32u;
     const size_t hc_mult = std::max<size_t>(1u, meta.hc_mult);
-    const size_t recurrent_state_bytes = (recurrent_layers > 0)
-        ? static_cast<size_t>(recurrent_layers) * h_v * s_v * s_v * sizeof(float) * 4ULL
+    const size_t rs_slot_bytes = (recurrent_layers > 0)
+        ? static_cast<size_t>(recurrent_layers) * (static_cast<size_t>(h_v) * s_v * s_v * sizeof(float) + (16ULL << 10))
         : 0ULL;
-    const size_t logits_buf_bytes = static_cast<size_t>(meta.n_vocab) * 64ULL * sizeof(float);
+    const size_t base_recurrent_bytes = rs_slot_bytes * 2ULL;
+    const size_t logits_buf_bytes = static_cast<size_t>(meta.n_vocab) * 32ULL * sizeof(float);
     const size_t mtp_kv_elems_per_tok = user_enabled_mtp
         ? (static_cast<size_t>(std::max(1, meta.nextn_predict_layers)) * 2ULL * meta.n_head_kv * meta.key_length * static_cast<size_t>(seq_count) +
            ((meta.model_arch == "qwen4exp" && meta.indexer_head_size > 0)
@@ -748,7 +781,7 @@ void auto_tune_system_with_profile(
     const size_t kv_total_elems_per_tok = kv_elems_per_token + idx_kv_elems_per_tok;
     const size_t kv_bytes_f16  = backend.no_kv_offload ? 0ULL : static_cast<size_t>(ctx * kv_total_elems_per_tok * 2.0);
     const size_t kv_bytes_q8_0 = backend.no_kv_offload ? 0ULL : static_cast<size_t>(ctx * kv_total_elems_per_tok * 1.0625);
-    const size_t preliminary_scratch = recurrent_state_bytes + logits_buf_bytes + mtp_buf_bytes + (256ULL << 20);
+    const size_t preliminary_scratch = base_recurrent_bytes + logits_buf_bytes + mtp_buf_bytes + (192ULL << 20);
 
     // 5. KV Cache Quantization Cascade
     bool kv_auto_quantized = false;
@@ -808,6 +841,28 @@ void auto_tune_system_with_profile(
         backend.n_batch = std::clamp(backend.n_ubatch * 4, 256, std::min(2048, ctx));
     }
 
+    // Size native recurrent snapshot ring (n_rs_seq) for linear SpecDec/MTP when VRAM slack allows; else compact DeltaLog.
+    if (recurrent_layers > 0 && (user_enabled_mtp || user_enabled_spec) && gpu_count > 0 && rs_slot_bytes > 0) {
+        const uint32_t desired_ring = user_enabled_spec
+            ? static_cast<uint32_t>(std::clamp(params.speculative.draft_max > 0 ? params.speculative.draft_max : (draft_is_dflash ? 12 : 8), 4, 16))
+            : static_cast<uint32_t>(std::clamp(backend.nextn > 0 ? backend.nextn : 5, 2, 8));
+        const size_t pre_rs_overhead = logits_buf_bytes + mtp_buf_bytes + (256ULL << 20);
+        const size_t rs_headroom = (vram_slack > pre_rs_overhead + (256ULL << 20))
+            ? (vram_slack - pre_rs_overhead - (256ULL << 20))
+            : 0ULL;
+        const uint32_t max_fit_ring = static_cast<uint32_t>(rs_headroom / rs_slot_bytes);
+        if (max_fit_ring >= desired_ring) {
+            backend.n_rs_seq = desired_ring;
+        } else if (max_fit_ring >= 3u) {
+            backend.n_rs_seq = max_fit_ring;
+        } else {
+            backend.n_rs_seq = 0u;
+        }
+    } else {
+        backend.n_rs_seq = 0u;
+    }
+
+    const size_t recurrent_state_bytes = base_recurrent_bytes + static_cast<size_t>(backend.n_rs_seq) * rs_slot_bytes;
     const size_t base_graph_overhead = (meta.model_arch == "qwen4exp") ? (128ULL << 20) : (192ULL << 20);
     const size_t compute_graph_bytes =
         static_cast<size_t>(std::max(64, backend.n_ubatch)) * (static_cast<size_t>(meta.embd) * hc_mult) * sizeof(float) * 16ULL +
@@ -899,8 +954,8 @@ void auto_tune_system_with_profile(
             if (draft_is_dflash) {
                 const int blk_cap = (meta.draft_block_size > 1) ? (meta.draft_block_size - 1) : 15;
                 const int target_dmax = draft_is_dflash2
-                    ? ((ridge_flops_per_byte >= 200.0) ? 15 : 11)
-                    : ((ridge_flops_per_byte >= 200.0) ? 11 : 7);
+                    ? ((ridge_flops_per_byte >= 200.0 || has_cpu_moe_work) ? 15 : 11)
+                    : ((ridge_flops_per_byte >= 200.0 || has_cpu_moe_work) ? 11 : 7);
                 params.speculative.draft_max = std::clamp(std::min(blk_cap, target_dmax), 1, 31);
             } else if (has_draft_model) {
                 const bool draft_on_gpu = (gpu_count > 0 && params.speculative.draft_gpu_layers != 0);
@@ -908,9 +963,9 @@ void auto_tune_system_with_profile(
                     ? (static_cast<double>(meta.draft_model_bytes) / static_cast<double>(meta.model_bytes))
                     : 0.10;
                 if (draft_is_eagle3 && draft_on_gpu) {
-                    params.speculative.draft_max = (ridge_flops_per_byte >= 200.0) ? 8 : 6;
+                    params.speculative.draft_max = (ridge_flops_per_byte >= 200.0 || has_cpu_moe_work) ? 8 : 6;
                 } else if (draft_on_gpu && ratio < 0.08) {
-                    params.speculative.draft_max = (ridge_flops_per_byte >= 200.0) ? 8 : 6;
+                    params.speculative.draft_max = (ridge_flops_per_byte >= 200.0 || has_cpu_moe_work) ? 8 : 6;
                 } else if (draft_on_gpu && ratio < 0.20) {
                     params.speculative.draft_max = 5;
                 } else {
@@ -931,15 +986,15 @@ void auto_tune_system_with_profile(
             params.speculative.draft_margin_min = draft_is_dflash ? 0.03f : (has_draft_model ? 0.08f : 0.0f);
         }
         if (!flags.spec_verify_max && params.speculative.spec_verify_max <= 0) {
-            if (draft_is_dflash) {
-                params.speculative.spec_verify_max = (ridge_flops_per_byte >= 180.0) ? 24 : 16;
+            if (draft_is_dflash || has_cpu_moe_work) {
+                params.speculative.spec_verify_max = (ridge_flops_per_byte >= 180.0 || has_cpu_moe_work) ? 24 : 16;
             } else if (has_draft_model) {
                 params.speculative.spec_verify_max = (ridge_flops_per_byte >= 180.0) ? 16 : 12;
             } else {
                 params.speculative.spec_verify_max = std::clamp(params.speculative.draft_max + 1, 8, 24);
             }
         }
-        backend.enable_spec_tree = params.speculative.tree_verify && (recurrent_layers == 0);
+        backend.enable_spec_tree = params.speculative.tree_verify;
 
         // Diffusion wave alignment: widen verification window to absorb DFlash parallel block in 1 pass
         if (!flags.block_size && !flags.sparse_blocks && gpu_count > 0 && draft_is_dflash &&
@@ -975,9 +1030,21 @@ void auto_tune_system_with_profile(
                 } else {
                     roll = large_vocab ? 2 : 3;
                 }
+                if (has_cpu_moe_work) {
+                    // In partial-MoE CPU offload, verifying wider drafts amortizes expensive DDR expert reads
+                    roll = std::max(roll, large_vocab ? 4 : 6);
+                }
                 backend.nextn = roll;
                 params.nextn  = roll;
             }
+        }
+        if (!flags.mtp_vocab_limit && backend.mtp_vocab_limit < 0) {
+            // FR-Spec 32K BPE prefix shortlist: 0 MB extra VRAM view cutting large-vocab MTP lm_head ~7.6x
+            backend.mtp_vocab_limit = (meta.n_vocab > 65536u) ? 32768 : 0;
+        }
+        if (!flags.spec_suffix && !user_enabled_spec) {
+            // Zero-VRAM Tier-0 SuffixAutomaton pre-check accelerates repetitive MTP spans
+            params.speculative.suffix_automaton = true;
         }
         if (!user_enabled_spec) {
             if (!flags.draft_p_min && params.speculative.draft_p_min <= 0.0f) {
@@ -1014,11 +1081,24 @@ void auto_tune_system_with_profile(
             }
 
             if (can_tensor_split && gpu_model_bytes > 0) {
-                // Analytical PCIe/NVLink Bandwidth-vs-Compute Cost Model
+                // Analytical PCIe/NVLink Bandwidth-vs-Compute Cost Model (using active MoE bytes B_active(W) when MoE!)
                 tp_cost_evaluated = true;
-                const int w_sparse = std::max(1, params.block_size * params.sparse_blocks);
+                const int w_sparse = user_enabled_spec
+                    ? std::max(1, params.speculative.draft_max)
+                    : (user_enabled_mtp ? std::max(1, backend.nextn) : std::max(1, params.block_size * params.sparse_blocks));
+                size_t eff_weight_bytes = gpu_model_bytes;
+                if (is_moe_model && meta.moe_exps_bytes > 0) {
+                    const size_t gpu_moe_bytes = (meta.moe_exps_bytes > meta.cpu_moe_exps_bytes)
+                        ? (meta.moe_exps_bytes - meta.cpu_moe_exps_bytes)
+                        : 0ULL;
+                    const size_t gpu_dense_bytes = (gpu_model_bytes > gpu_moe_bytes) ? (gpu_model_bytes - gpu_moe_bytes) : 0ULL;
+                    const double E = static_cast<double>(meta.n_expert);
+                    const double k = static_cast<double>(std::min(meta.n_expert_used, meta.n_expert));
+                    const double e_uniq = E * (1.0 - std::pow(1.0 - k / E, static_cast<double>(w_sparse)));
+                    eff_weight_bytes = gpu_dense_bytes + static_cast<size_t>(static_cast<double>(gpu_moe_bytes) * (e_uniq / E));
+                }
                 const size_t ar_bytes = static_cast<size_t>(w_sparse) * meta.embd * 2ULL; // BF16 wire
-                const double t_weight_1gpu_ms = ((static_cast<double>(gpu_model_bytes) / 1e9) /
+                const double t_weight_1gpu_ms = ((static_cast<double>(eff_weight_bytes) / 1e9) /
                                                  std::max(40.0, min_vram_bw_gbps)) * 1000.0;
                 const double t_weight_tp_ms = t_weight_1gpu_ms / static_cast<double>(gpu_count);
                 const double t_ar_ms = (2.0 * meta.n_layer_all) *
@@ -1027,7 +1107,7 @@ void auto_tune_system_with_profile(
 
                 est_layer_ms = t_weight_1gpu_ms;
                 est_tp_ms    = t_weight_tp_ms + t_ar_ms;
-                if (est_tp_ms >= 0.95 * est_layer_ms) {
+                if (est_tp_ms >= 0.90 * est_layer_ms) {
                     can_tensor_split = false;
                 }
             }
@@ -1069,12 +1149,12 @@ void auto_tune_system_with_profile(
         backend.tensor_split_str = split_s;
     }
 
-    // 9. CPU Thread Scaling
+    // 9. CPU Thread Scaling (scale to physical cores when -ncmoe/-cmoe/CPU-offload is active!)
     if (!flags.n_threads) {
-        if (backend.n_gpu_layers >= 999) {
+        if (backend.n_gpu_layers >= 999 && !has_cpu_moe_work) {
             backend.n_threads = std::clamp(std::max(2, gpu_count * 2), 2, std::max(2, std::min(8, sys.cpu_threads / 2)));
         } else {
-            backend.n_threads = std::max(1, sys.cpu_threads / 2);
+            backend.n_threads = std::clamp(sys.cpu_threads / 2, 1, 16);
         }
     }
     if (!flags.n_threads_batch) {

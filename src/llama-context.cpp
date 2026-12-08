@@ -108,6 +108,7 @@ llama_context::llama_context(
     cparams.n_rs_seq = params.n_rs_seq;
     cparams.deltalog_max_blocks = params.deltalog_max_blocks;
     cparams.deltalog_cur_blocks = 0;
+    cparams.mtp_vocab_limit     = params.mtp_vocab_limit;
     if (cparams.n_rs_seq > 0 && !llm_arch_supports_rs_rollback(model.arch)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model arch does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
@@ -1359,21 +1360,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    bool has_meta_backend = false;
-    for (const auto & b : backends) {
-        const char * bname = ggml_backend_name(b.get());
-        if (bname && strncmp(bname, "Meta(", 5) == 0) {
-            has_meta_backend = true;
-            break;
-        }
-    }
+    const bool meta_be = this->has_meta_backend();
 
-    const uint64_t bucket_key = (!has_meta_backend && ubatch.n_tokens <= 32)
+    const uint64_t bucket_key = (!meta_be && ubatch.n_tokens <= 32)
         ? ((uint64_t(ubatch.n_tokens) << 32) | uint64_t(n_outputs) | ((ubatch.token && ubatch.embd) ? (1ULL << 48) : 0ULL) | (uint64_t(cparams.deltalog_cur_blocks & 0xF) << 52) | (sampling.samplers.empty() ? 0ULL : (1ULL << 63)))
         : 0ULL;
 
     const bool bucket_exists = bucket_key != 0 && gf_res_buckets.find(bucket_key) != gf_res_buckets.end();
-    if (bucket_key != 0 && bucket_key != active_bucket_key && (bucket_exists || gf_res_buckets.size() < 8)) {
+    if (bucket_key != 0 && bucket_key != active_bucket_key && (bucket_exists || gf_res_buckets.size() < 16)) {
         if (sched) {
             ggml_backend_sched_synchronize(sched.get());
         }
@@ -1437,30 +1431,30 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     {
         //const auto t_start_us = ggml_time_us();
 
-        // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        res->set_inputs(&ubatch);
+        // When feeding device-resident embeddings directly (e.g. DFlash/EAGLE3 zero-PCIe handoff),
+        // skip the redundant host->device copy of ubatch.embd while still populating tokens/pos/mask.
+        if (embd_dev_src_tensor != nullptr) {
+            llama_ubatch ubatch_dev = ubatch;
+            ubatch_dev.embd = nullptr;
+            res->set_inputs(&ubatch_dev);
+        } else {
+            res->set_inputs(&ubatch);
+        }
 
-        if (nextn_h_dev_src_tensor != nullptr) {
-            ggml_backend_t      src_be  = nextn_h_dev_src_backend;
-            const ggml_tensor * src_t   = nextn_h_dev_src_tensor;
-            const int64_t       row_off = nextn_h_dev_src_row_off;
-            nextn_h_dev_src_backend = nullptr;
-            nextn_h_dev_src_tensor  = nullptr;
-            nextn_h_dev_src_row_off = 0;
-
-            ggml_tensor * t_h_inp = ggml_graph_get_tensor(res->get_gf(), "mtp_h_input");
+        auto copy_dev_input_rows = [&](
+                ggml_backend_t src_be, const ggml_tensor * src_t, int64_t row_off, ggml_tensor * dst_t) {
             ggml_backend_buffer_t src_buf = src_t->view_src ? src_t->view_src->buffer : src_t->buffer;
-            ggml_backend_buffer_t dst_buf = t_h_inp ? (t_h_inp->view_src ? t_h_inp->view_src->buffer : t_h_inp->buffer) : nullptr;
-            if (t_h_inp && t_h_inp->data && src_t->data && src_buf && dst_buf &&
-                t_h_inp->type == GGML_TYPE_F32 && src_t->type == GGML_TYPE_F32 &&
-                t_h_inp->ne[0] == src_t->ne[0] &&
-                row_off >= 0 && row_off + t_h_inp->ne[1] <= src_t->ne[1]) {
-                ggml_backend_t dst_be = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_inp);
+            ggml_backend_buffer_t dst_buf = dst_t ? (dst_t->view_src ? dst_t->view_src->buffer : dst_t->buffer) : nullptr;
+            if (dst_t && dst_t->data && src_t->data && src_buf && dst_buf &&
+                dst_t->type == GGML_TYPE_F32 && src_t->type == GGML_TYPE_F32 &&
+                dst_t->ne[0] == src_t->ne[0] &&
+                row_off >= 0 && row_off + dst_t->ne[1] <= src_t->ne[1]) {
+                ggml_backend_t dst_be = ggml_backend_sched_get_tensor_backend(sched.get(), dst_t);
                 if (src_be && dst_be) {
                     ggml_tensor src_view = *src_t;
                     src_view.buffer    = src_buf;
-                    src_view.ne[0]     = t_h_inp->ne[0];
-                    src_view.ne[1]     = t_h_inp->ne[1];
+                    src_view.ne[0]     = dst_t->ne[0];
+                    src_view.ne[1]     = dst_t->ne[1];
                     src_view.ne[2]     = 1;
                     src_view.ne[3]     = 1;
                     src_view.nb[0]     = sizeof(float);
@@ -1470,9 +1464,34 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     src_view.data      = (char *) src_t->data + (size_t) row_off * (size_t) src_t->nb[1];
                     src_view.view_src  = nullptr;
                     src_view.view_offs = 0;
-                    ggml_backend_tensor_copy_async(src_be, dst_be, &src_view, t_h_inp);
+                    ggml_backend_tensor_copy_async(src_be, dst_be, &src_view, dst_t);
                 }
             }
+        };
+
+        if (nextn_h_dev_src_tensor != nullptr) {
+            ggml_backend_t      src_be  = nextn_h_dev_src_backend;
+            const ggml_tensor * src_t   = nextn_h_dev_src_tensor;
+            const int64_t       row_off = nextn_h_dev_src_row_off;
+            nextn_h_dev_src_backend = nullptr;
+            nextn_h_dev_src_tensor  = nullptr;
+            nextn_h_dev_src_row_off = 0;
+
+            copy_dev_input_rows(src_be, src_t, row_off, ggml_graph_get_tensor(res->get_gf(), "mtp_h_input"));
+        }
+
+        if (embd_dev_src_tensor != nullptr) {
+            ggml_backend_t      src_be  = embd_dev_src_backend;
+            const ggml_tensor * src_t   = embd_dev_src_tensor;
+            const int64_t       row_off = embd_dev_src_row_off;
+            embd_dev_src_backend = nullptr;
+            embd_dev_src_tensor  = nullptr;
+            embd_dev_src_row_off = 0;
+
+            ggml_tensor * t_h   = ggml_graph_get_tensor(res->get_gf(), "mtp_h_input");
+            ggml_tensor * t_inp = ggml_graph_get_tensor(res->get_gf(), "inp_embd");
+            ggml_tensor * t_dst = (t_h && t_h->type == GGML_TYPE_F32 && t_h->ne[0] == src_t->ne[0]) ? t_h : t_inp;
+            copy_dev_input_rows(src_be, src_t, row_off, t_dst);
         }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
@@ -1575,7 +1594,8 @@ int llama_context::encode(const llama_batch & batch_inp) {
         GGML_ASSERT(backend_res != nullptr);
         GGML_ASSERT(logits.data != nullptr);
 
-        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_tokens*n_vocab*sizeof(float));
+        const int64_t row_elems = std::min<int64_t>(n_vocab, t_logits->ne[0]);
+        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_tokens*row_elems*sizeof(float));
     }
 
     // extract embeddings
@@ -1634,7 +1654,7 @@ int llama_context::encode(const llama_batch & batch_inp) {
     }
 
     // extract nextn embeddings (hidden state before the final output norm)
-    if (embd_nextn.data && t_h_nextn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+    if (!skip_host_nextn_copy && embd_nextn.data && t_h_nextn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
         ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
         GGML_ASSERT(backend_h != nullptr);
 
@@ -2021,7 +2041,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                const int64_t row_elems = std::min<int64_t>(n_vocab, t_logits->ne[0]);
+                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*row_elems*sizeof(float));
             }
         }
 
@@ -2085,7 +2106,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
             }
         }
 
-        extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        if (!skip_host_layer_inp_copy) {
+            extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        }
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -3582,6 +3605,7 @@ llama_context_params llama_context_default_params() {
         /*.n_rs_seq                    =*/ 0,
         /*.deltalog_max_blocks         =*/ 0,
         /*.n_outputs_max               =*/ 0,
+        /*.mtp_vocab_limit             =*/ 0,
         /*.n_threads                   =*/ GGML_DEFAULT_N_THREADS, // TODO: better default
         /*.n_threads_batch             =*/ GGML_DEFAULT_N_THREADS,
         /*.ctx_type                    =*/ LLAMA_CONTEXT_TYPE_DEFAULT,
@@ -4805,10 +4829,12 @@ int32_t llama_context::repack_marlin_weights(double * out_ms) {
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
     if (!reg) return 0;
 
-    using repack_fn_t = bool (*)(int32_t, void *, ggml_type, int64_t, int64_t, void **, size_t *);
-    using free_fn_t   = void (*)(int32_t, void *);
-    auto repack_fn = (repack_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_marlin_repack_tensor");
-    auto free_fn   = (free_fn_t)   ggml_backend_reg_get_proc_address(reg, "ggml_cuda_marlin_free_scratch");
+    using repack_fn_t    = bool (*)(int32_t, void *, ggml_type, int64_t, int64_t, void **, size_t *);
+    using repack_3d_fn_t = bool (*)(int32_t, void *, ggml_type, int64_t, int64_t, int64_t, void **, size_t *);
+    using free_fn_t      = void (*)(int32_t, void *);
+    auto repack_fn    = (repack_fn_t)    ggml_backend_reg_get_proc_address(reg, "ggml_cuda_marlin_repack_tensor");
+    auto repack_3d_fn = (repack_3d_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_marlin_repack_tensor_3d");
+    auto free_fn      = (free_fn_t)      ggml_backend_reg_get_proc_address(reg, "ggml_cuda_marlin_free_scratch");
     if (!repack_fn || !free_fn) return 0;
 
     const int64_t t0 = ggml_time_us();
@@ -4828,7 +4854,15 @@ int32_t llama_context::repack_marlin_weights(double * out_ms) {
 
     auto try_repack = [&](ggml_tensor * t, int split_dim) {
         if (!t || !t->buffer) return;
-        if (t->ne[2] != 1 || t->ne[3] != 1) return;
+        if (t->ne[3] != 1) return;
+        if (t->ne[2] > 1 && (!repack_3d_fn || !ggml_is_contiguous(t))) return;
+
+        auto do_repack = [&](int32_t dev_id, void * data, int64_t ne0, int64_t ne1, int64_t ne2) -> bool {
+            if (ne2 > 1) {
+                return repack_3d_fn(dev_id, data, t->type, ne0, ne1, ne2, &d_scratch[dev_id], &cap_scratch[dev_id]);
+            }
+            return repack_fn(dev_id, data, t->type, ne0, ne1, &d_scratch[dev_id], &cap_scratch[dev_id]);
+        };
 
         ggml_backend_meta_tensor_shard shards[GGML_BACKEND_META_MAX_DEVICES];
         const int32_t ns = meta_be ? ggml_backend_meta_get_tensor_shards(meta_be, t, shards, GGML_BACKEND_META_MAX_DEVICES) : 0;
@@ -4838,35 +4872,63 @@ int32_t llama_context::repack_marlin_weights(double * out_ms) {
                 if (dev_id < 0 || dev_id >= 16 || !shards[j].data) continue;
                 const int64_t loc_ne0 = (split_dim == 0) ? shards[j].ne0 : t->ne[0];
                 const int64_t loc_ne1 = (split_dim == 1) ? shards[j].ne0 : t->ne[1];
-                if (repack_fn(dev_id, shards[j].data, t->type, loc_ne0, loc_ne1, &d_scratch[dev_id], &cap_scratch[dev_id])) {
+                if (do_repack(dev_id, shards[j].data, loc_ne0, loc_ne1, t->ne[2])) {
                     repacked_count++;
                 }
             }
         } else {
             const int32_t dev_id = parse_cuda_dev_id_from_buffer(t->buffer);
             if (dev_id < 0 || dev_id >= 16 || !t->data) return;
-            if (repack_fn(dev_id, t->data, t->type, t->ne[0], t->ne[1], &d_scratch[dev_id], &cap_scratch[dev_id])) {
+            if (do_repack(dev_id, t->data, t->ne[0], t->ne[1], t->ne[2])) {
                 repacked_count++;
             }
         }
     };
 
-    const int32_t n_layer = model.hparams.n_layer();
-    for (int32_t il = 0; il < n_layer; ++il) {
+    for (size_t il = 0; il < model.layers.size(); ++il) {
         const auto & layer = model.layers[il];
         // Row-split weights (SPLIT_AXIS_1 under -sm tensor)
-        try_repack(layer.wq,        1);
-        try_repack(layer.wk,        1);
-        try_repack(layer.wv,        1);
-        try_repack(layer.wqkv,      1);
-        try_repack(layer.wqkv_gate, 1);
-        try_repack(layer.ffn_gate,  1);
-        try_repack(layer.ffn_up,    1);
+        try_repack(layer.wq,           1);
+        try_repack(layer.wk,           1);
+        try_repack(layer.wv,           1);
+        try_repack(layer.wqkv,         1);
+        try_repack(layer.wqkv_gate,    1);
+        try_repack(layer.ffn_gate,     1);
+        try_repack(layer.ffn_up,       1);
+        try_repack(layer.ffn_gate_exps,    1);
+        try_repack(layer.ffn_up_exps,      1);
         // Col-split weights (SPLIT_AXIS_0 under -sm tensor)
-        try_repack(layer.wo,        0);
-        try_repack(layer.ssm_out,   0);
-        try_repack(layer.ffn_down,  0);
+        try_repack(layer.wo,           0);
+        try_repack(layer.ssm_out,      0);
+        try_repack(layer.ffn_down,     0);
+        try_repack(layer.ffn_down_exps, 0);
+        // Mirrored tensors under -sm tensor (SPLIT_AXIS_MIRRORED)
+        try_repack(layer.wqkv_z,              -1);
+        try_repack(layer.index_q_proj,        -1);
+        try_repack(layer.index_k_proj,        -1);
+        try_repack(layer.ssm_in,              -1);
+        try_repack(layer.ssm_beta_alpha_cat,  -1);
+        try_repack(layer.ple_key,             -1);
+        try_repack(layer.ple_value,           -1);
+        try_repack(layer.ffn_gate_shexp,      -1);
+        try_repack(layer.ffn_up_shexp,        -1);
+        try_repack(layer.ffn_down_shexp,      -1);
+        try_repack(layer.hc_attn_down,        -1);
+        try_repack(layer.hc_attn_up,          -1);
+        try_repack(layer.hc_attn_inject,      -1);
+        try_repack(layer.hc_attn_down_inject, -1);
+        try_repack(layer.hc_ffn_down,         -1);
+        try_repack(layer.hc_ffn_up,           -1);
+        try_repack(layer.hc_ffn_inject,       -1);
+        try_repack(layer.hc_ffn_down_inject,  -1);
+        try_repack(layer.nextn.eh_proj,       -1);
+        try_repack(layer.nextn.shared_head_head, -1);
+        try_repack(layer.nextn.hc_head_down,  -1);
+        try_repack(layer.nextn.hc_head_up,    -1);
     }
+
+    try_repack(model.hc_head_down, -1);
+    try_repack(model.hc_head_up,   -1);
 
     // Untied output (lm_head) only — never repack tok_embd (used by GET_ROWS)
     if (model.output && model.output != model.tok_embd && model.output->data != model.tok_embd->data) {
@@ -4888,6 +4950,63 @@ int32_t llama_context::repack_marlin_weights(double * out_ms) {
 
 int32_t llama_repack_marlin_weights(llama_context * ctx, double * out_ms) {
     return ctx ? ctx->repack_marlin_weights(out_ms) : 0;
+}
+
+bool llama_context::has_meta_backend() const {
+    for (const auto & b : backends) {
+        const char * bname = ggml_backend_name(b.get());
+        if (bname && strncmp(bname, "Meta(", 5) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int32_t llama_context::get_graph_n_splits() const {
+    return sched ? ggml_backend_sched_get_n_splits(sched.get()) : 0;
+}
+
+int32_t llama_context::get_logits_vocab_count() const {
+    const ggml_tensor * t = gf_res_prev ? gf_res_prev->get_logits() : nullptr;
+    return t ? (int32_t) t->ne[0] : 0;
+}
+
+int32_t llama_get_graph_n_splits(const llama_context * ctx) {
+    return ctx ? ctx->get_graph_n_splits() : 0;
+}
+
+int32_t llama_get_logits_vocab_count(const llama_context * ctx) {
+    return ctx ? ctx->get_logits_vocab_count() : 0;
+}
+
+void llama_get_cuda_graph_stats(uint64_t * out_hits, uint64_t * out_misses) {
+    if (out_hits)   *out_hits   = 0;
+    if (out_misses) *out_misses = 0;
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    if (!reg) return;
+    using stats_fn_t = void (*)(uint64_t *, uint64_t *);
+    auto fn = (stats_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_get_graph_stats");
+    if (fn) {
+        fn(out_hits, out_misses);
+    }
+}
+
+void llama_reset_cuda_graph_stats(void) {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    if (!reg) return;
+    using reset_fn_t = void (*)();
+    auto fn = (reset_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_reset_graph_stats");
+    if (fn) {
+        fn();
+    }
+}
+
+bool llama_model_is_moe(const llama_model * model) {
+    return model && model->hparams.n_expert > 0;
+}
+
+bool llama_context_has_meta_backend(const llama_context * ctx) {
+    return ctx ? ctx->has_meta_backend() : false;
 }
 
 float * llama_get_logits(llama_context * ctx) {
@@ -4986,8 +5105,31 @@ bool llama_context::copy_nextn_h_to_tensor(ggml_backend_t dst_backend, ggml_tens
     }
     const char * src_name = ggml_backend_name(src_be);
     const char * dst_name = ggml_backend_name(dst_backend);
-    if ((src_name && strncmp(src_name, "Meta(", 5) == 0) || (dst_name && strncmp(dst_name, "Meta(", 5) == 0)) {
+    if (dst_name && strncmp(dst_name, "Meta(", 5) == 0) {
         return false;
+    }
+    void * src_base_data = t_h->data;
+    if (src_name && strncmp(src_name, "Meta(", 5) == 0) {
+        ggml_backend_meta_tensor_shard sh[GGML_BACKEND_META_MAX_DEVICES];
+        const int32_t cnt = ggml_backend_meta_get_tensor_all_devs(src_be, t_h, sh, GGML_BACKEND_META_MAX_DEVICES);
+        int32_t pick = -1;
+        for (int32_t r = 0; r < cnt; ++r) {
+            if (sh[r].data && sh[r].buffer && sh[r].ne0 == t_h->ne[0]) {
+                if (sh[r].backend == dst_backend) {
+                    pick = r;
+                    break;
+                }
+                if (pick < 0) {
+                    pick = r;
+                }
+            }
+        }
+        if (pick < 0) {
+            return false;
+        }
+        src_be        = sh[pick].backend;
+        src_buf       = sh[pick].buffer;
+        src_base_data = sh[pick].data;
     }
     ggml_tensor src_view = *t_h;
     src_view.buffer    = src_buf;
@@ -4999,7 +5141,7 @@ bool llama_context::copy_nextn_h_to_tensor(ggml_backend_t dst_backend, ggml_tens
     src_view.nb[1]     = src_view.ne[0] * sizeof(float);
     src_view.nb[2]     = src_view.nb[1] * src_view.ne[1];
     src_view.nb[3]     = src_view.nb[2];
-    src_view.data      = (char *) t_h->data + (size_t) src_row_off * (size_t) t_h->nb[1];
+    src_view.data      = (char *) src_base_data + (size_t) src_row_off * (size_t) t_h->nb[1];
     src_view.view_src  = nullptr;
     src_view.view_offs = 0;
 
@@ -5043,6 +5185,132 @@ void llama_set_nextn_h_device_input(llama_context * dst_ctx, ggml_backend_t src_
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+bool llama_context::get_layer_inp_device_ptrs(
+        ggml_backend_t preferred_be, const uint32_t * layer_ids, uint32_t n_layers,
+        const float ** out_ptrs, int32_t * out_dev_ids, ggml_backend_t * out_backends,
+        void ** out_streams, int64_t * out_row_floats, int64_t * out_n_rows) const {
+    if (!gf_res_prev || !sched || !layer_ids || n_layers == 0 || !out_ptrs || !out_dev_ids) {
+        return false;
+    }
+    int64_t row_floats = 0;
+    int64_t n_rows     = 0;
+    for (uint32_t k = 0; k < n_layers; ++k) {
+        ggml_tensor * t = gf_res_prev->get_layer_inp((int) layer_ids[k]);
+        if (!t || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+            return false;
+        }
+        if (k == 0) {
+            row_floats = t->ne[0];
+            n_rows     = t->ne[1];
+            if (row_floats <= 0 || n_rows <= 0) {
+                return false;
+            }
+        } else if (t->ne[0] != row_floats || t->ne[1] != n_rows) {
+            return false;
+        }
+        ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        if (!be) {
+            return false;
+        }
+        const char * bname = ggml_backend_name(be);
+        void * data_ptr = t->data;
+        if (bname && strncmp(bname, "Meta(", 5) == 0) {
+            ggml_backend_meta_tensor_shard sh[GGML_BACKEND_META_MAX_DEVICES];
+            const int32_t cnt = ggml_backend_meta_get_tensor_all_devs(be, t, sh, GGML_BACKEND_META_MAX_DEVICES);
+            int32_t pick = -1;
+            for (int32_t r = 0; r < cnt; ++r) {
+                if (sh[r].data && sh[r].buffer && !ggml_backend_buffer_is_host(sh[r].buffer) &&
+                    sh[r].ne0 == t->ne[0] && parse_cuda_dev_id_from_backend(sh[r].backend) >= 0) {
+                    if (preferred_be && sh[r].backend == preferred_be) {
+                        pick = r;
+                        break;
+                    }
+                    if (pick < 0) {
+                        pick = r;
+                    }
+                }
+            }
+            if (pick < 0) {
+                return false;
+            }
+            be       = sh[pick].backend;
+            data_ptr = sh[pick].data;
+        } else {
+            ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+            if (!buf || ggml_backend_buffer_is_host(buf)) {
+                return false;
+            }
+        }
+        const int32_t dev_id = parse_cuda_dev_id_from_backend(be);
+        if (dev_id < 0 || !data_ptr) {
+            return false;
+        }
+        out_ptrs[k]    = (const float *) data_ptr;
+        out_dev_ids[k] = dev_id;
+        if (out_backends) out_backends[k] = be;
+        if (out_streams)  out_streams[k]  = get_cuda_stream_from_backend(be);
+    }
+    if (out_row_floats) *out_row_floats = row_floats;
+    if (out_n_rows)     *out_n_rows     = n_rows;
+    return true;
+}
+
+bool llama_context::get_nextn_h_device_tensor(
+        ggml_backend_t * out_backend, const ggml_tensor ** out_tensor, int32_t * out_dev_id) const {
+    if (!gf_res_prev || !gf_res_prev->get_h_nextn() || !sched) {
+        return false;
+    }
+    ggml_tensor * t = gf_res_prev->get_h_nextn();
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    if (!t->data || !buf || ggml_backend_buffer_is_host(buf) ||
+        t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+        return false;
+    }
+    ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+    const int32_t dev_id = parse_cuda_dev_id_from_backend(be);
+    if (!be || dev_id < 0) {
+        return false;
+    }
+    if (out_backend) *out_backend = be;
+    if (out_tensor)  *out_tensor  = t;
+    if (out_dev_id)  *out_dev_id  = dev_id;
+    return true;
+}
+
+void llama_context::set_embd_device_input(ggml_backend_t src_backend, const ggml_tensor * src_tensor, int64_t src_row_off) {
+    embd_dev_src_backend = src_backend;
+    embd_dev_src_tensor  = src_tensor;
+    embd_dev_src_row_off = src_row_off;
+}
+
+void llama_set_skip_host_layer_inp_copy(llama_context * ctx, bool skip) {
+    if (ctx) {
+        ctx->set_skip_host_layer_inp_copy(skip);
+    }
+}
+
+bool llama_get_layer_inp_device_ptrs(
+        const llama_context * ctx, ggml_backend_t preferred_be,
+        const uint32_t * layer_ids, uint32_t n_layers,
+        const float ** out_ptrs, int32_t * out_dev_ids, ggml_backend_t * out_backends,
+        void ** out_streams, int64_t * out_row_floats, int64_t * out_n_rows) {
+    return ctx ? ctx->get_layer_inp_device_ptrs(preferred_be, layer_ids, n_layers, out_ptrs, out_dev_ids, out_backends, out_streams, out_row_floats, out_n_rows) : false;
+}
+
+bool llama_get_nextn_h_device_tensor(
+        const llama_context * ctx, ggml_backend_t * out_backend,
+        const ggml_tensor ** out_tensor, int32_t * out_dev_id) {
+    return ctx ? ctx->get_nextn_h_device_tensor(out_backend, out_tensor, out_dev_id) : false;
+}
+
+void llama_set_embd_device_input(
+        llama_context * dst_ctx, ggml_backend_t src_backend,
+        const ggml_tensor * src_tensor, int64_t src_row_off) {
+    if (dst_ctx) {
+        dst_ctx->set_embd_device_input(src_backend, src_tensor, src_row_off);
+    }
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

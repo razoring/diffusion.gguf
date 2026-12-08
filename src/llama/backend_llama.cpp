@@ -64,6 +64,7 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
     mparams.use_extra_bufts = config.use_extra_bufts;
     mparams.no_host = config.no_host;
     mparams.enable_mtp = config.enable_mtp;
+    mparams.ple_path = config.ple_path.empty() ? nullptr : config.ple_path.c_str();
 
     std::vector<ggml_backend_dev_t> dev_ptrs = config.devices;
     if (!dev_ptrs.empty()) {
@@ -179,14 +180,15 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
     cparams.no_perf = config.no_perf;
     const bool is_recr_hybrid = llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_);
     cparams.n_seq_max = config.n_seq_max > 0 ? config.n_seq_max : 1;
-    if (config.enable_spec_tree && !is_recr_hybrid) {
-        cparams.n_seq_max = std::max<uint32_t>(cparams.n_seq_max, 8);
+    cparams.n_rs_seq = is_recr_hybrid ? config.n_rs_seq : 0;
+    if (config.enable_spec_tree && (!is_recr_hybrid || cparams.n_rs_seq > 0)) {
+        cparams.n_seq_max = std::max<uint32_t>(cparams.n_seq_max, is_recr_hybrid ? 2u : 8u);
         cparams.kv_unified = true;
     }
-    tree_verify_supported_ = (!is_recr_hybrid && cparams.kv_unified && cparams.n_seq_max >= 8);
+    tree_verify_supported_ = cparams.kv_unified &&
+        (is_recr_hybrid ? (cparams.n_rs_seq > 0 && cparams.n_seq_max >= 2u) : (cparams.n_seq_max >= 8u));
     batch_n_seq_max_ = static_cast<int32_t>(cparams.n_seq_max);
-    cparams.n_rs_seq = 0;
-    cparams.deltalog_max_blocks = is_recr_hybrid ? 4 : 0;
+    cparams.deltalog_max_blocks = (is_recr_hybrid && cparams.n_rs_seq == 0) ? 4 : 0;
     cparams.n_outputs_max = 64;
     cparams.type_k = parse_ggml_type(config.cache_type_k);
     cparams.type_v = parse_ggml_type(config.cache_type_v);
@@ -221,10 +223,10 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
     n_ctx_ = llama_n_ctx(ctx_);
 
     double repack_ms = 0.0;
-    const int32_t n_repacked = llama_repack_marlin_weights(ctx_, &repack_ms);
-    if (n_repacked > 0) {
+    marlin_repacked_ = llama_repack_marlin_weights(ctx_, &repack_ms);
+    if (marlin_repacked_ > 0) {
         fprintf(stderr, "[marlin] in-VRAM repacked %d weight shards in %.1f ms (0 MB net VRAM)\n",
-                n_repacked, repack_ms);
+                marlin_repacked_, repack_ms);
         fflush(stderr);
     }
 
@@ -278,6 +280,7 @@ BackendLlama::BackendLlama(const BackendConfig& config) {
             mtp_cparams.n_batch = std::min(std::max(64, config.n_ubatch), 512);
             mtp_cparams.n_ubatch = mtp_cparams.n_batch;
             mtp_cparams.deltalog_max_blocks = 0;
+            mtp_cparams.mtp_vocab_limit = std::max(0, config.mtp_vocab_limit);
             mtp_cparams.n_outputs_max = 16;
             mtp_ctx_ = llama_init_from_model(model_, mtp_cparams);
             if (mtp_h_dev_buf_) {
@@ -1266,29 +1269,33 @@ bool BackendLlama::mtp_sync_and_draft_lattice(
                 }
                 if (mtp_logits_cuda_ws_) {
                     kernels::LogitsShardInput inputs[16];
+                    size_t mtp_shard_vocab = 0;
                     for (int32_t s = 0; s < n_shards; ++s) {
                         inputs[s].d_logits      = shard_views[s].device_ptr;
                         inputs[s].n_vocab_shard = static_cast<size_t>(shard_views[s].vocab_count);
                         inputs[s].vocab_offset  = shard_views[s].vocab_offset;
                         inputs[s].device_id     = shard_views[s].device_id;
                         inputs[s].cuda_stream   = shard_views[s].cuda_stream;
+                        mtp_shard_vocab        += inputs[s].n_vocab_shard;
                     }
                     kernels::reduce_logits_cuda_shards_to_host(
                         mtp_logits_cuda_ws_, inputs, static_cast<size_t>(n_shards),
-                        1, static_cast<size_t>(n_vocab_), &red);
+                        1, mtp_shard_vocab > 0 ? mtp_shard_vocab : static_cast<size_t>(n_vocab_), &red);
                     reduced_on_gpu = true;
                 }
             }
             if (!reduced_on_gpu) {
                 const float* d_logits = llama_get_logits_device_ptr(mtp_ctx_);
                 const int32_t dev_id  = llama_get_logits_device_id(mtp_ctx_);
+                const int32_t v_cnt   = llama_get_logits_vocab_count(mtp_ctx_);
+                const size_t mtp_v    = v_cnt > 0 ? static_cast<size_t>(v_cnt) : static_cast<size_t>(n_vocab_);
                 if (d_logits != nullptr && dev_id >= 0) {
                     if (!mtp_logits_cuda_ws_) {
                         mtp_logits_cuda_ws_ = kernels::reduce_logits_cuda_workspace_create();
                     }
                     if (mtp_logits_cuda_ws_) {
                         kernels::reduce_logits_cuda_top4_to_host(
-                            mtp_logits_cuda_ws_, d_logits, static_cast<size_t>(n_vocab_), 1,
+                            mtp_logits_cuda_ws_, d_logits, mtp_v, 1,
                             &red, dev_id, llama_get_logits_cuda_stream(mtp_ctx_));
                         reduced_on_gpu = true;
                     }
@@ -1299,7 +1306,9 @@ bool BackendLlama::mtp_sync_and_draft_lattice(
         if (!reduced_on_gpu) {
             const float* logits = llama_get_logits_ith(mtp_ctx_, eval_row);
             if (!logits) return false;
-            kernels::reduce_logits_cpu_top4(logits, static_cast<size_t>(n_vocab_), 1, &red);
+            const int32_t v_cnt = llama_get_logits_vocab_count(mtp_ctx_);
+            const size_t mtp_v  = v_cnt > 0 ? static_cast<size_t>(v_cnt) : static_cast<size_t>(n_vocab_);
+            kernels::reduce_logits_cpu_top4(logits, mtp_v, 1, &red);
         }
         return red.tok[0] >= 0;
     };
@@ -1555,29 +1564,33 @@ bool BackendLlama::predict_nextn_lattice(
                 }
                 if (mtp_logits_cuda_ws_) {
                     kernels::LogitsShardInput inputs[16];
+                    size_t mtp_shard_vocab = 0;
                     for (int32_t s = 0; s < n_shards; ++s) {
                         inputs[s].d_logits      = shard_views[s].device_ptr;
                         inputs[s].n_vocab_shard = static_cast<size_t>(shard_views[s].vocab_count);
                         inputs[s].vocab_offset  = shard_views[s].vocab_offset;
                         inputs[s].device_id     = shard_views[s].device_id;
                         inputs[s].cuda_stream   = shard_views[s].cuda_stream;
+                        mtp_shard_vocab        += inputs[s].n_vocab_shard;
                     }
                     kernels::reduce_logits_cuda_shards_to_host(
                         mtp_logits_cuda_ws_, inputs, static_cast<size_t>(n_shards),
-                        1, static_cast<size_t>(n_vocab_), &red);
+                        1, mtp_shard_vocab > 0 ? mtp_shard_vocab : static_cast<size_t>(n_vocab_), &red);
                     reduced_on_gpu = true;
                 }
             }
             if (!reduced_on_gpu) {
                 const float* d_logits = llama_get_logits_device_ptr(mtp_ctx_);
                 const int32_t dev_id = llama_get_logits_device_id(mtp_ctx_);
+                const int32_t v_cnt  = llama_get_logits_vocab_count(mtp_ctx_);
+                const size_t mtp_v   = v_cnt > 0 ? static_cast<size_t>(v_cnt) : static_cast<size_t>(n_vocab_);
                 if (d_logits != nullptr && dev_id >= 0) {
                     if (!mtp_logits_cuda_ws_) {
                         mtp_logits_cuda_ws_ = kernels::reduce_logits_cuda_workspace_create();
                     }
                     if (mtp_logits_cuda_ws_) {
                         kernels::reduce_logits_cuda_top4_to_host(
-                            mtp_logits_cuda_ws_, d_logits, static_cast<size_t>(n_vocab_), 1,
+                            mtp_logits_cuda_ws_, d_logits, mtp_v, 1,
                             &red, dev_id, llama_get_logits_cuda_stream(mtp_ctx_));
                         reduced_on_gpu = true;
                     }
@@ -1591,7 +1604,9 @@ bool BackendLlama::predict_nextn_lattice(
                 ok = false;
                 break;
             }
-            kernels::reduce_logits_cpu_top4(logits, static_cast<size_t>(n_vocab_), 1, &red);
+            const int32_t v_cnt = llama_get_logits_vocab_count(mtp_ctx_);
+            const size_t mtp_v  = v_cnt > 0 ? static_cast<size_t>(v_cnt) : static_cast<size_t>(n_vocab_);
+            kernels::reduce_logits_cpu_top4(logits, mtp_v, 1, &red);
         }
         if (red.tok[0] < 0) break;
 
@@ -1651,6 +1666,30 @@ bool BackendLlama::predict_nextn(
         out_probs.push_back(c.prob[0]);
     }
     return !out_tokens.empty();
+}
+
+bool BackendLlama::is_moe_model() const {
+    return llama_model_is_moe(model_);
+}
+
+bool BackendLlama::uses_meta_backend() const {
+    return llama_context_has_meta_backend(ctx_);
+}
+
+int BackendLlama::graph_n_splits() const {
+    return llama_get_graph_n_splits(ctx_);
+}
+
+int BackendLlama::max_rs_rollback() const {
+    return ctx_ ? static_cast<int>(llama_n_rs_seq(ctx_)) : 0;
+}
+
+void BackendLlama::get_cuda_graph_stats(uint64_t& hits, uint64_t& misses) const {
+    llama_get_cuda_graph_stats(&hits, &misses);
+}
+
+void BackendLlama::reset_cuda_graph_stats() {
+    llama_reset_cuda_graph_stats();
 }
 
 } // namespace diffusion

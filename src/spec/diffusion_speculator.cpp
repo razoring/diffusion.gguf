@@ -1,6 +1,7 @@
 #include "spec/diffusion_speculator.h"
 #include "gguf.h"
 #include "kernels/reduce_logits.h"
+#include "kernels/spec_feature_gather.h"
 #include "llama-ext.h"
 
 #include <algorithm>
@@ -78,11 +79,48 @@ void DiffusionSpeculator::build_compact_tree(
     const std::vector<DraftSlotCandidate>& lattice,
     int32_t max_nodes,
     int32_t max_branches,
-    SpecTreeBatch& out_tree
+    SpecTreeBatch& out_tree,
+    bool equal_length_2branch
 ) {
     out_tree = SpecTreeBatch{};
     const int32_t cap_nodes = std::clamp(max_nodes, 1, SpecTreeBatch::MAX_NODES);
     const int32_t cap_branches = std::clamp(max_branches, 1, SpecTreeBatch::MAX_BRANCHES);
+
+    if (equal_length_2branch) {
+        // Hybrid-recurrent shallow equal-length 2-branch root fork:
+        // Both seq 0 and seq 1 receive L_b tokens with n_seq_ids == 1 so ubatch.equal_seqs() and PLE hold.
+        const int32_t L_b = std::min<int32_t>(static_cast<int32_t>(lattice.size()) + 1, cap_nodes / 2);
+        if (!lattice.empty() && cap_branches >= 2 && L_b >= 2 &&
+            lattice[0].tok[1] >= 0 && lattice[0].tok[1] != lattice[0].tok[0] &&
+            lattice[0].prob[1] >= 0.25f && lattice[0].prob[0] < 0.65f) {
+            out_tree.n_branches = 2;
+            out_tree.n_nodes    = 2 * L_b;
+            // Branch 0 on seq_id = 0: nodes 0 .. L_b - 1
+            for (int32_t i = 0; i < L_b; ++i) {
+                out_tree.tokens[i]         = (i == 0) ? anchor_tok : lattice[static_cast<size_t>(i - 1)].tok[0];
+                out_tree.pos[i]            = base_pos + i;
+                out_tree.parent_idx[i]     = (i == 0) ? -1 : (i - 1);
+                out_tree.depth[i]          = i;
+                out_tree.n_seq_ids[i]      = 1;
+                out_tree.seq_ids[i][0]     = 0;
+                out_tree.primary_branch[i] = 0;
+            }
+            // Branch 1 on seq_id = 1: node L_b is anchor state carrier (parent_idx = -2),
+            // node L_b + 1 is top-2 root fork (logical child of node 0 in walk_tree).
+            for (int32_t i = 0; i < L_b; ++i) {
+                const int32_t u = L_b + i;
+                out_tree.tokens[u] = (i == 0) ? anchor_tok
+                    : ((i == 1) ? lattice[0].tok[1] : lattice[static_cast<size_t>(i - 1)].tok[0]);
+                out_tree.pos[u]            = base_pos + i;
+                out_tree.parent_idx[u]     = (i == 0) ? -2 : ((i == 1) ? 0 : (u - 1));
+                out_tree.depth[u]          = i;
+                out_tree.n_seq_ids[u]      = 1;
+                out_tree.seq_ids[u][0]     = 1;
+                out_tree.primary_branch[u] = 1;
+            }
+            return;
+        }
+    }
 
     // Node 0: anchor token at base_pos on branch 0
     out_tree.n_nodes           = 1;
@@ -489,6 +527,7 @@ DiffusionSpeculator::~DiffusionSpeculator() {
         logits_cuda_ws_ = nullptr;
     }
 #endif
+    free_gpu_gather_workspace();
     if (draft_ctx_) {
         llama_free(draft_ctx_);
         draft_ctx_ = nullptr;
@@ -508,10 +547,7 @@ void DiffusionSpeculator::reset_sequence(int32_t seq_id) {
     observed_tokens_.clear();
     nc_context_cursor_ = 0;
     suffix_indexed_cursor_ = 0;
-    suffix_map_4_.clear();
-    suffix_map_6_.clear();
-    suffix_map_8_.clear();
-    suffix_map_12_.clear();
+    suffix_sam_.clear();
     feature_kv_synced_pos_ = 0;
     eagle3_last_g_.clear();
     draft_min_n_kv_ = 0;
@@ -529,22 +565,12 @@ void DiffusionSpeculator::reset_sequence(int32_t seq_id) {
 }
 
 void DiffusionSpeculator::index_suffix_range(size_t from_idx) {
-    const size_t n = observed_tokens_.size();
-    auto insert_k = [](std::unordered_map<uint64_t, SuffixEntry>& m, uint64_t h, uint32_t end_pos) {
-        auto& e = m[h];
-        if (e.latest != end_pos) {
-            e.prev   = e.latest;
-            e.latest = end_pos;
-        }
-    };
-    const size_t start = std::max<size_t>(from_idx, 3);
-    for (size_t e = start; e < n; ++e) {
-        if (e + 1 >= 4)  insert_k(suffix_map_4_,  hash_tok_ngram(observed_tokens_.data() + e - 3,  4),  static_cast<uint32_t>(e));
-        if (e + 1 >= 6)  insert_k(suffix_map_6_,  hash_tok_ngram(observed_tokens_.data() + e - 5,  6),  static_cast<uint32_t>(e));
-        if (e + 1 >= 8)  insert_k(suffix_map_8_,  hash_tok_ngram(observed_tokens_.data() + e - 7,  8),  static_cast<uint32_t>(e));
-        if (e + 1 >= 12) insert_k(suffix_map_12_, hash_tok_ngram(observed_tokens_.data() + e - 11, 12), static_cast<uint32_t>(e));
+    if (from_idx < observed_tokens_.size()) {
+        suffix_sam_.append_batch(
+            observed_tokens_.data() + from_idx,
+            observed_tokens_.size() - from_idx);
     }
-    suffix_indexed_cursor_ = n;
+    suffix_indexed_cursor_ = observed_tokens_.size();
 }
 
 int DiffusionSpeculator::propose_suffix(
@@ -552,55 +578,28 @@ int DiffusionSpeculator::propose_suffix(
     int n_max,
     std::vector<DraftSlotCandidate>& out_lattice
 ) {
-    if (!use_suffix_automaton_ || prefix.size() < 4 || observed_tokens_.size() < 5 || n_max <= 0) {
+    if (!use_suffix_automaton_ || prefix.size() < 4 || suffix_sam_.size() < 5 || n_max <= 0) {
         return 0;
     }
-    const size_t P = prefix.size();
-    const size_t obs_n = observed_tokens_.size();
-
-    auto try_k = [&](const std::unordered_map<uint64_t, SuffixEntry>& mp, size_t k) -> int {
-        if (P < k || mp.empty()) return 0;
-        const int32_t* needle = prefix.data() + (P - k);
-        const uint64_t h = hash_tok_ngram(needle, k);
-        auto it = mp.find(h);
-        if (it == mp.end()) return 0;
-
-        const uint32_t candidates[2] = { it->second.latest, it->second.prev };
-        for (uint32_t end_pos : candidates) {
-            if (end_pos == UINT32_MAX) continue;
-            if (static_cast<size_t>(end_pos) + 1 >= obs_n) continue;
-            // Avoid self-matching the exact live tail of prefix
-            if (static_cast<size_t>(end_pos) + 1 == P) continue;
-            if (static_cast<size_t>(end_pos) + 1 < k) continue;
-            const int32_t* hay = observed_tokens_.data() + (static_cast<size_t>(end_pos) + 1 - k);
-            if (std::memcmp(hay, needle, k * sizeof(int32_t)) != 0) continue;
-
-            const size_t avail = obs_n - (static_cast<size_t>(end_pos) + 1);
-            const int take = std::min<int>(std::min<int>(n_max, 24), static_cast<int>(avail));
-            if (take <= 0) continue;
-
-            out_lattice.clear();
-            out_lattice.reserve(static_cast<size_t>(take));
-            const float base_conf = (k >= 12) ? 0.94f : ((k >= 8) ? 0.90f : ((k >= 6) ? 0.86f : 0.80f));
-            for (int i = 0; i < take; ++i) {
-                DraftSlotCandidate cand{};
-                const float conf = std::clamp(base_conf - 0.015f * static_cast<float>(i), 0.50f, 0.96f);
-                cand.tok[0]  = observed_tokens_[static_cast<size_t>(end_pos) + 1 + static_cast<size_t>(i)];
-                cand.prob[0] = conf;
-                cand.margin  = conf * 0.85f;
-                cand.entropy = 1.0f - conf;
-                out_lattice.push_back(cand);
-            }
-            return take;
-        }
+    std::vector<int32_t> matched;
+    int match_len = 0;
+    int match_occ = 0;
+    if (!suffix_sam_.propose(prefix.data(), prefix.size(), std::min(n_max, 24), 4, matched, match_len, match_occ)) {
         return 0;
-    };
-
-    if (int n = try_k(suffix_map_12_, 12); n > 0) return n;
-    if (int n = try_k(suffix_map_8_,  8);  n > 0) return n;
-    if (int n = try_k(suffix_map_6_,  6);  n > 0) return n;
-    if (int n = try_k(suffix_map_4_,  4);  n > 0) return n;
-    return 0;
+    }
+    out_lattice.clear();
+    out_lattice.reserve(matched.size());
+    const float base_conf = (match_len >= 12) ? 0.94f : ((match_len >= 8) ? 0.90f : ((match_len >= 6) ? 0.86f : 0.80f));
+    for (size_t i = 0; i < matched.size(); ++i) {
+        DraftSlotCandidate cand{};
+        const float conf = std::clamp(base_conf - 0.015f * static_cast<float>(i), 0.50f, 0.96f);
+        cand.tok[0]  = matched[i];
+        cand.prob[0] = conf;
+        cand.margin  = conf * 0.85f;
+        cand.entropy = 1.0f - conf;
+        out_lattice.push_back(cand);
+    }
+    return static_cast<int>(out_lattice.size());
 }
 
 void DiffusionSpeculator::observe(const std::vector<int32_t>& tokens) {
@@ -630,6 +629,114 @@ void DiffusionSpeculator::on_feedback(int drafted, int accepted, int32_t /*seq_i
     total_accepted_ += std::max(0, accepted);
 }
 
+bool DiffusionSpeculator::ensure_gpu_gather_workspace(ggml_backend_t be, int32_t dev_id, int32_t max_rows) {
+    if (!be || dev_id < 0 || max_rows <= 0 || n_embd_enc_ <= 0 || target_layer_ids_n_ == 0) {
+        return false;
+    }
+    if (gather_ggml_buf_ && gather_backend_ == be && gather_dev_id_ == dev_id && gather_max_rows_ >= max_rows) {
+        return true;
+    }
+    free_gpu_gather_workspace();
+
+    ggml_init_params ip = { 4 * ggml_tensor_overhead(), nullptr, true };
+    gather_ggml_ctx_ = ggml_init(ip);
+    if (!gather_ggml_ctx_) return false;
+
+    gather_tensor_ = ggml_new_tensor_2d(gather_ggml_ctx_, GGML_TYPE_F32, n_embd_enc_, max_rows);
+    gather_ptrs_tensor_ = ggml_new_tensor_1d(
+        gather_ggml_ctx_, GGML_TYPE_I32, static_cast<int64_t>(target_layer_ids_n_) * 2);
+    gather_rows_tensor_ = ggml_new_tensor_1d(gather_ggml_ctx_, GGML_TYPE_I32, max_rows);
+    gather_ggml_buf_ = ggml_backend_alloc_ctx_tensors(gather_ggml_ctx_, be);
+    if (!gather_ggml_buf_ || !gather_tensor_->data) {
+        free_gpu_gather_workspace();
+        return false;
+    }
+    gather_backend_  = be;
+    gather_dev_id_   = dev_id;
+    gather_max_rows_ = max_rows;
+    return true;
+}
+
+void DiffusionSpeculator::free_gpu_gather_workspace() {
+    if (gather_ggml_buf_) {
+        ggml_backend_buffer_free(gather_ggml_buf_);
+        gather_ggml_buf_ = nullptr;
+    }
+    if (gather_ggml_ctx_) {
+        ggml_free(gather_ggml_ctx_);
+        gather_ggml_ctx_ = nullptr;
+    }
+    gather_tensor_      = nullptr;
+    gather_ptrs_tensor_ = nullptr;
+    gather_rows_tensor_ = nullptr;
+    gather_backend_     = nullptr;
+    gather_dev_id_      = -1;
+    gather_max_rows_    = 0;
+}
+
+bool DiffusionSpeculator::try_gpu_gather_features(
+    llama_context* ctx_tgt,
+    const int32_t* src_rows,
+    int32_t        offset,
+    int32_t        n_chunk,
+    ggml_backend_t preferred_be
+) {
+    if (!ctx_tgt || target_layer_ids_n_ == 0 || n_chunk <= 0) {
+        return false;
+    }
+    std::vector<uint32_t> lids(target_layer_ids_n_);
+    for (uint32_t k = 0; k < target_layer_ids_n_; ++k) {
+        lids[k] = static_cast<uint32_t>(target_layer_ids_[k]);
+    }
+    std::vector<const float*> ptrs(target_layer_ids_n_, nullptr);
+    std::vector<int32_t> devs(target_layer_ids_n_, -1);
+    std::vector<ggml_backend_t> bes(target_layer_ids_n_, nullptr);
+    std::vector<void*> streams(target_layer_ids_n_, nullptr);
+    int64_t row_floats = 0;
+    int64_t n_rows     = 0;
+    if (!llama_get_layer_inp_device_ptrs(
+            ctx_tgt, preferred_be, lids.data(), target_layer_ids_n_,
+            ptrs.data(), devs.data(), bes.data(), streams.data(), &row_floats, &n_rows)) {
+        return false;
+    }
+    if (row_floats != n_embd_tgt_) {
+        return false;
+    }
+    const int32_t dev0 = devs[0];
+    for (uint32_t k = 1; k < target_layer_ids_n_; ++k) {
+        if (devs[k] != dev0 || !bes[k]) {
+            return false;
+        }
+    }
+    if (!ensure_gpu_gather_workspace(bes[0], dev0, std::max<int32_t>(n_chunk, 64))) {
+        return false;
+    }
+
+    std::vector<int32_t> seq_rows;
+    const int32_t* chunk_rows = nullptr;
+    if (src_rows != nullptr) {
+        chunk_rows = src_rows + offset;
+    } else if (offset > 0) {
+        seq_rows.resize(static_cast<size_t>(n_chunk));
+        for (int32_t i = 0; i < n_chunk; ++i) {
+            seq_rows[static_cast<size_t>(i)] = offset + i;
+        }
+        chunk_rows = seq_rows.data();
+    }
+
+    return kernels::spec_feature_gather_cuda(
+        dev0,
+        streams[0],
+        ptrs.data(),
+        chunk_rows,
+        target_layer_ids_n_,
+        n_chunk,
+        n_embd_tgt_,
+        static_cast<float*>(gather_tensor_->data),
+        static_cast<const float**>(gather_ptrs_tensor_ ? gather_ptrs_tensor_->data : nullptr),
+        static_cast<int32_t*>(gather_rows_tensor_ ? gather_rows_tensor_->data : nullptr));
+}
+
 void DiffusionSpeculator::on_target_eval(
     const int32_t* toks,
     const int32_t* pos,
@@ -646,13 +753,7 @@ void DiffusionSpeculator::on_target_eval(
 
     llama_context* ctx_tgt = target_backend_->raw_context();
     const int32_t n_ubatch = std::max<int32_t>(1, static_cast<int32_t>(llama_n_ubatch(draft_ctx_)));
-
-    // Verify target layer inputs were populated
-    for (uint32_t k = 0; k < target_layer_ids_n_; ++k) {
-        if (!llama_get_embeddings_layer_inp(ctx_tgt, static_cast<uint32_t>(target_layer_ids_[k]))) {
-            return;
-        }
-    }
+    ggml_backend_t preferred_be = llama_get_nextn_h_backend(draft_ctx_);
 
     // Pad draft KV window to 256-token buckets for ggml CUDA Graph hit stability
     const int32_t max_pos = pos[n_tokens - 1];
@@ -662,6 +763,20 @@ void DiffusionSpeculator::on_target_eval(
         draft_min_n_kv_ = req_kv;
         llama_kv_set_min_n_kv(draft_ctx_, draft_min_n_kv_);
     }
+
+    auto host_gather_chunk = [&](int32_t offset, int32_t n_chunk, float* dst_base) -> bool {
+        for (uint32_t k = 0; k < target_layer_ids_n_; ++k) {
+            const float* layer = llama_get_embeddings_layer_inp(ctx_tgt, static_cast<uint32_t>(target_layer_ids_[k]));
+            if (!layer) return false;
+            for (int32_t i = 0; i < n_chunk; ++i) {
+                const int32_t srow = src_rows ? src_rows[offset + i] : (offset + i);
+                float* dst = dst_base + static_cast<size_t>(i) * n_embd_enc_ + static_cast<size_t>(k) * n_embd_tgt_;
+                const float* src = layer + static_cast<size_t>(srow) * n_embd_tgt_;
+                std::memcpy(dst, src, static_cast<size_t>(n_embd_tgt_) * sizeof(float));
+            }
+        }
+        return true;
+    };
 
     if (mode_ == DraftMode::DFLASH) {
         llama_memory_t mem_dft = llama_get_memory(draft_ctx_);
@@ -673,15 +788,21 @@ void DiffusionSpeculator::on_target_eval(
             const int32_t n_chunk = std::min(n_ubatch, n_tokens - offset);
             features_buf_.resize(static_cast<size_t>(n_chunk) * static_cast<size_t>(n_embd_enc_));
 
-            for (uint32_t k = 0; k < target_layer_ids_n_; ++k) {
-                const float* layer = llama_get_embeddings_layer_inp(ctx_tgt, static_cast<uint32_t>(target_layer_ids_[k]));
-                if (!layer) return;
-                for (int32_t i = 0; i < n_chunk; ++i) {
-                    const int32_t srow = src_rows ? src_rows[offset + i] : (offset + i);
-                    float* dst = features_buf_.data() + static_cast<size_t>(i) * n_embd_enc_ + static_cast<size_t>(k) * n_embd_tgt_;
-                    const float* src = layer + static_cast<size_t>(srow) * n_embd_tgt_;
-                    std::memcpy(dst, src, static_cast<size_t>(n_embd_tgt_) * sizeof(float));
+            const bool gpu_ok = (!gpu_feature_gather_checked_ || gpu_feature_gather_ok_) &&
+                try_gpu_gather_features(ctx_tgt, src_rows, offset, n_chunk, preferred_be);
+            if (!gpu_feature_gather_checked_) {
+                gpu_feature_gather_checked_ = true;
+                gpu_feature_gather_ok_ = gpu_ok;
+                if (gpu_ok) {
+                    llama_set_skip_host_layer_inp_copy(ctx_tgt, true);
                 }
+            }
+            if (gpu_ok) {
+                llama_set_embd_device_input(draft_ctx_, gather_backend_, gather_tensor_, 0);
+                llama_set_skip_host_nextn_copy(draft_ctx_, true);
+            } else {
+                if (!host_gather_chunk(offset, n_chunk, features_buf_.data())) return;
+                llama_set_skip_host_nextn_copy(draft_ctx_, false);
             }
 
             // 1. Fuse extracted multi-layer target features through DFlash encoder (fc + RMSNorm)
@@ -689,21 +810,42 @@ void DiffusionSpeculator::on_target_eval(
                 n_chunk, nullptr, features_buf_.data(), nullptr, nullptr, nullptr, nullptr
             };
             if (llama_encode(draft_ctx_, enc_batch) != 0) {
+                llama_set_skip_host_nextn_copy(draft_ctx_, dflash2_sel_rank_ == 0);
                 return;
             }
-            const float* inp_g = llama_get_embeddings_nextn(draft_ctx_);
-            if (!inp_g) return;
 
-            // 2. Inject projected K/V into DFlash decoder KV cache at exact target positions
+            // 2. Inject projected K/V into DFlash decoder KV cache directly GPU->GPU when available
             batch_inject_.n_tokens = n_chunk;
-            std::memcpy(batch_inject_.embd, inp_g, static_cast<size_t>(n_chunk) * n_embd_dec_ * sizeof(float));
             for (int32_t i = 0; i < n_chunk; ++i) {
                 batch_inject_.pos[i]       = pos[offset + i];
                 batch_inject_.n_seq_id[i]  = 1;
                 batch_inject_.seq_id[i][0] = seq_id;
                 batch_inject_.logits[i]    = 0;
             }
-            if (llama_decode(draft_ctx_, batch_inject_) != 0) {
+            ggml_backend_t enc_be = nullptr;
+            const ggml_tensor* enc_t = nullptr;
+            int32_t enc_dev = -1;
+            if (gpu_ok && llama_get_nextn_h_device_tensor(draft_ctx_, &enc_be, &enc_t, &enc_dev)) {
+                llama_set_embd_device_input(draft_ctx_, enc_be, enc_t, 0);
+            } else {
+                if (gpu_ok) {
+                    // Restore host nextn copy if tensor not direct device-copyable
+                    llama_set_skip_host_nextn_copy(draft_ctx_, false);
+                    if (llama_encode(draft_ctx_, enc_batch) != 0) {
+                        llama_set_skip_host_nextn_copy(draft_ctx_, dflash2_sel_rank_ == 0);
+                        return;
+                    }
+                }
+                const float* inp_g = llama_get_embeddings_nextn(draft_ctx_);
+                if (!inp_g) {
+                    llama_set_skip_host_nextn_copy(draft_ctx_, dflash2_sel_rank_ == 0);
+                    return;
+                }
+                std::memcpy(batch_inject_.embd, inp_g, static_cast<size_t>(n_chunk) * n_embd_dec_ * sizeof(float));
+            }
+            const int dec_rc = llama_decode(draft_ctx_, batch_inject_);
+            llama_set_skip_host_nextn_copy(draft_ctx_, dflash2_sel_rank_ == 0);
+            if (dec_rc != 0) {
                 return;
             }
         }
@@ -718,23 +860,29 @@ void DiffusionSpeculator::on_target_eval(
             llama_memory_seq_rm(mem_dft, seq_id, pos[0] - 1, -1);
         }
         const int32_t last_idx = n_tokens - 1;
-        features_buf_.resize(static_cast<size_t>(n_tokens) * static_cast<size_t>(n_embd_enc_));
-        for (uint32_t k = 0; k < target_layer_ids_n_; ++k) {
-            const float* layer = llama_get_embeddings_layer_inp(ctx_tgt, static_cast<uint32_t>(target_layer_ids_[k]));
-            if (!layer) return;
-            for (int32_t i = 0; i < n_tokens; ++i) {
-                const int32_t srow = src_rows ? src_rows[i] : i;
-                float* dst = features_buf_.data() + static_cast<size_t>(i) * n_embd_enc_ + static_cast<size_t>(k) * n_embd_tgt_;
-                const float* src = layer + static_cast<size_t>(srow) * n_embd_tgt_;
-                std::memcpy(dst, src, static_cast<size_t>(n_embd_tgt_) * sizeof(float));
-            }
-        }
-
         std::vector<float> fused_all(static_cast<size_t>(n_tokens) * n_embd_dec_);
+        llama_set_skip_host_nextn_copy(draft_ctx_, false);
         for (int32_t offset = 0; offset < n_tokens; offset += n_ubatch) {
             const int32_t n_chunk = std::min(n_ubatch, n_tokens - offset);
+            features_buf_.resize(static_cast<size_t>(n_chunk) * static_cast<size_t>(n_embd_enc_));
+
+            const bool gpu_ok = (!gpu_feature_gather_checked_ || gpu_feature_gather_ok_) &&
+                try_gpu_gather_features(ctx_tgt, src_rows, offset, n_chunk, preferred_be);
+            if (!gpu_feature_gather_checked_) {
+                gpu_feature_gather_checked_ = true;
+                gpu_feature_gather_ok_ = gpu_ok;
+                if (gpu_ok) {
+                    llama_set_skip_host_layer_inp_copy(ctx_tgt, true);
+                }
+            }
+            if (gpu_ok) {
+                llama_set_embd_device_input(draft_ctx_, gather_backend_, gather_tensor_, 0);
+            } else {
+                if (!host_gather_chunk(offset, n_chunk, features_buf_.data())) return;
+            }
+
             llama_batch enc_batch = {
-                n_chunk, nullptr, features_buf_.data() + static_cast<size_t>(offset) * n_embd_enc_,
+                n_chunk, nullptr, features_buf_.data(),
                 nullptr, nullptr, nullptr, nullptr
             };
             if (llama_encode(draft_ctx_, enc_batch) != 0) return;

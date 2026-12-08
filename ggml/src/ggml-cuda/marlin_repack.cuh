@@ -7,7 +7,8 @@ struct ggml_cuda_marlin_meta {
     ggml_type orig_type;
     int32_t   device_id;
     int64_t   ne0; // K (cols, multiple of 256)
-    int64_t   ne1; // M (rows, multiple of 16)
+    int64_t   ne1; // M (rows per slice, multiple of 16)
+    int64_t   ne2; // E (1 for 2D weights, n_experts for 3D MoE experts)
 };
 
 // Returns true if this quantization type is supported for in-VRAM Marlin repacking
@@ -22,6 +23,17 @@ bool ggml_cuda_marlin_repack_tensor(
     ggml_type type,
     int64_t   ne0,
     int64_t   ne1,
+    void   ** d_scratch_inout,
+    size_t  * scratch_cap_inout);
+
+// Repack a 3D MoE expert weight tensor [ne0, ne1, ne2] one expert slice at a time in VRAM.
+bool ggml_cuda_marlin_repack_tensor_3d(
+    int32_t   device_id,
+    void    * d_weight,
+    ggml_type type,
+    int64_t   ne0,
+    int64_t   ne1,
+    int64_t   ne2,
     void   ** d_scratch_inout,
     size_t  * scratch_cap_inout);
 
@@ -43,6 +55,14 @@ void ggml_cuda_marlin_mul_mat(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor         * src0,
     const ggml_tensor         * src1,
+    ggml_tensor               * dst);
+
+// Execute Ampere+ Tensor Core MoE MUL_MAT_ID on a Marlin-repacked 3D expert weight tensor.
+void ggml_cuda_marlin_mul_mat_id(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor         * src0,
+    const ggml_tensor         * src1,
+    const ggml_tensor         * ids,
     ggml_tensor               * dst);
 
 // Device helper exposed for Step 5 fused sub-layer megakernels (reads repacked tile directly)

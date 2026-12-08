@@ -2,9 +2,11 @@
 
 #include "diffusion/backend.h"
 #include "diffusion/engine.h"
+#include "ggml-backend.h"
 #include "kernels/reduce_logits.h"
 #include "llama/backend_llama.h"
 #include "ngram-cache.h"
+#include "spec/suffix_automaton.h"
 
 #include <cstdint>
 #include <functional>
@@ -84,7 +86,8 @@ public:
         const std::vector<DraftSlotCandidate>& lattice,
         int32_t max_nodes,
         int32_t max_branches,
-        SpecTreeBatch& out_tree
+        SpecTreeBatch& out_tree,
+        bool equal_length_2branch = false
     );
 
 private:
@@ -95,6 +98,14 @@ private:
     );
     void index_suffix_range(size_t from_idx);
     bool init_feature_draft(const BackendConfig& target_cfg);
+    bool ensure_gpu_gather_workspace(ggml_backend_t be, int32_t dev_id, int32_t max_rows);
+    void free_gpu_gather_workspace();
+    bool try_gpu_gather_features(
+        llama_context* ctx_tgt,
+        const int32_t* src_rows,
+        int32_t        offset,
+        int32_t        n_chunk,
+        ggml_backend_t preferred_be);
     int propose_dflash(
         const std::vector<int32_t>& prefix,
         int n_max,
@@ -150,11 +161,7 @@ private:
     std::vector<float> eagle3_last_g_;
     int32_t feature_kv_synced_pos_ = 0;
 
-    // N-gram lookup cache & Tier-0 rolling suffix-hash automaton
-    struct SuffixEntry {
-        uint32_t latest = UINT32_MAX;
-        uint32_t prev   = UINT32_MAX;
-    };
+    // N-gram lookup cache & Tier-0 O(N) Suffix Automaton
     bool use_ngram_cache_ = false;
     bool use_suffix_automaton_ = false;
     common_ngram_cache nc_context_;
@@ -162,10 +169,19 @@ private:
     common_ngram_cache nc_static_;
     size_t nc_context_cursor_ = 0;
     size_t suffix_indexed_cursor_ = 0;
-    std::unordered_map<uint64_t, SuffixEntry> suffix_map_4_;
-    std::unordered_map<uint64_t, SuffixEntry> suffix_map_6_;
-    std::unordered_map<uint64_t, SuffixEntry> suffix_map_8_;
-    std::unordered_map<uint64_t, SuffixEntry> suffix_map_12_;
+    SuffixAutomaton suffix_sam_;
+
+    // Zero-PCIe GPU feature gather workspace (ggml CUDA tensor for direct tensor_copy_async)
+    ggml_context*         gather_ggml_ctx_    = nullptr;
+    ggml_backend_buffer_t gather_ggml_buf_    = nullptr;
+    ggml_tensor*          gather_tensor_      = nullptr;
+    ggml_tensor*          gather_ptrs_tensor_ = nullptr;
+    ggml_tensor*          gather_rows_tensor_ = nullptr;
+    ggml_backend_t        gather_backend_     = nullptr;
+    int32_t               gather_dev_id_      = -1;
+    int32_t               gather_max_rows_    = 0;
+    bool                  gpu_feature_gather_checked_ = false;
+    bool                  gpu_feature_gather_ok_      = false;
 
     // Telemetry
     int total_drafted_ = 0;

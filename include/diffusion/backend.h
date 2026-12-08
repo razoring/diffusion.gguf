@@ -206,6 +206,13 @@ public:
     virtual void* raw_llama_context() const { return nullptr; }
     virtual int cond_graph_loop_mode() const { return 0; }
     virtual int graph_burst_iters() const { return 8; }
+    virtual bool is_moe_model() const { return false; }
+    virtual bool uses_meta_backend() const { return false; }
+    virtual int graph_n_splits() const { return 0; }
+    virtual int marlin_repacked_count() const { return 0; }
+    virtual int max_rs_rollback() const { return 0; }
+    virtual void get_cuda_graph_stats(uint64_t& hits, uint64_t& misses) const { hits = 0; misses = 0; }
+    virtual void reset_cuda_graph_stats() {}
 
     // Direct access to logits of the i-th token in the last batch (or nullptr if logits[i] == 0)
     virtual const float* get_logits_ith(int32_t i) const {

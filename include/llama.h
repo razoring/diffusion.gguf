@@ -319,6 +319,9 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // optional external sidecar GGUF path (e.g. --ple ngram table)
+        const char * ple_path;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool use_mmap;        // use mmap if possible
@@ -346,6 +349,7 @@ extern "C" {
         uint32_t n_rs_seq;          // number of recurrent-state snapshots per seq for rollback (0 = no rollback) [EXPERIMENTAL]
         uint32_t deltalog_max_blocks; // max parallel sparse blocks for async DeltaLog (0 = disabled)
         uint32_t n_outputs_max;     // max outputs in a ubatch (0 = n_batch)
+        int32_t  mtp_vocab_limit;   // FR-Spec MTP LM head vocab shortlist limit (0 = full vocab)
         int32_t  n_threads;         // number of threads to use for generation
         int32_t  n_threads_batch;   // number of threads to use for batch processing
 

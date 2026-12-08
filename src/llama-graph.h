@@ -140,6 +140,11 @@ public:
     ggml_tensor * weights_4 = nullptr; // F32 [1, n_batch]
 
     const int64_t n_embd = 0;
+
+    // When non-null, tok_embd is host-resident: set_input() dequantizes rows on CPU
+    // and uploads directly to `embd` so the graph stays 100% GPU-resident.
+    const ggml_tensor * tok_embd_host = nullptr;
+    std::vector<float>  host_embd_buf;
 };
 
 // similar to llm_graph_input_embd but with an additional hidden state input
@@ -1077,7 +1082,7 @@ struct llm_graph_context {
     // inputs
     //
 
-    ggml_tensor * build_inp_embd(ggml_tensor * tok_embd) const;
+    ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, bool host_pregather = false) const;
     ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;
     ggml_tensor * build_inp_pos() const;
     ggml_tensor * build_inp_attn_scale() const;
@@ -1280,6 +1285,12 @@ struct llm_graph_context {
             ggml_tensor * dense_2,
             ggml_tensor * dense_2_b,
             ggml_tensor * dense_3) const;
+
+    // FR-Spec MTP output projection with optional 0-VRAM BPE prefix vocab shortlist
+    ggml_tensor * build_mtp_output_head(
+            ggml_tensor * head_w,
+            ggml_tensor * cur,
+            ggml_tensor * head_s = nullptr) const;
 };
 
 // TODO: better name

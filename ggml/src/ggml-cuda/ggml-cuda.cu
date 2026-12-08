@@ -1953,6 +1953,16 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
+    if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src0->ne[3] == 1 && src1->ne[3] == 1 && ggml_is_contiguous(src0)) {
+        ggml_cuda_marlin_meta mmeta{};
+        if (ggml_cuda_marlin_lookup(ctx.device, src0->data, &mmeta) &&
+            mmeta.orig_type == src0->type && mmeta.ne0 == ne00 && mmeta.ne1 == ne01 && mmeta.ne2 == ne02) {
+            ggml_cuda_marlin_mul_mat_id(ctx, src0, src1, ids, dst);
+            return;
+        }
+    }
+
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
@@ -2610,12 +2620,34 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 
         // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
         if (node->op == GGML_OP_MUL_MAT_ID) {
-            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-            const int mmvq_mmid_max = get_mmvq_mmid_max_batch(node->src[0]->type, cc);
-            if (!ggml_is_quantized(node->src[0]->type) || node->ne[2] > mmvq_mmid_max) {
-                // under these conditions, the mul_mat_id operation will need to synchronize the stream, so we cannot use CUDA graphs
-                // TODO: figure out a way to enable for larger batch sizes, without hurting performance
-                // ref: https://github.com/ggml-org/llama.cpp/pull/18958
+            const ggml_tensor * src0 = node->src[0];
+            const ggml_tensor * src1 = node->src[1];
+            const int dev = ggml_cuda_get_device();
+            const int cc = ggml_cuda_info().devices[dev].cc;
+            const int warp_size = ggml_cuda_info().devices[dev].warp_size;
+            bool gpu_async_mmid = false;
+            if (src1->type == GGML_TYPE_F32 && node->type == GGML_TYPE_F32) {
+                const int64_t ne2  = node->ne[2];
+                const int64_t ne12 = src1->ne[2];
+                const int64_t ne02 = src0->ne[2];
+                if (ne2 <= MMVQ_MAX_BATCH_SIZE) {
+                    if (ggml_is_quantized(src0->type)) {
+                        if (ne2 <= get_mmvq_mmid_max_batch(src0->type, cc)) {
+                            gpu_async_mmid = true;
+                        }
+                    } else if (GGML_CUDA_CC_IS_AMD(cc)) {
+                        gpu_async_mmid = true;
+                    }
+                }
+                if (!gpu_async_mmid && ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+                    gpu_async_mmid = true;
+                }
+                if (!gpu_async_mmid && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne12, /*mul_mat_id=*/true)) {
+                    gpu_async_mmid = true;
+                }
+            }
+            if (!gpu_async_mmid) {
+                // Only fall back when MUL_MAT_ID would hit the host-synced cuBLAS path.
                 use_cuda_graph = false;
 #ifndef NDEBUG
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported node type\n", __func__);
@@ -4285,6 +4317,27 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 }
 
 #ifdef USE_CUDA_GRAPH
+static std::atomic<uint64_t> g_cuda_graph_hits{0};
+static std::atomic<uint64_t> g_cuda_graph_misses{0};
+
+static void ggml_cuda_get_graph_stats(uint64_t * hits, uint64_t * misses) {
+    if (hits)   *hits   = g_cuda_graph_hits.load(std::memory_order_relaxed);
+    if (misses) *misses = g_cuda_graph_misses.load(std::memory_order_relaxed);
+}
+
+static void ggml_cuda_reset_graph_stats() {
+    g_cuda_graph_hits.store(0, std::memory_order_relaxed);
+    g_cuda_graph_misses.store(0, std::memory_order_relaxed);
+}
+#else
+static void ggml_cuda_get_graph_stats(uint64_t * hits, uint64_t * misses) {
+    if (hits)   *hits   = 0;
+    if (misses) *misses = 0;
+}
+static void ggml_cuda_reset_graph_stats() {}
+#endif
+
+#ifdef USE_CUDA_GRAPH
 static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
@@ -4373,6 +4426,20 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+    }
+
+    if (use_cuda_graph) {
+#ifdef USE_CUDA_GRAPH
+        if (cuda_graph_update_required) {
+            g_cuda_graph_misses.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_cuda_graph_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
+    } else {
+#ifdef USE_CUDA_GRAPH
+        g_cuda_graph_misses.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
@@ -5604,6 +5671,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_marlin_repack_tensor") == 0) {
         return (void *)ggml_cuda_marlin_repack_tensor;
     }
+    if (strcmp(name, "ggml_cuda_marlin_repack_tensor_3d") == 0) {
+        return (void *)ggml_cuda_marlin_repack_tensor_3d;
+    }
     if (strcmp(name, "ggml_cuda_marlin_free_scratch") == 0) {
         return (void *)ggml_cuda_marlin_free_scratch;
     }
@@ -5615,6 +5685,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_cuda_graph_export_last") == 0) {
         return (void *)ggml_cuda_graph_export_last;
+    }
+    if (strcmp(name, "ggml_cuda_get_graph_stats") == 0) {
+        return (void *)ggml_cuda_get_graph_stats;
+    }
+    if (strcmp(name, "ggml_cuda_reset_graph_stats") == 0) {
+        return (void *)ggml_cuda_reset_graph_stats;
     }
     if (strcmp(name, "ggml_cuda_deltalog_sync_host_to_device") == 0) {
         return (void *)ggml_cuda_deltalog_sync_host_to_device;

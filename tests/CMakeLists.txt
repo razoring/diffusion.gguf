@@ -107,3 +107,10 @@ add_executable(test_deltalog_tiered
 target_include_directories(test_deltalog_tiered PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/include)
 target_link_libraries(test_deltalog_tiered PRIVATE ggml ggml-base)
 add_test(NAME test_deltalog_tiered COMMAND test_deltalog_tiered)
+
+add_executable(test_phase_optimizations
+    unit/test_phase_optimizations.cpp
+)
+target_include_directories(test_phase_optimizations PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(test_phase_optimizations PRIVATE diffusion_core)
+add_test(NAME test_phase_optimizations COMMAND test_phase_optimizations)

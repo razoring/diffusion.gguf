@@ -64,6 +64,32 @@ static bool can_reuse_kq_mask(
 // impl
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+    if (ubatch->token && tok_embd_host && embd) {
+        const int64_t n_tokens = ubatch->n_tokens;
+        GGML_ASSERT(n_embd >= tok_embd_host->ne[0]);
+        const int64_t row_ne = tok_embd_host->ne[0];
+        host_embd_buf.resize((size_t) n_tokens * (size_t) n_embd, 0.0f);
+        const size_t row_nb = tok_embd_host->nb[1];
+        const char * base   = (const char *) tok_embd_host->data;
+        const auto * traits = ggml_get_type_traits(tok_embd_host->type);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            int32_t tok = ubatch->token[i];
+            if (tok < 0 || tok >= tok_embd_host->ne[1]) {
+                tok = 0;
+            }
+            float * dst = host_embd_buf.data() + (size_t) i * (size_t) n_embd;
+            const void * src = base + (size_t) tok * row_nb;
+            if (tok_embd_host->type == GGML_TYPE_F32) {
+                std::memcpy(dst, src, (size_t) row_ne * sizeof(float));
+            } else {
+                GGML_ASSERT(traits && traits->to_float);
+                traits->to_float(src, dst, row_ne);
+            }
+        }
+        ggml_backend_tensor_set(embd, host_embd_buf.data(), 0, (size_t) n_tokens * (size_t) n_embd * sizeof(float));
+        return;
+    }
+
     if (ubatch->token && tokens) {
         const int64_t n_tokens = ubatch->n_tokens;
 
@@ -105,6 +131,11 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     bool res = true;
+
+    if (tok_embd_host) {
+        res &= (params.ubatch.token != nullptr) && (params.ubatch.embd == nullptr) && (embd && embd->ne[1] == params.ubatch.n_tokens);
+        return res;
+    }
 
     if (tokens) {
         res &= (params.ubatch.token != nullptr) && (tokens->ne[0] == params.ubatch.n_tokens);
@@ -2275,13 +2306,38 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 }
 
 // input embeddings with optional lora
-ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
+ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, bool host_pregather) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
     const int64_t n_embd     = hparams.n_embd;
 
     assert(n_embd_inp >= n_embd);
 
     auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+
+    const bool can_pregather_host =
+        host_pregather && ubatch.token && !ubatch.embd && loras->empty() &&
+        n_embd_inp == n_embd &&
+        tok_embd && tok_embd->buffer && tok_embd->data &&
+        ggml_backend_buffer_is_host(tok_embd->buffer) &&
+        (tok_embd->type == GGML_TYPE_F32 ||
+         (ggml_get_type_traits(tok_embd->type) && ggml_get_type_traits(tok_embd->type)->to_float != nullptr));
+
+    if (can_pregather_host) {
+        inp->tok_embd_host = tok_embd;
+        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
+        cb(inp->embd, "inp_embd", -1);
+        ggml_set_input(inp->embd);
+
+        ggml_tensor * cur = inp->embd;
+        res->t_inp_embd = cur;
+        if (hparams.f_embedding_scale != 0.0f) {
+            cur = ggml_scale(ctx0, cur, hparams.f_embedding_scale);
+        }
+        cb(cur, "embd", -1);
+        res->add_input(std::move(inp));
+        ggml_build_forward_expand(gf, cur);
+        return cur;
+    }
 
     inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
     cb(inp->tokens, "inp_tokens", -1);
@@ -3710,4 +3766,20 @@ int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buck
     relative_bucket += (relative_position < max_exact ? relative_position : relative_position_if_large);
 
     return relative_bucket;
+}
+
+ggml_tensor * llm_graph_context::build_mtp_output_head(
+        ggml_tensor * head_w,
+        ggml_tensor * cur,
+        ggml_tensor * head_s) const {
+    const int32_t lim = cparams.mtp_vocab_limit;
+    ggml_backend_buffer_type_t buft = (head_w && head_w->buffer) ? ggml_backend_buffer_get_type(head_w->buffer) : nullptr;
+    ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+    const bool is_meta = dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META;
+    if (head_w && lim > 0 && (lim % 16) == 0 && !is_meta &&
+        head_w->ne[1] > lim && head_w->ne[2] == 1 && head_w->ne[3] == 1 &&
+        !head_s) {
+        head_w = ggml_view_2d(ctx0, head_w, head_w->ne[0], lim, head_w->nb[1], 0);
+    }
+    return build_lora_mm(head_w, cur, head_s);
 }

@@ -92,6 +92,35 @@ SpecVerifyResult spec_verify_greedy_cuda_shards(
     int32_t                  n_draft
 );
 
+// Fused on-device lossless stochastic speculative verification (temp > 0) for single GPU.
+// Uses online LogSumExp + Gumbel-Max residual sampling; copies only 16 bytes D2H.
+SpecVerifyResult spec_verify_stochastic_cuda(
+    SpecVerifyCudaWorkspace* ws,
+    const float*             d_logits,
+    size_t                   n_vocab,
+    const int32_t*           h_draft_tokens,
+    const float*             h_draft_probs,
+    int32_t                  n_draft,
+    float                    temperature,
+    const float*             h_u_rand,
+    uint32_t                 seed,
+    int                      device_id = -1,
+    void*                    cuda_stream = nullptr
+);
+
+// Fused on-device lossless stochastic speculative verification across multi-GPU shards.
+SpecVerifyResult spec_verify_stochastic_cuda_shards(
+    SpecVerifyCudaWorkspace* ws,
+    const LogitsShardInput*  shards,
+    size_t                   n_shards,
+    const int32_t*           h_draft_tokens,
+    const float*             h_draft_probs,
+    int32_t                  n_draft,
+    float                    temperature,
+    const float*             h_u_rand,
+    uint32_t                 seed
+);
+
 // On-device row-wise argmax for tree verification (copies n_rows * 4 bytes D2H).
 void spec_argmax_rows_cuda(
     SpecVerifyCudaWorkspace* ws,

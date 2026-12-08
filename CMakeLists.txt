@@ -79,6 +79,7 @@ add_library(diffusion_core STATIC
     src/mtmd/clip_vision.cpp
     src/mtmd/mtmd_adapter.cpp
     src/spec/diffusion_speculator.cpp
+    src/spec/suffix_automaton.cpp
     src/llama/backend_llama.cpp
     src/llama/tokenizer_llama.cpp
     src/llama/sampler_llama.cpp
@@ -96,6 +97,7 @@ if (GGML_CUDA)
     target_sources(diffusion_core PRIVATE 
         src/kernels/reduce_logits_cuda.cu
         src/kernels/spec_verify_cuda.cu
+        src/kernels/spec_feature_gather_cuda.cu
         src/kernels/diff_device.cu
         src/kernels/diff_graph_loop.cu
         src/os/system_tuner_cuda.cu

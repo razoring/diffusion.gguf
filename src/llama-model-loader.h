@@ -221,6 +221,8 @@ struct llama_model_loader {
 
     void done_getting_tensors(bool partial = false) const;
 
+    bool add_sidecar_gguf(const std::string & path);
+
     void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
 
     struct mapping_range {

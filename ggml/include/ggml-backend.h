@@ -409,10 +409,11 @@ extern "C" {
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
     struct ggml_backend_meta_tensor_shard {
-        void *         data;
-        ggml_backend_t backend;
-        int64_t        ne0;
-        int64_t        offset0;
+        void *                data;
+        ggml_backend_t        backend;
+        int64_t               ne0;
+        int64_t               offset0;
+        ggml_backend_buffer_t buffer;
     };
 
     GGML_API int32_t ggml_backend_meta_get_tensor_shards(

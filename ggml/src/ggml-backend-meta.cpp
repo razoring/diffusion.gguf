@@ -2311,6 +2311,7 @@ int32_t ggml_backend_meta_get_tensor_shards(
         out_shards[0].backend = ggml_backend_meta_simple_backend(backend, 0);
         out_shards[0].ne0     = st->ne[0];
         out_shards[0].offset0 = 0;
+        out_shards[0].buffer  = st->buffer;
         return 1;
     }
     if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 || split_state.axis == GGML_BACKEND_SPLIT_AXIS_1) {
@@ -2324,6 +2325,7 @@ int32_t ggml_backend_meta_get_tensor_shards(
             out_shards[count].backend = ggml_backend_meta_simple_backend(backend, j);
             out_shards[count].ne0     = st->ne[dim];
             out_shards[count].offset0 = running_off;
+            out_shards[count].buffer  = st->buffer;
             running_off += st->ne[dim];
             count++;
         }
@@ -2355,6 +2357,7 @@ int32_t ggml_backend_meta_get_tensor_all_devs(
             out_shards[count].backend = ggml_backend_meta_simple_backend(backend, j);
             out_shards[count].ne0     = st->ne[0];
             out_shards[count].offset0 = 0;
+            out_shards[count].buffer  = st->buffer;
             count++;
         }
         return count;
