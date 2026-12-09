@@ -10,11 +10,76 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <dlfcn.h>
+#endif
 
 namespace diffusion {
 namespace os {
 
 namespace {
+
+// Dynamic NVML query (zero link deps) so Windows WDDM reports TRUE cross-process free VRAM
+// matching nvidia-smi rather than cudaMemGetInfo's evictable/shared-budget overestimate.
+struct NvmlMemInfo {
+    unsigned long long total;
+    unsigned long long free;
+    unsigned long long used;
+};
+
+static bool query_nvml_free_vram_by_pci(const char* pci_bus_id, size_t* out_free, size_t* out_total) {
+    if (!pci_bus_id || !pci_bus_id[0] || !out_free) return false;
+    using nvml_init_fn   = int (*)();
+    using nvml_handle_fn = int (*)(const char*, void**);
+    using nvml_mem_fn    = int (*)(void*, NvmlMemInfo*);
+
+    static bool tried = false;
+    static nvml_handle_fn p_get_handle = nullptr;
+    static nvml_mem_fn    p_get_mem    = nullptr;
+    if (!tried) {
+        tried = true;
+#if defined(_WIN32)
+        HMODULE h = LoadLibraryA("nvml.dll");
+        if (h) {
+            auto p_init = reinterpret_cast<nvml_init_fn>(GetProcAddress(h, "nvmlInit_v2"));
+            if (!p_init) p_init = reinterpret_cast<nvml_init_fn>(GetProcAddress(h, "nvmlInit"));
+            auto p_hdl  = reinterpret_cast<nvml_handle_fn>(GetProcAddress(h, "nvmlDeviceGetHandleByPciBusId_v2"));
+            if (!p_hdl) p_hdl = reinterpret_cast<nvml_handle_fn>(GetProcAddress(h, "nvmlDeviceGetHandleByPciBusId"));
+            auto p_mem  = reinterpret_cast<nvml_mem_fn>(GetProcAddress(h, "nvmlDeviceGetMemoryInfo"));
+            if (p_init && p_hdl && p_mem && p_init() == 0) {
+                p_get_handle = p_hdl;
+                p_get_mem    = p_mem;
+            }
+        }
+#elif defined(__linux__)
+        void* h = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
+        if (h) {
+            auto p_init = reinterpret_cast<nvml_init_fn>(dlsym(h, "nvmlInit_v2"));
+            if (!p_init) p_init = reinterpret_cast<nvml_init_fn>(dlsym(h, "nvmlInit"));
+            auto p_hdl  = reinterpret_cast<nvml_handle_fn>(dlsym(h, "nvmlDeviceGetHandleByPciBusId_v2"));
+            if (!p_hdl) p_hdl = reinterpret_cast<nvml_handle_fn>(dlsym(h, "nvmlDeviceGetHandleByPciBusId"));
+            auto p_mem  = reinterpret_cast<nvml_mem_fn>(dlsym(h, "nvmlDeviceGetMemoryInfo"));
+            if (p_init && p_hdl && p_mem && p_init() == 0) {
+                p_get_handle = p_hdl;
+                p_get_mem    = p_mem;
+            }
+        }
+#endif
+    }
+    if (!p_get_handle || !p_get_mem) return false;
+    void* dev = nullptr;
+    if (p_get_handle(pci_bus_id, &dev) != 0 || !dev) return false;
+    NvmlMemInfo mem{};
+    if (p_get_mem(dev, &mem) != 0) return false;
+    *out_free = static_cast<size_t>(mem.free);
+    if (out_total) *out_total = static_cast<size_t>(mem.total);
+    return true;
+}
 
 static std::string uuid_to_hex(const cudaUUID_t& u) {
     static const char hex[] = "0123456789abcdef";
@@ -313,6 +378,12 @@ void query_cuda_specs(SystemProfile& profile, bool force_reprobe) {
         cudaSetDevice(i);
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            size_t nvml_free = 0, nvml_total = 0;
+            if (!spec.pci_bus_id.empty() && query_nvml_free_vram_by_pci(spec.pci_bus_id.c_str(), &nvml_free, &nvml_total)) {
+                if (nvml_free < free_b) {
+                    free_b = nvml_free;
+                }
+            }
             spec.free_vram_bytes = free_b;
             if (total_b > 0 && spec.total_vram_bytes == 0) {
                 spec.total_vram_bytes = total_b;

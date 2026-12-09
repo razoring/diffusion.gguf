@@ -523,6 +523,47 @@ int main() {
         assert(p_mtp.speculative.spec_verify_max >= b_mtp.nextn + 1);
     }
 
-    std::cout << "test_system_tuner PASSED (all 13 cases)\n";
+    // 13. Auto n_ctx analytical VRAM solver: generous VRAM scales n_ctx > 8192; tight/occupied GPUs avoid TP OOM
+    {
+        // 13a. Dual 12GB WDDM GPUs with ~11GB free each + Qwen3.8-27B --mtp (no -c) -> fits >= 16384 ctx safely
+        SystemProfile sys_free;
+        sys_free.os_name = "Windows";
+        sys_free.cpu_threads = 16;
+        auto g0 = make_gpu(0, "RTX 3060", 8, 6, 12, 28, 1807, 307.7, 35.6, 3, 2, 13.0, 17.0, true);
+        auto g1 = make_gpu(1, "RTX 3060", 8, 6, 12, 28, 1807, 307.7, 35.6, 3, 2, 13.0, 17.0, true);
+        g0.free_vram_bytes = 11000ULL << 20;
+        g1.free_vram_bytes = 11200ULL << 20;
+        sys_free.gpus = { g0, g1 };
+        sys_free.gpu_count = 2;
+
+        auto m27 = make_27b_hybrid_model();
+        m27.nextn_predict_layers = 1;
+        BackendConfig b_hi;
+        b_hi.enable_mtp = true;
+        GenParams p_hi;
+        p_hi.enable_mtp = true;
+        ExplicitFlags f_hi;
+        f_hi.enable_mtp = true;
+        auto_tune_system_with_profile(sys_free, b_hi, p_hi, f_hi, false, &m27);
+        assert(b_hi.n_ctx >= 16384); // Scales beyond old hardcoded 8192 cap!
+        assert(b_hi.n_gpu_layers == 999);
+
+        // 13b. Same GPUs partially occupied by another process (4.9 GiB + 4.1 GiB free) -> rejects TP, partial offload, compact ctx!
+        SystemProfile sys_busy = sys_free;
+        sys_busy.gpus[0].free_vram_bytes = 4898ULL << 20;
+        sys_busy.gpus[1].free_vram_bytes = 4119ULL << 20;
+        BackendConfig b_lo;
+        b_lo.enable_mtp = true;
+        GenParams p_lo;
+        p_lo.enable_mtp = true;
+        ExplicitFlags f_lo;
+        f_lo.enable_mtp = true;
+        auto_tune_system_with_profile(sys_busy, b_lo, p_lo, f_lo, false, &m27);
+        assert(b_lo.split_mode != 3);           // MUST NOT pick Meta() TP when GPU1 only has 4.1 GiB free!
+        assert(b_lo.n_gpu_layers < m27.n_layer_all); // Partial offload prevents cudaMalloc OOM
+        assert(b_lo.n_ctx <= 4096);             // Compact ctx leaves max VRAM for layers
+    }
+
+    std::cout << "test_system_tuner PASSED (all 14 cases)\n";
     return 0;
 }

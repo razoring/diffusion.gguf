@@ -2,6 +2,16 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/acc.cuh"
@@ -4970,6 +4980,47 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
         *total = 0;
         return;
     }
+
+#if defined(_WIN32)
+    // On Windows WDDM, cudaMemGetInfo over-reports free VRAM when other processes occupy the GPU.
+    // Clamp against NVML's true per-device free VRAM (matching nvidia-smi) when nvml.dll is present.
+    {
+        struct nvml_mem_t { unsigned long long total; unsigned long long free; unsigned long long used; };
+        using init_fn_t   = int (*)();
+        using handle_fn_t = int (*)(const char *, void **);
+        using mem_fn_t    = int (*)(void *, nvml_mem_t *);
+        static bool nvml_tried = false;
+        static handle_fn_t p_hdl = nullptr;
+        static mem_fn_t    p_mem = nullptr;
+        if (!nvml_tried) {
+            nvml_tried = true;
+            HMODULE h = LoadLibraryA("nvml.dll");
+            if (h) {
+                auto p_init = reinterpret_cast<init_fn_t>(GetProcAddress(h, "nvmlInit_v2"));
+                if (!p_init) p_init = reinterpret_cast<init_fn_t>(GetProcAddress(h, "nvmlInit"));
+                auto hdl = reinterpret_cast<handle_fn_t>(GetProcAddress(h, "nvmlDeviceGetHandleByPciBusId_v2"));
+                if (!hdl) hdl = reinterpret_cast<handle_fn_t>(GetProcAddress(h, "nvmlDeviceGetHandleByPciBusId"));
+                auto mem = reinterpret_cast<mem_fn_t>(GetProcAddress(h, "nvmlDeviceGetMemoryInfo"));
+                if (p_init && hdl && mem && p_init() == 0) {
+                    p_hdl = hdl;
+                    p_mem = mem;
+                }
+            }
+        }
+        if (p_hdl && p_mem) {
+            char bus_id[64] = {};
+            if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), ctx->device) == cudaSuccess) {
+                void * nv_dev = nullptr;
+                nvml_mem_t nv_mem{};
+                if (p_hdl(bus_id, &nv_dev) == 0 && nv_dev && p_mem(nv_dev, &nv_mem) == 0) {
+                    if (static_cast<size_t>(nv_mem.free) < *free) {
+                        *free = static_cast<size_t>(nv_mem.free);
+                    }
+                }
+            }
+        }
+    }
+#endif
 
 // ref: https://github.com/ggml-org/llama.cpp/pull/17368
 #if defined(__linux__)

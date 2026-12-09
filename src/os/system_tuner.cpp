@@ -735,23 +735,10 @@ void auto_tune_system_with_profile(
         }
     }
 
-    // 3. Context Size Tuning (uses gpu_model_bytes minus CPU-pinned -ot/-ncmoe/-cmoe tensors)
+    // 3. Analytical Scratch & VRAM-Fitting Context Size Tuning
+    // Uses gpu_model_bytes (minus CPU-pinned -ot/-ncmoe/-cmoe tensors) and actual per-token KV cost
+    // so auto n_ctx picks the largest context that safely fits real available VRAM.
     const size_t base_gpu_weights = gpu_model_bytes + mmproj_vram_reserve + draft_vram_reserve;
-    if (!flags.n_ctx) {
-        if (meta.train_ctx_len > 0 && meta.train_ctx_len < 4096) {
-            backend.n_ctx = static_cast<int32_t>(meta.train_ctx_len);
-        } else if (usable_vram > base_gpu_weights + (8ULL << 30)) {
-            backend.n_ctx = 16384;
-        } else if (usable_vram > base_gpu_weights + (4ULL << 30)) {
-            backend.n_ctx = 8192;
-        } else if (usable_vram > base_gpu_weights + (1536ULL << 20)) {
-            backend.n_ctx = 4096;
-        } else {
-            backend.n_ctx = 2048;
-        }
-    }
-
-    // 4. Analytical Scratch Footprint & Micro-batch Scaling
     const uint32_t s_v = (meta.ssm_state_size > 0) ? meta.ssm_state_size : 128u;
     const uint32_t h_v = (meta.ssm_time_step_rank > 0) ? meta.ssm_time_step_rank : 32u;
     const size_t hc_mult = std::max<size_t>(1u, meta.hc_mult);
@@ -768,24 +755,119 @@ void auto_tune_system_with_profile(
     const size_t mtp_stage_bytes = user_enabled_mtp
         ? (32ULL * static_cast<size_t>(meta.embd) * hc_mult * sizeof(float))
         : 0ULL;
-    const size_t mtp_buf_bytes = user_enabled_mtp
-        ? (static_cast<size_t>(std::max(64, backend.n_ubatch)) * (static_cast<size_t>(meta.embd) * hc_mult) * sizeof(float) +
-           static_cast<size_t>(std::max(128, backend.n_ctx)) * mtp_kv_elems_per_tok * 2ULL + mtp_stage_bytes)
+    const size_t mtp_fixed_bytes = user_enabled_mtp
+        ? (static_cast<size_t>(std::max(64, backend.n_ubatch)) * (static_cast<size_t>(meta.embd) * hc_mult) * sizeof(float) + mtp_stage_bytes)
         : 0ULL;
-
-    const int ctx = std::max(128, backend.n_ctx);
     // Indexer KV is layer-split (K-only packed 2*indexer_head_size = 256 dims per attn layer), NOT replicated per GPU.
     const size_t idx_kv_elems_per_tok = (meta.model_arch == "qwen4exp" && meta.indexer_head_size > 0)
         ? static_cast<size_t>(num_attn_layers) * 2ULL * meta.indexer_head_size * static_cast<size_t>(seq_count)
         : 0ULL;
     const size_t kv_total_elems_per_tok = kv_elems_per_token + idx_kv_elems_per_tok;
+
+    if (!flags.n_ctx) {
+        const uint32_t max_model_ctx = (meta.train_ctx_len > 0) ? meta.train_ctx_len : 65536u;
+        const int32_t  auto_ctx_cap  = static_cast<int32_t>(std::min<uint32_t>(max_model_ctx, 65536u));
+
+        if (max_model_ctx < 2048u) {
+            backend.n_ctx = static_cast<int32_t>(max_model_ctx);
+        } else if (gpu_count == 0 || backend.no_kv_offload) {
+            backend.n_ctx = std::min<int32_t>(auto_ctx_cap, 8192);
+        } else {
+            // Account for Meta() TP ~6% replicated norms/embeddings + runtime compute/recurrent/RS/DeltaLog reserves
+            const bool may_use_tp = (gpu_count > 1) && !meta.model_arch.empty() &&
+                                    llama_arch_name_supports_sm_tensor(meta.model_arch.c_str()) &&
+                                    (!flags.split_mode || backend.split_mode == 3);
+            const size_t tp_repl_est = may_use_tp ? (gpu_model_bytes * 6ULL / 100ULL) : 0ULL;
+            const size_t rs_or_dl_est = (recurrent_layers > 0)
+                ? ((user_enabled_mtp || user_enabled_spec)
+                    ? std::min<size_t>(rs_slot_bytes * 4ULL, 1024ULL << 20)
+                    : std::min<size_t>(static_cast<size_t>(gpu_count) * (512ULL << 20), 1536ULL << 20))
+                : 0ULL;
+            const size_t compute_est = static_cast<size_t>(128) * (static_cast<size_t>(meta.embd) * hc_mult) * sizeof(float) * 16ULL + (256ULL << 20);
+            const size_t fixed_non_kv = base_gpu_weights + tp_repl_est + base_recurrent_bytes +
+                                        logits_buf_bytes + mtp_fixed_bytes + rs_or_dl_est + compute_est;
+
+            // Effective usable VRAM: if TP might be used, also bound by balanced min per-GPU headroom
+            size_t eff_usable = usable_vram;
+            if (may_use_tp && gpu_count > 1) {
+                size_t min_u = gpu_usable[0];
+                for (int g = 1; g < gpu_count; ++g) min_u = std::min(min_u, gpu_usable[g]);
+                const size_t tp_eff = static_cast<size_t>(0.92 * static_cast<double>(min_u) * gpu_count);
+                if (tp_eff >= fixed_non_kv) {
+                    eff_usable = std::min(eff_usable, tp_eff);
+                }
+            }
+
+            const size_t kv_elems_all = kv_total_elems_per_tok + mtp_kv_elems_per_tok;
+            const size_t kv_budget = (eff_usable > fixed_non_kv)
+                ? static_cast<size_t>(static_cast<double>(eff_usable - fixed_non_kv) * 0.72)
+                : 0ULL;
+
+            auto pick_bucket_for_bpe = [&](double bpe_test) -> int32_t {
+                if (kv_budget == 0 || kv_elems_all == 0) return 0;
+                const double bytes_per_tok = static_cast<double>(kv_elems_all) * bpe_test;
+                const size_t max_toks = static_cast<size_t>(static_cast<double>(kv_budget) / std::max(1.0, bytes_per_tok));
+                static constexpr int32_t kCtxBuckets[] = { 2048, 4096, 8192, 12288, 16384, 24576, 32768, 49152, 65536 };
+                int32_t best = 0;
+                for (int32_t bk : kCtxBuckets) {
+                    if (bk <= auto_ctx_cap && static_cast<size_t>(bk) <= max_toks) {
+                        best = bk;
+                    }
+                }
+                return best;
+            };
+
+            if (flags.cache_type_k || flags.cache_type_v) {
+                double user_bpe = 2.0;
+                if (backend.cache_type_k == "q8_0" || backend.cache_type_v == "q8_0") user_bpe = 1.0625;
+                else if (backend.cache_type_k == "q4_0" || backend.cache_type_v == "q4_0" ||
+                         backend.cache_type_k == "q4_1" || backend.cache_type_v == "q4_1" ||
+                         backend.cache_type_k == "iq4_nl" || backend.cache_type_v == "iq4_nl") user_bpe = 0.5625;
+                const int32_t fit = pick_bucket_for_bpe(user_bpe);
+                backend.n_ctx = (fit > 0) ? fit : std::min<int32_t>(auto_ctx_cap, 2048);
+            } else {
+                const int32_t fit_f16 = pick_bucket_for_bpe(2.0);
+                const int32_t fit_q8  = pick_bucket_for_bpe(1.0625);
+                const int32_t fit_q4  = pick_bucket_for_bpe(0.5625);
+                if (fit_f16 >= 8192 || (fit_f16 > 0 && fit_f16 == auto_ctx_cap)) {
+                    backend.n_ctx = fit_f16;
+                } else if (fit_q8 >= 8192 && fit_q8 > fit_f16) {
+                    backend.n_ctx = fit_q8;
+                    backend.cache_type_k = "q8_0";
+                    backend.cache_type_v = "q8_0";
+                    backend.flash_attn = true;
+                } else if (fit_f16 >= 4096) {
+                    backend.n_ctx = fit_f16;
+                } else if (fit_q8 >= 4096) {
+                    backend.n_ctx = fit_q8;
+                    backend.cache_type_k = "q8_0";
+                    backend.cache_type_v = "q8_0";
+                    backend.flash_attn = true;
+                } else if (fit_q4 >= 2048) {
+                    backend.n_ctx = fit_q4;
+                    backend.cache_type_k = "q4_0";
+                    backend.cache_type_v = "q4_0";
+                    backend.flash_attn = true;
+                } else {
+                    // Tight / partial-offload VRAM: keep context compact so maximum model layers stay on GPU
+                    backend.n_ctx = std::min<int32_t>(auto_ctx_cap, 2048);
+                }
+            }
+        }
+    }
+
+    // 4. Analytical Scratch Footprint & Micro-batch Scaling
+    const size_t mtp_buf_bytes = user_enabled_mtp
+        ? (mtp_fixed_bytes + static_cast<size_t>(std::max(128, backend.n_ctx)) * mtp_kv_elems_per_tok * 2ULL)
+        : 0ULL;
+    const int ctx = std::max(128, backend.n_ctx);
     const size_t kv_bytes_f16  = backend.no_kv_offload ? 0ULL : static_cast<size_t>(ctx * kv_total_elems_per_tok * 2.0);
     const size_t kv_bytes_q8_0 = backend.no_kv_offload ? 0ULL : static_cast<size_t>(ctx * kv_total_elems_per_tok * 1.0625);
     const size_t preliminary_scratch = base_recurrent_bytes + logits_buf_bytes + mtp_buf_bytes + (192ULL << 20);
 
-    // 5. KV Cache Quantization Cascade
-    bool kv_auto_quantized = false;
-    if (!flags.cache_type_k && !flags.cache_type_v) {
+    // 5. KV Cache Quantization Cascade (preserves auto-selected Q8_0/Q4_0 from Step 3 if already chosen)
+    bool kv_auto_quantized = (backend.cache_type_k != "f16" || backend.cache_type_v != "f16");
+    if (!flags.cache_type_k && !flags.cache_type_v && !kv_auto_quantized) {
         if (base_gpu_weights + kv_bytes_f16 + preliminary_scratch <= usable_vram) {
             backend.cache_type_k = "f16";
             backend.cache_type_v = "f16";
@@ -1071,11 +1153,15 @@ void auto_tune_system_with_profile(
                                     llama_arch_name_supports_sm_tensor(meta.model_arch.c_str());
 
             if (can_tensor_split) {
-                // Physical VRAM balance across GPUs: TP replicates norms/KV scalars and shards equal layers
+                // Physical VRAM balance across GPUs: Meta() TP replicates norms/embeddings (~6% weight overhead)
+                // and allocates ONE large contiguous weight buffer per GPU. Guard against per-GPU OOM & WDDM limits.
                 size_t min_u = gpu_usable[0];
                 for (int g = 1; g < gpu_count; ++g) min_u = std::min(min_u, gpu_usable[g]);
+                const size_t tp_repl_bytes = gpu_model_bytes * 6ULL / 100ULL;
+                const size_t tp_per_gpu_weights = (gpu_model_bytes + tp_repl_bytes) / static_cast<size_t>(gpu_count);
                 const size_t tp_budget = static_cast<size_t>(0.92 * static_cast<double>(min_u) * gpu_count);
-                if (total_vram_needed > tp_budget) {
+                const size_t per_gpu_contig_cap = static_cast<size_t>((any_wddm ? 0.88 : 0.94) * static_cast<double>(min_u));
+                if (total_vram_needed + tp_repl_bytes > tp_budget || tp_per_gpu_weights > per_gpu_contig_cap) {
                     can_tensor_split = false;
                 }
             }
@@ -1242,7 +1328,16 @@ void auto_tune_system_with_profile(
                       << (gpus[0].h2d_bw_gbps > 0.0 ? (", H2D " + std::to_string(static_cast<int>(gpus[0].h2d_bw_gbps + 0.5)) + " GB/s") : "")
                       << (gpus[0].bench_from_cache ? " [cached]" : "") << ")\n"
                       << " VRAM Summary: Total " << (sys.total_vram_bytes / (1024 * 1024)) << " MB"
-                      << ", Free " << (sys.free_vram_bytes / (1024 * 1024)) << " MB\n";
+                      << ", Free " << (sys.free_vram_bytes / (1024 * 1024)) << " MB";
+            if (gpu_count > 1) {
+                std::cerr << " (";
+                for (int g = 0; g < gpu_count; ++g) {
+                    if (g > 0) std::cerr << ", ";
+                    std::cerr << "GPU" << g << ": " << (gpus[g].free_vram_bytes / (1024 * 1024)) << " MB";
+                }
+                std::cerr << ")";
+            }
+            std::cerr << "\n";
             if (!sys.peer_links.empty()) {
                 std::cerr << " Interconnect (0<->1): " << (sys.peer_links[0].is_nvlink ? "NVLink" : (sys.peer_links[0].p2p_access ? "PCIe P2P" : "PCIe Host-Bounce"))
                           << " (" << std::fixed << std::setprecision(1) << sys.peer_links[0].bw_gbps << " GB/s, "
